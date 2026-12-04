@@ -274,12 +274,8 @@ void DisplayManager::alpha_blend_rect(const GfxRect &r, uint32_t rgb, uint8_t al
 {
     if (!active_ || r.w == 0 || r.h == 0)
         return;
-    // If backend advertises alpha/compositor, delegate; otherwise CPU fallback.
-    GfxCaps c = active_->caps();
-    if (gfx_caps_has(c, GFX_CAP_ALPHA) || gfx_caps_has(c, GFX_CAP_COMPOSITOR)) {
-        // Future: active_->alpha_fill(r, rgb, alpha);
-        // For now CPU fallback does same work.
-    }
+    // The composite happens over the backend's backing (cpu_base), so
+    // backends that advertise alpha/compositor get the same result.
     void *base = active_->cpu_base();
     if (!base)
         return;

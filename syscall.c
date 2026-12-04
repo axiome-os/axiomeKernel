@@ -25,9 +25,11 @@
 #include "idt.h"
 #include "acpi.h"
 #include "gfx/manager.h"
+#include "virtio_gpu.h"
 #include "drm/drm.h"
 #include "drm/axw_dev.h"
 #include "devfs.h"
+#include "aluminium.h"
 
 /* SEEK_* whence constants (must match userspace libc/syscall.h). */
 #define SEEK_SET 0
@@ -332,6 +334,25 @@ static uint64_t sys_gfx_flip(uint64_t a1, uint64_t a2, uint64_t a3,
     return (uint64_t)gfx_flip(resource_id);
 }
 
+/* Submit a 3D command buffer to a virtio-gpu 3D context.
+   a1 = ctx_id, a2 = cmd buffer (user pointer), a3 = cmd size. */
+static uint64_t sys_gfx_submit_3d(uint64_t a1, uint64_t a2,
+                                   uint64_t a3,
+                                   uint64_t a4, uint64_t a5)
+{
+    (void)a4; (void)a5;
+    uint32_t ctx_id = (uint32_t)a1;
+    uint64_t buf = a2;
+    uint32_t size = (uint32_t)a3;
+    if (size && (buf < USERSPACE_BASE || buf > UINT64_MAX - size))
+        return (uint64_t)-EFAULT;
+    if (size && user_range_ok(buf, size, 0) < 0)
+        return (uint64_t)-EFAULT;
+    if (virtio_gpu_submit_3d(ctx_id, (void *)(uintptr_t)buf, size) < 0)
+        return (uint64_t)-ENODEV;
+    return 0;
+}
+
 /* ---- ioctl ---- */
 
 static uint64_t sys_ioctl(uint64_t a1, uint64_t a2, uint64_t a3,
@@ -348,8 +369,15 @@ static uint64_t sys_ioctl(uint64_t a1, uint64_t a2, uint64_t a3,
     struct vfs_file *f = &t->fds[fd];
     if (f->kind != FD_VNODE || !f->node)
         return (uint64_t)-EINVAL;
-    /* Route ioctl to the DRM device (card0 / /dev/dri/card0).
-       drm_sys_ioctl validates the op and dispatches. */
+    /* Route ioctls on /devices/aluminium0 to the Aluminium dispatcher
+       (aluminium_ioctl); every other char device goes to the DRM
+       dispatcher (drm_sys_ioctl), which validates the op and dispatches. */
+    if (f->node->priv)
+    {
+        struct dev_node *dn = (struct dev_node *)f->node->priv;
+        if (dn && dn->dev && dn->dev == aluminium_dev_node())
+            return (uint64_t)aluminium_sys_ioctl(fd, op, arg);
+    }
     return (uint64_t)drm_sys_ioctl(fd, op, arg);
 }
 
@@ -2402,6 +2430,7 @@ static syscall_fn syscall_table[] = {
     [SYS_POWEROFF]      = sys_poweroff,
     /* page-flip scanout (virtio-gpu) */
     [SYS_GFX_FLIP]      = sys_gfx_flip,
+    [SYS_GFX_SUBMIT_3D] = sys_gfx_submit_3d,
     /* shared memory destroy */
     [SYS_SHM_DESTROY]   = sys_shm_destroy,
     /* file descriptor control */

@@ -346,15 +346,18 @@ GfxCaps VirtioGpuDisplay::caps() const
     c.has_hw_blit = 0;
     c.has_hw_flip = 0;
     c.has_3d = virtio_gpu_dev()->has_virgl_3d ? 1 : 0;
-    c.has_alpha = 1;       /* CPU alpha blending done by the manager */
+    /* The backing buffer is CPU-writable, so alpha blending,
+       compositing, blur and shadows are real (they composite over
+       the guest backing and present() pushes the frame). */
+    c.has_alpha = 1;
     c.has_compositor = 1;
-    c.has_shadows = 0;
+    c.has_shadows = 1;
     c.has_vsync = 0;
     c.has_hw_cursor = 0;
     c.has_scale = 0;
     c.has_yuv = 0;
     c.has_shaders = 0;
-    c.has_blur = 0;
+    c.has_blur = 1;
     c.bits = 0;
     gfx_caps_sync_bits(c);
     return c;

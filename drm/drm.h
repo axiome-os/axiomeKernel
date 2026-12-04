@@ -62,12 +62,6 @@ struct drm_crtc {
     struct drm_framebuffer *fb;
 };
 
-struct drm_plane {
-    uint32_t id;
-    uint32_t crtc_id;
-    uint32_t fb_id;
-};
-
 /* ---- framebuffer (wraps a GEM object) ---- */
 struct drm_framebuffer {
     uint32_t id;

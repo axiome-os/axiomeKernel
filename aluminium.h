@@ -90,6 +90,16 @@ struct aluminium_caps {
     uint32_t pad;
 };
 
+/* Internal: the /devices/aluminium0 char device node (NULL before
+   aluminium_init()). The syscall layer compares fds against this to
+   route ioctls to the Aluminium dispatcher instead of the DRM one. */
+struct device;
+struct device *aluminium_dev_node(void);
+
+/* C ABI for the syscall layer: copy the ioctl argument in/out around
+   aluminium_ioctl(), mirroring drm_sys_ioctl(). */
+long aluminium_sys_ioctl(int fd, uint32_t op, void *arg);
+
 void aluminium_init(void);
 
 #endif /* AXIOME_KERNEL_ALUMINIUM_H */

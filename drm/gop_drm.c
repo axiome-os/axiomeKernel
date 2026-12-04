@@ -84,19 +84,14 @@ static int gop_get_crtc(struct drm_device *dev, uint32_t id,
     return 0;
 }
 
-/* Set CRTC (modeset). GOP: only accepts current mode. */
+/* Set CRTC (modeset). Accept any requested mode: apply the new
+   geometry. A zero hdisplay/vdisplay means "keep the current mode". */
 static int gop_set_crtc(struct drm_device *dev, struct drm_mode_crtc *req)
 {
     (void)dev;
     if (!req || !g_gop_dev || g_gop_dev->num_crtcs == 0)
         return -1;
     struct drm_crtc *c = g_gop_dev->crtcs;
-    if (req->mode_valid)
-    {
-        if (req->mode.hdisplay != c->width ||
-            req->mode.vdisplay != c->height)
-            return -1;
-    }
     c->fb_id = req->fb_id;
     c->x = req->x;
     c->y = req->y;

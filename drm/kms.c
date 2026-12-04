@@ -12,6 +12,10 @@
 #include "gfx/manager.h"
 #include <stddef.h>
 
+/* KMS init records the device so mode_set can wire planes to the
+   crtc's framebuffer. */
+static struct drm_device *g_kms_dev;
+
 /* ---- connector ---- */
 
 struct drm_connector *drm_connector_alloc(struct drm_device *dev, uint32_t type)
@@ -97,6 +101,7 @@ int drm_kms_init(struct drm_device *dev)
 {
     if (!dev)
         return -1;
+    g_kms_dev = dev;
 
     /* Single connector (builtin panel) */
     struct drm_connector *conn = drm_connector_alloc(dev, 0);
@@ -111,6 +116,23 @@ int drm_kms_init(struct drm_device *dev)
         return -1;
     dev->crtcs = crtc;
     dev->num_crtcs = 1;
+
+    /* Planes: one per crtc, wired to the crtc's framebuffer. */
+    if (dev->num_crtcs > 0)
+    {
+        dev->planes = (struct drm_plane *)kmalloc(
+            sizeof(struct drm_plane) * (uint32_t)dev->num_crtcs);
+        if (!dev->planes)
+            return -1;
+        for (int i = 0; i < dev->num_crtcs; i++)
+        {
+            struct drm_plane *p = &dev->planes[i];
+            p->id = (uint32_t)(i + 1);
+            p->crtc_id = dev->crtcs[i].id;
+            p->fb_id = 0;
+        }
+        dev->num_planes = dev->num_crtcs;
+    }
 
     /* Query GOP mode for initial dimensions */
     uint32_t w = 0, h = 0, pitch = 0, bpp = 0;
@@ -140,6 +162,12 @@ void drm_kms_cleanup(struct drm_device *dev)
         __builtin_memset(&dev->crtcs[i], 0, sizeof(dev->crtcs[i]));
     }
     dev->num_crtcs = 0;
+    if (dev->planes)
+    {
+        kfree(dev->planes);
+        dev->planes = 0;
+    }
+    dev->num_planes = 0;
     for (int i = 0; i < dev->num_fbs; i++)
     {
         drm_framebuffer_free(&dev->fbs[i]);
@@ -161,6 +189,15 @@ int drm_kms_mode_set(struct drm_crtc *crtc, struct drm_framebuffer *fb,
     crtc->width = fb->width;
     crtc->height = fb->height;
     crtc->mode_valid = 1;
+    /* Wire the crtc's planes to the new framebuffer. */
+    if (g_kms_dev && g_kms_dev->planes)
+    {
+        for (int i = 0; i < g_kms_dev->num_planes; i++)
+        {
+            if (g_kms_dev->planes[i].crtc_id == crtc->id)
+                g_kms_dev->planes[i].fb_id = fb->id;
+        }
+    }
     return 0;
 }
 

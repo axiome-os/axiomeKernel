@@ -18,6 +18,7 @@
 #include "printk.h"
 #include "slab.h"
 #include "string.h"
+#include "syscall.h"
 #include "vmm.h"
 #include "sched.h"
 #include <stddef.h>
@@ -93,8 +94,10 @@ static long al_ioctl_gem_mmap(void *arg)
 
 static long al_ioctl_gem_free(void *arg)
 {
-    struct aluminium_gem_create *req = (struct aluminium_gem_create *)arg;
+    struct drm_gem_free *req = (struct drm_gem_free *)arg;
     if (!req || !g_al_dev)
+        return -1;
+    if (req->handle == 0)
         return -1;
     struct drm_gem_object *gem = drm_gem_lookup_handle(g_al_dev, req->handle);
     if (!gem)
@@ -328,4 +331,28 @@ void aluminium_init(void)
     g_al_dev_node = dev;
 
     printk("aluminium: /devices/aluminium0 initialized (major 230)\n");
+}
+
+/* ---- internal accessors for the syscall layer ---- */
+
+struct device *aluminium_dev_node(void)
+{
+    return g_al_dev_node;
+}
+
+long aluminium_sys_ioctl(int fd, uint32_t op, void *arg)
+{
+    (void)fd;
+    if (!arg)
+        return (long)aluminium_ioctl(op, 0);
+    /* ioctl arguments live in userspace; copy into a kernel buffer so
+       the handlers (which expect kernel pointers) operate on safe
+       memory, then copy any in/out results back. */
+    uint8_t buf[64];
+    if (copy_from_user(buf, arg, sizeof(buf)) < 0)
+        return -1;
+    long r = aluminium_ioctl(op, buf);
+    if (r >= 0)
+        copy_to_user(arg, buf, sizeof(buf));
+    return r;
 }

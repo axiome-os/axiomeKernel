@@ -109,28 +109,75 @@ static long drm_ioctl_get_crtc(struct drm_file *file, void *arg)
     return 0;
 }
 
+static struct drm_crtc *drm_crtc_find(uint32_t id)
+{
+    if (id == 0)
+        return g_drm_dev->crtcs;
+    if (id > (uint32_t)g_drm_dev->num_crtcs)
+        return 0;
+    return &g_drm_dev->crtcs[id - 1];
+}
+
 static long drm_ioctl_set_crtc(struct drm_file *file, void *arg)
 {
     (void)file;
     struct drm_mode_crtc *req = (struct drm_mode_crtc *)arg;
     if (!req || !g_drm_dev || g_drm_dev->num_crtcs == 0)
         return -1;
-    struct drm_crtc *c = g_drm_dev->crtcs;
-    /* GOP: accept only the current mode. Reject mode changes. */
-    if (req->mode_valid)
-    {
-        if (req->mode.hdisplay != c->width || req->mode.vdisplay != c->height)
-            return -1;
-    }
+    /* The request may name a crtc; default to the first one. */
+    struct drm_crtc *c = drm_crtc_find(req->crtc_id);
+    if (!c)
+        return -1;
+    /* Accept any requested mode: apply the new geometry. A zero
+       hdisplay/vdisplay means "keep the current mode". */
     c->fb_id = req->fb_id;
     c->x = req->x;
     c->y = req->y;
-    c->width = req->mode.hdisplay ? req->mode.hdisplay : c->width;
-    c->height = req->mode.vdisplay ? req->mode.vdisplay : c->height;
-    c->mode_valid = req->mode_valid ? 1 : 0;
-    if (req->mode_valid)
+    if (req->mode_valid && req->mode.hdisplay && req->mode.vdisplay)
+    {
+        c->width = req->mode.hdisplay;
+        c->height = req->mode.vdisplay;
         c->mode = req->mode;
+        c->mode_valid = 1;
+    }
+    else
+    {
+        c->mode_valid = req->mode_valid ? 1 : 0;
+    }
     return 0;
+}
+
+/* Resolve a framebuffer by id. A raw GEM handle is wrapped in a new
+   framebuffer so it can be presented. */
+static struct drm_framebuffer *drm_fb_resolve(uint32_t fb_id)
+{
+    if (!g_drm_dev)
+        return 0;
+    for (int i = 0; i < g_drm_dev->num_fbs; i++)
+    {
+        if (g_drm_dev->fbs[i].id == fb_id)
+            return &g_drm_dev->fbs[i];
+    }
+    struct drm_gem_object *gem = drm_gem_lookup_handle(g_drm_dev, fb_id);
+    if (!gem || !gem->phys)
+        return 0;
+    /* Fall back to the first crtc's geometry when the gem does not
+       carry pitch/height information. */
+    uint32_t w = 0, h = 0, pitch = gem->pitch;
+    if (g_drm_dev->num_crtcs > 0)
+    {
+        w = g_drm_dev->crtcs[0].width;
+        h = g_drm_dev->crtcs[0].height;
+    }
+    if (!pitch)
+        pitch = w ? w * 4 : 0;
+    struct drm_framebuffer *fb = drm_framebuffer_alloc(g_drm_dev, w, h,
+                                                       pitch, 32,
+                                                       DRM_FORMAT_XRGB8888,
+                                                       gem);
+    if (!fb || !fb->gem)
+        return 0;
+    return fb;
 }
 
 static long drm_ioctl_page_flip(struct drm_file *file, void *arg)
@@ -141,74 +188,61 @@ static long drm_ioctl_page_flip(struct drm_file *file, void *arg)
         return -1;
     struct drm_crtc *c = g_drm_dev->crtcs;
 
-    /* Resolve fb_id: either a registered framebuffer or a raw GEM handle. */
-    struct drm_framebuffer *fb = 0;
-    struct drm_gem_object *gem = 0;
-    uint32_t width = 0, height = 0, pitch = 0;
-
-    for (int i = 0; i < g_drm_dev->num_fbs; i++)
-    {
-        if (g_drm_dev->fbs[i].id == pf->fb_id)
-        {
-            fb = &g_drm_dev->fbs[i];
-            break;
-        }
-    }
-    if (fb)
-    {
-        gem = fb->gem;
-        width = fb->width;
-        height = fb->height;
-        pitch = fb->pitch ? fb->pitch : fb->width * 4;
-    }
-    else
-    {
-        gem = drm_gem_lookup_handle(g_drm_dev, pf->fb_id);
-        if (!gem)
-            return -1;
-        width = c->width;
-        height = c->height;
-        pitch = gem->pitch ? gem->pitch : width * 4;
-    }
-    if (!gem || !gem->phys)
+    /* Resolve the target framebuffer: either a registered framebuffer
+       or a raw GEM handle (wrapped on demand). */
+    struct drm_framebuffer *fb = drm_fb_resolve(pf->fb_id);
+    if (!fb || !fb->gem)
         return -1;
 
-    c->fb_id = pf->fb_id;
+    /* A page flip makes `fb` the scanout of the crtc. */
+    c->fb_id = fb->id;
     c->fb = fb;
-    c->width = width;
-    c->height = height;
+    c->width = fb->width;
+    c->height = fb->height;
 
-    uint8_t *gem_px = (uint8_t *)(uintptr_t)gem->phys;
-    if (!gem_px)
+    /* Copy the target framebuffer's pixels into the presentation
+       destination: the GOP BAR while GOP owns the scanout, or the
+       virtio-gpu guest backing once virtio-gpu took SET_SCANOUT.
+       That is the DRI -> gfx connection: the compositor renders
+       into a GEM scanout buffer, page-flips it here, and we push
+       it to the host with TRANSFER+FLUSH instead of writing the
+       now-detached GOP BAR. */
+    if (!fb->gem || !fb->gem->phys)
         return -1;
-    uint32_t bpp_bytes = 4; /* GOP is always 32bpp */
-
-    /* Where to present: GOP BAR while GOP owns the scanout; the virtio-gpu
-       guest backing (gfx_cpu_base) once virtio-gpu took SET_SCANOUT. That is
-       the DRI -> gfx connection: the compositor renders into a GEM scanout
-       buffer, page-flips it here, and we push it to the host with
-       TRANSFER+FLUSH instead of writing the now-detached GOP BAR. */
+    uint8_t *src_px = (uint8_t *)(uintptr_t)fb->gem->phys;
+    uint32_t width = fb->width;
+    uint32_t height = fb->height;
+    uint32_t pitch = fb->pitch ? fb->pitch : width * 4;
     int is_virtio = gfx_active() && gfx_active_name() &&
                     strcmp(gfx_active_name(), "virtio-gpu") == 0;
-    void *dest = (void *)fb_addr();
+    uint8_t *dest = (uint8_t *)fb_addr();
     if (is_virtio)
     {
         void *vbase = gfx_cpu_base();
         if (vbase)
-            dest = vbase;
+            dest = (uint8_t *)vbase;
     }
     if (!dest)
         return -1;
     for (uint32_t y = 0; y < height; y++)
     {
-        __builtin_memcpy((uint8_t *)dest + (size_t)y * pitch,
-                         gem_px + (size_t)y * pitch,
-                         (size_t)width * bpp_bytes);
+        __builtin_memcpy(dest + (size_t)y * pitch,
+                         src_px + (size_t)y * pitch,
+                         (size_t)width * 4);
     }
     __asm__ volatile("sfence" ::: "memory");
 
     if (is_virtio)
-        gfx_present_rect(0, 0, width, height);   /* TRANSFER+FLUSH to host */
+    {
+        /* virtio-gpu owns the scanout: push the frame to the host
+           with TRANSFER+FLUSH. */
+        gfx_present_rect(0, 0, width, height);
+    }
+    else
+    {
+        /* GOP: present the fb's backing buffer (fb_flush). */
+        drm_kms_page_flip(c, fb);
+    }
     return 0;
 }
 
@@ -274,9 +308,13 @@ static long drm_ioctl_gem_free(struct drm_file *file, void *arg)
     struct drm_gem_free *req = (struct drm_gem_free *)arg;
     if (!req || !g_drm_dev)
         return -1;
-    /* find and free gem by handle */
-    (void)req;
-    return -1;
+    if (req->handle == 0)
+        return -1;
+    struct drm_gem_object *gem = drm_gem_lookup_handle(g_drm_dev, req->handle);
+    if (!gem)
+        return -1;
+    drm_gem_free(gem);
+    return 0;
 }
 
 static long drm_ioctl_get_mode(struct drm_file *file, void *arg)
@@ -342,6 +380,90 @@ static long drm_ioctl_drop_master(struct drm_file *file, void *arg)
     return 0;
 }
 
+/* ---- GET_PLANES ---- */
+
+static long drm_ioctl_get_planes(struct drm_file *file, void *arg)
+{
+    (void)file;
+    struct drm_plane_list *out = (struct drm_plane_list *)arg;
+    if (!out || !g_drm_dev || !g_drm_dev->planes)
+        return -1;
+    uint32_t total = g_drm_dev->num_planes;
+    uint32_t n = total < DRM_MAX_PLANES ? total : DRM_MAX_PLANES;
+    __builtin_memset(out, 0, sizeof(*out));
+    out->count = total;
+    for (uint32_t i = 0; i < n; i++)
+        out->planes[i] = g_drm_dev->planes[i];
+    return 0;
+}
+
+/* ---- GET_VBLANK ---- */
+
+static long drm_ioctl_get_vblank(struct drm_file *file, void *arg)
+{
+    (void)file;
+    struct drm_vblank_req *req = (struct drm_vblank_req *)arg;
+    if (!req || !g_drm_dev || g_drm_dev->num_crtcs == 0)
+        return -1;
+    struct drm_crtc *c = &g_drm_dev->crtcs[0];
+    if (req->crtc_id != 0 && req->crtc_id <= (uint32_t)g_drm_dev->num_crtcs)
+        c = &g_drm_dev->crtcs[req->crtc_id - 1];
+    struct drm_vblank *out =
+        (struct drm_vblank *)((uint8_t *)arg + sizeof(struct drm_vblank_req));
+    out->vblank_id = c->id;
+    out->flags = 0;
+    out->x = c->x;
+    out->y = c->y;
+    out->width = c->width;
+    out->height = c->height;
+    out->refresh = c->mode.vrefresh ? c->mode.vrefresh : 60;
+    return 0;
+}
+
+/* ---- SET_ATOMIC ---- */
+
+static long drm_ioctl_set_atomic(struct drm_file *file, void *arg)
+{
+    (void)file;
+    struct drm_atomic_commit *commit = (struct drm_atomic_commit *)arg;
+    if (!commit || !g_drm_dev || commit->count > DRM_MAX_PLANES)
+        return -1;
+    for (uint32_t i = 0; i < commit->count; i++)
+    {
+        struct drm_mode_crtc *req = &commit->sets[i];
+        if (!req)
+            return -1;
+        struct drm_crtc *c = drm_crtc_find(req->crtc_id);
+        if (!c)
+            return -1;
+        c->fb_id = req->fb_id;
+        c->x = req->x;
+        c->y = req->y;
+        if (req->mode_valid && req->mode.hdisplay && req->mode.vdisplay)
+        {
+            c->width = req->mode.hdisplay;
+            c->height = req->mode.vdisplay;
+            c->mode = req->mode;
+            c->mode_valid = 1;
+        }
+        else
+        {
+            c->mode_valid = req->mode_valid ? 1 : 0;
+        }
+        if (req->fb_id)
+        {
+            struct drm_framebuffer *fb = drm_fb_resolve(req->fb_id);
+            if (!fb || !fb->gem)
+                return -1;
+            c->fb = fb;
+            c->fb_id = fb->id;
+            c->width = fb->width;
+            c->height = fb->height;
+        }
+    }
+    return 0;
+}
+
 /* ---- main ioctl dispatcher ---- */
 
 int drm_ioctl(struct drm_file *file, uint32_t op, void *arg)
@@ -374,6 +496,12 @@ int drm_ioctl(struct drm_file *file, uint32_t op, void *arg)
             return drm_ioctl_set_master(file, arg);
         case DRM_IOCTL_DROP_MASTER:
             return drm_ioctl_drop_master(file, arg);
+        case DRM_IOCTL_GET_PLANES:
+            return drm_ioctl_get_planes(file, arg);
+        case DRM_IOCTL_GET_VBLANK:
+            return drm_ioctl_get_vblank(file, arg);
+        case DRM_IOCTL_SET_ATOMIC:
+            return drm_ioctl_set_atomic(file, arg);
         default:
             printk("DRM: unknown ioctl 0x%x\n", op);
             return -1;

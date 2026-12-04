@@ -8,6 +8,14 @@
 
 #include <stdint.h>
 
+/* Full definition of the plane record (kept here so the GET_PLANES
+   out-struct below can embed arrays of it). */
+struct drm_plane {
+    uint32_t id;
+    uint32_t crtc_id;
+    uint32_t fb_id;
+};
+
 /* ---- ioctl numbers (our own namespace) ---- */
 #define DRM_IOCTL_BASE           0x40
 #define DRM_IOCTL_GET_RESOURCES  (DRM_IOCTL_BASE + 0x00)
@@ -23,6 +31,9 @@
 #define DRM_IOCTL_GET_CAPS       (DRM_IOCTL_BASE + 0x0A)
 #define DRM_IOCTL_SET_MASTER     (DRM_IOCTL_BASE + 0x0B)
 #define DRM_IOCTL_DROP_MASTER    (DRM_IOCTL_BASE + 0x0C)
+#define DRM_IOCTL_GET_PLANES     (DRM_IOCTL_BASE + 0x0D)
+#define DRM_IOCTL_GET_VBLANK     (DRM_IOCTL_BASE + 0x0E)
+#define DRM_IOCTL_SET_ATOMIC     (DRM_IOCTL_BASE + 0x0F)
 
 /* ---- capability bits (mirrors gfx::GfxCap) ---- */
 #define DRM_CAP_HW_FILL    (1ull << 0)
@@ -125,6 +136,34 @@ struct drm_mode_dirtyfb {
     uint32_t clipping;
     uint32_t num_clips;
     uint32_t clips_ptr;          /* array of {x1,y1,x2,y2} */
+};
+
+/* ---- GET_PLANES: plane list on the device ---- */
+/* The generic ioctl copy moves 64 bytes, so the array is capped. */
+#define DRM_MAX_PLANES 4
+struct drm_plane_list {
+    uint32_t count;
+    uint32_t pad;
+    struct drm_plane planes[DRM_MAX_PLANES];
+};
+
+/* ---- GET_VBLANK: vblank state of a crtc ---- */
+struct drm_vblank_req {
+    uint32_t crtc_id;
+    uint32_t pad;
+};
+struct drm_vblank {
+    uint32_t vblank_id;
+    uint32_t flags;
+    uint32_t x, y, width, height;
+    uint32_t refresh;
+};
+
+/* ---- SET_ATOMIC: apply a list of modeset operations ---- */
+struct drm_atomic_commit {
+    uint32_t count;
+    uint32_t pad;
+    struct drm_mode_crtc sets[4];
 };
 
 /* ---- GEM_CREATE: allocate dumb buffer ---- */
