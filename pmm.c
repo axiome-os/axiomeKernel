@@ -86,10 +86,9 @@ void pmm_init(void)
 
     bm_set(0);
     free_frames--;
-    // Reserve low 1M (BIOS IVT/BDA + first 1M hole) for DMA safety - virtio
-    // vring at 0x2000/0xb000 aliases xHCI DCBAA and causes hang at
-    // setup_scanout / xHCI port init. Keep it permanently used.
-    mark_used(0x0, 0x100000);
+    // The low 1M is no longer reserved wholesale: the SMP Phase 3
+    // trampoline must live below 1 MiB (the SIPI startup address
+    // form requires it). Frame 0 stays used (BIOS IVT).
 
     for (uint64_t a = 0x800000; a < mmap_max_addr; a += 0x200000)
     {

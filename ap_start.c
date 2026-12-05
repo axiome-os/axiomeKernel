@@ -1,0 +1,154 @@
+#include "ap_start.h"
+#include "apic.h"
+#include "cpu.h"
+#include "printk.h"
+#include "pmm.h"
+#include "hal/cshim.h"
+
+/* Spin budgets for the startup handshake. They only need to be
+   generous enough to cover the INIT settle (~10 ms) and the AP
+   handoff latency; the exact real-time values are not observable
+   without a clock read. */
+#define AP_INIT_SETTLE_SPINS 0x100000
+#define AP_START_TIMEOUT_SPINS 0x1000000
+
+/* Per-CPU startup records, indexed by logical CPU id. */
+static struct ap_startup_data g_startups[CPU_MAX];
+
+/* Atomic state transitions: release store when advancing, acquire
+   load when waiting. */
+static void ap_state_store(struct ap_startup_data *sd, enum ap_state s)
+{
+    __atomic_store_n(&sd->state, s, __ATOMIC_RELEASE);
+}
+
+static enum ap_state ap_state_load(const struct ap_startup_data *sd)
+{
+    return __atomic_load_n(&sd->state, __ATOMIC_ACQUIRE);
+}
+
+static void ap_start_fail(struct ap_startup_data *sd, const char *why)
+{
+    printk("[ SMP ] AP %u startup failed: %s\n",
+           (unsigned)sd->logical_id, why);
+    ap_state_store(sd, AP_FAILED);
+}
+
+/* Copy the linked trampoline image into a fresh physical page below
+   1 MiB (the SIPI startup address must be < 1 MiB). Returns the
+   page address or 0 on failure. */
+static uint64_t ap_trampoline_install(void)
+{
+    void *page = pmm_alloc_frames_below(1, 0x100000);
+    if (!page)
+        return 0;
+    uint64_t size = (uint64_t)(ap_trampoline_end - ap_trampoline);
+    volatile uint8_t *dst = (volatile uint8_t *)page;
+    for (uint64_t i = 0; i < size; i++)
+        dst[i] = ap_trampoline[i];
+    return (uint64_t)page;
+}
+
+static void ap_delay_spins(int spins)
+{
+    for (int i = 0; i < spins; i++)
+        hal_cpu_pause();
+}
+
+static void cpuid_query(uint32_t leaf, uint32_t subleaf,
+                        uint32_t *eax, uint32_t *ebx,
+                        uint32_t *ecx, uint32_t *edx)
+{
+    __asm__ volatile("cpuid"
+                     : "=a"(*eax), "=b"(*ebx), "=c"(*ecx), "=d"(*edx)
+                     : "a"(leaf), "c"(subleaf));
+}
+
+void ap_start_bsp(void)
+{
+    int n = (int)cpu_count();
+    if (n < 2)
+        return;   /* single-CPU mode unchanged */
+
+    uint64_t page = ap_trampoline_install();
+    if (page == 0)
+    {
+        printk("[ SMP ] AP start: cannot allocate low trampoline page\n");
+        return;
+    }
+    /* The SIPI vector selects the startup page: vector = page >> 12. */
+    uint8_t vector = (uint8_t)(page >> 12);
+
+    for (int i = 1; i < n; i++)
+    {
+        struct cpu_info *ci = cpu_get((cpu_id_t)i);
+        if (!ci || !ci->enabled || ci->is_bsp)
+            continue;
+
+        struct ap_startup_data *sd = &g_startups[i];
+        sd->logical_id = (cpu_id_t)i;
+        sd->apic_id = ci->apic_id;
+        sd->state = AP_OFFLINE;
+        ap_state_store(sd, AP_OFFLINE);
+        ap_state_store(sd, AP_STARTING);
+
+        /* Per-AP stack in low memory (independent per AP). */
+        void *stack = pmm_alloc_frames_below(1, 0x100000);
+        if (stack)
+            sd->stack_top = (uint64_t)stack + 4096;
+
+        /* INIT: the target AP enters the wait-for-SIPI state. */
+        apic_send_init(sd->apic_id);
+        ap_delay_spins(AP_INIT_SETTLE_SPINS);
+
+        /* SIPI: the AP starts executing at the trampoline page. */
+        apic_send_startup(sd->apic_id, vector);
+
+        /* Bounded wait for the AP to leave AP_STARTING. */
+        int spins = 0;
+        while (ap_state_load(sd) == AP_STARTING
+               && spins < AP_START_TIMEOUT_SPINS)
+        {
+            hal_cpu_pause();
+            spins++;
+        }
+        if (ap_state_load(sd) == AP_STARTING)
+            ap_start_fail(sd, "timeout waiting for AP startup");
+    }
+}
+
+void ap_entry(struct ap_startup_data *startup)
+{
+    /* Per-AP long-mode initialization (GDT/IDT/TSS/stack, GS base,
+       per-CPU state) is completed in later phases; this milestone
+       advances the state machine and marks the CPU schedulable. */
+    ap_state_store(startup, AP_INITIALIZING);
+    ap_state_store(startup, AP_ONLINE);
+    struct cpu_info *ci = cpu_get(startup->logical_id);
+    if (ci)
+    {
+        ci->online = true;
+        ci->state = CPU_SCHEDULABLE;
+    }
+    printk("[ SMP ] AP %u online (ap_entry)\n",
+           (unsigned)startup->logical_id);
+}
+
+void ap_ap_entry(void)
+{
+    /* The long-mode handoff (ap_long_cont in ap_trampoline.S) calls
+       this; determine the current CPU via CPUID leaf 1 (EBX[31:24]
+       = initial APIC ID) and dispatch to its startup record. */
+    uint32_t a, b, c, d;
+    cpuid_query(1, 0, &a, &b, &c, &d);
+    uint32_t apic_id = (b >> 24) & 0xFFu;
+    struct cpu_info *ci = cpu_by_apic_id(apic_id);
+    if (!ci)
+    {
+        printk("[ SMP ] ap_ap_entry: unknown APIC id %u\n",
+               (unsigned)apic_id);
+        return;
+    }
+    struct ap_startup_data *sd = &g_startups[ci->logical_id];
+    ap_entry(sd);
+}

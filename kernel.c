@@ -35,6 +35,7 @@
 #include "module.h"
 #include "acpi.h"
 #include "cpu.h"
+#include "ap_start.h"
 #include "mmap.h"
 #include "hal/cshim.h"
 #include "hal/hal_bootinfo.h"
@@ -180,6 +181,10 @@ void kmain(struct axboot_info *info)
     /* Start the periodic timer at the calibrated 1 ms period (count=0). */
     apic_timer_start(0);
     ioapic_init();
+    /* Phase 3: start the non-BSP CPUs (INIT/SIPI at the trampoline
+       page) once the APIC and IOAPIC are up. Single-CPU mode
+       (cpu_count() < 2) is a no-op. */
+    ap_start_bsp();
     keyboard_init();
     tty_init();
     serial_init_input();

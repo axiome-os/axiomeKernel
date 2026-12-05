@@ -4,8 +4,6 @@
 
 /* Static registry. Bounded for now; the MADT bounds the CPU count and
    this is documented in docs/smp.md. */
-#define CPU_MAX 64
-
 static struct cpu_info g_cpus[CPU_MAX];
 static int g_cpu_total;
 

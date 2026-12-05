@@ -6,12 +6,18 @@
 
 typedef uint32_t cpu_id_t;
 
+/* Bound on the logical CPU count for now. The MADT bounds the entry count;
+   this is documented in docs/smp.md and will be replaced by a dynamic
+   registry in a later phase. */
+#define CPU_MAX 64
+
 /* Lifecycle state of a logical processor (docs/smp.md). */
 enum cpu_state {
     CPU_DISCOVERED,
     CPU_STARTING,
     CPU_INITIALIZING,
     CPU_ONLINE,
+    CPU_SCHEDULABLE,
     CPU_STOPPING,
     CPU_OFFLINE,
     CPU_FAILED
