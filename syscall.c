@@ -253,7 +253,7 @@ static uint64_t sys_waitpid(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, 
             return (uint64_t)zpid;
         }
         if (!sched_has_child(self_pid))
-            return (uint64_t)(-1);
+            return (uint64_t)-ECHILD;
         sched_suspend();
     }
 }
@@ -406,10 +406,10 @@ static uint64_t sys_write(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, ui
     vfs_ensure_proc();
     struct thread *t = sched_current();
     if (fd < 0 || fd >= MAX_FD || !t->fds[fd].used)
-        return (uint64_t)-1;
+        return (uint64_t)-EBADF;
     struct vfs_file *f = &t->fds[fd];
     if (f->kind == FD_TTY_IN)
-        return (uint64_t)-1;
+        return (uint64_t)-EBADF;
     if (f->kind == FD_CONSOLE_OUT)
     {
         for (size_t i = 0; i < len; i++)
@@ -516,7 +516,7 @@ static uint64_t sys_mmap(uint64_t a1, uint64_t a2, uint64_t a3,
 static uint64_t sys_write_pipe(struct vfs_file *f, const char *s, size_t len)
 {
     if (f->node->type != VFS_PIPE_W)
-        return (uint64_t)-1;
+        return (uint64_t)-EBADF;
     struct pipe *p = (struct pipe *)f->node->priv;
     if (p->count + len > p->cap)
     {
@@ -550,10 +550,10 @@ static uint64_t sys_read(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uin
     vfs_ensure_proc();
     struct thread *t = sched_current();
     if (fd < 0 || fd >= MAX_FD || !t->fds[fd].used)
-        return (uint64_t)-1;
+        return (uint64_t)-EBADF;
     struct vfs_file *f = &t->fds[fd];
     if (f->kind == FD_CONSOLE_OUT)
-        return (uint64_t)-1;
+        return (uint64_t)-EBADF;
     if (f->kind == FD_TTY_IN)
     {
         size_t got = 0;
@@ -576,7 +576,7 @@ static uint64_t sys_read(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uin
     if (f->kind == FD_PIPE)
     {
         if (f->node->type != VFS_PIPE_R)
-            return (uint64_t)-1;
+            return (uint64_t)-EBADF;
         struct pipe *p = (struct pipe *)f->node->priv;
         while (p->count == 0)
         {
@@ -651,24 +651,24 @@ static int read_exec_file(const char *path, const char *cwd,
     if (!n || n->type != VFS_FILE)
     {
         if (n) vfs_release(n);
-        return -1;
+        return -ENOENT;
     }
     if (vfs_check_perms(n, VFS_MAY_EXEC) != 0)
     {
         vfs_release(n);
-        return -1;
+        return -EACCES;
     }
     size_t sz = n->size;
     if (sz == 0)
     {
         vfs_release(n);
-        return -1;
+        return -EIO;
     }
     uint8_t *buf = kmalloc(sz);
     if (!buf)
     {
         vfs_release(n);
-        return -1;
+        return -ENOMEM;
     }
     size_t done = 0;
     while (done < sz)
@@ -681,7 +681,7 @@ static int read_exec_file(const char *path, const char *cwd,
     if (done != sz)
     {
         kfree(buf);
-        return -1;
+        return -EIO;
     }
     *out_buf = buf;
     *out_size = sz;
@@ -842,7 +842,7 @@ static uint64_t sys_close(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, ui
     vfs_ensure_proc();
     struct thread *t = sched_current();
     if (fd < 0 || fd >= MAX_FD || !t->fds[fd].used)
-        return (uint64_t)-1;
+        return (uint64_t)-EBADF;
     if (t->fds[fd].kind == FD_PIPE)
     {
         struct vnode *n = t->fds[fd].node;
@@ -1072,7 +1072,7 @@ static uint64_t sys_getcwd(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, u
     size_t l = 0;
     while (t->cwd[l]) l++;
     if (sz < l + 1)
-        return (uint64_t)-1;
+        return (uint64_t)-EINVAL;
     return (uint64_t)copy_to_user(ubuf, t->cwd, l + 1);
 }
 
@@ -1137,16 +1137,16 @@ static uint64_t sys_dup2(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uin
     vfs_ensure_proc();
     struct thread *t = sched_current();
     if (oldfd < 0 || oldfd >= MAX_FD || !t->fds[oldfd].used)
-        return (uint64_t)-1;
+        return (uint64_t)-EBADF;
     if (newfd < 0 || newfd >= MAX_FD)
-        return (uint64_t)-1;
+        return (uint64_t)-EBADF;
     if (oldfd == newfd)
         return (uint64_t)newfd;
     if (t->fds[newfd].used)
     {
         uint64_t r = sys_close((uint64_t)newfd, 0, 0, 0, 0, 0);
         if (r == (uint64_t)-1)
-            return (uint64_t)-1;
+            return r;
     }
     struct vfs_file *o = &t->fds[oldfd];
     struct vfs_file *n = &t->fds[newfd];
@@ -1176,9 +1176,9 @@ static uint64_t sys_pipe(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uin
     vfs_ensure_proc();
     struct thread *t = sched_current();
     struct pipe *p = kmalloc(sizeof(*p));
-    if (!p) return (uint64_t)-1;
+    if (!p) return (uint64_t)-ENOMEM;
     p->buf = kmalloc(256);
-    if (!p->buf) { kfree(p); return (uint64_t)-1; }
+    if (!p->buf) { kfree(p); return (uint64_t)-ENOMEM; }
     p->cap = 256;
     p->count = 0;
     p->nreaders = 1;
@@ -1189,17 +1189,17 @@ static uint64_t sys_pipe(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uin
 
     struct vnode *r = kmalloc(sizeof(struct vnode));
     struct vnode *w = kmalloc(sizeof(struct vnode));
-    if (!r || !w) { kfree(p->buf); kfree(p); kfree(r); kfree(w); return (uint64_t)-1; }
+    if (!r || !w) { kfree(p->buf); kfree(p); kfree(r); kfree(w); return (uint64_t)-ENOMEM; }
     memset(r, 0, sizeof(*r));
     memset(w, 0, sizeof(*w));
     r->type = VFS_PIPE_R; r->priv = p; r->refcount = 1;
     w->type = VFS_PIPE_W; w->priv = p; w->refcount = 1;
 
     int rfd = fd_alloc(t);
-    if (rfd < 0) { kfree(p->buf); kfree(p); kfree(r); kfree(w); return (uint64_t)-1; }
+    if (rfd < 0) { kfree(p->buf); kfree(p); kfree(r); kfree(w); return (uint64_t)-ENOMEM; }
     t->fds[rfd].used = 1;
     int wfd = fd_alloc(t);
-    if (wfd < 0) { t->fds[rfd].used = 0; kfree(p->buf); kfree(p); kfree(r); kfree(w); return (uint64_t)-1; }
+    if (wfd < 0) { t->fds[rfd].used = 0; kfree(p->buf); kfree(p); kfree(r); kfree(w); return (uint64_t)-ENOMEM; }
     t->fds[rfd].kind = FD_PIPE; t->fds[rfd].node = r; t->fds[rfd].off = 0;
     t->fds[wfd].used = 1; t->fds[wfd].kind = FD_PIPE; t->fds[wfd].node = w; t->fds[wfd].off = 0;
 
@@ -1236,7 +1236,7 @@ static uint64_t sys_mount(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, ui
     int fstype = (int)a1;
     char mp[1024];
     if (copy_path(a2, mp, sizeof(mp)) == 0)
-        return (uint64_t)-1;
+        return (uint64_t)-EINVAL;
     int dev = (int)a3;
     vfs_ensure_proc();
     if (fstype == FS_RAMFS)
@@ -1255,7 +1255,7 @@ static uint64_t sys_mount(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, ui
         int part = dev & 0xFF;
         return (uint64_t)axiomefs_mount_part(bus, drive, part, mp);
     }
-    return (uint64_t)-1;
+    return (uint64_t)-EINVAL;
 }
 
 static uint64_t sys_umount(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
@@ -1263,7 +1263,7 @@ static uint64_t sys_umount(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, u
     (void)a2; (void)a3; (void)a4; (void)a5;
     char mp[1024];
     if (copy_path(a1, mp, sizeof(mp)) == 0)
-        return (uint64_t)-1;
+        return (uint64_t)-EINVAL;
     vfs_ensure_proc();
     return (uint64_t)vfs_umount(mp);
 }
@@ -1301,7 +1301,7 @@ static uint64_t sys_execve(uint64_t a1, uint64_t a2, uint64_t a3,
     (void)a4; (void)a5;
     char path[1024];
     if (copy_path(a1, path, sizeof(path)) == 0)
-        return (uint64_t)-1;
+        return (uint64_t)-EINVAL;
 
     char argv_store[EXEC_MAX_ARGS][EXEC_STR_MAX];
     char env_store[EXEC_MAX_ENVS][EXEC_STR_MAX];
@@ -1330,27 +1330,30 @@ static uint64_t sys_execve(uint64_t a1, uint64_t a2, uint64_t a3,
     vfs_ensure_proc();
     struct thread *t = sched_current();
     if (!t)
-        return (uint64_t)-1;
+        return (uint64_t)-EPERM;
 
     uint8_t *buf = 0;
     size_t sz = 0;
-    if (read_exec_file(path, t->cwd, &buf, &sz) != 0)
-        return (uint64_t)-1;
+    int rce = read_exec_file(path, t->cwd, &buf, &sz);
+    if (rce < 0)
+        return (uint64_t)rce;
 
     struct mmu_root *mmu = vmm_new_user_root();
     if (!mmu)
     {
         kfree(buf);
-        return (uint64_t)-1;
+        return (uint64_t)-ENOMEM;
     }
     uint64_t entry = 0;
     uint64_t stack_top = 0;
     uint64_t stack_base = 0;
-    if (elf_load(mmu, buf, sz, &entry, &stack_top, &stack_base, argc, argv, envc, envp) < 0)
+    int rle = elf_load(mmu, buf, sz, &entry, &stack_top, &stack_base,
+                       argc, argv, envc, envp);
+    if (rle < 0)
     {
         vmm_free_root(mmu);
         kfree(buf);
-        return (uint64_t)-1;
+        return (uint64_t)-EIO;
     }
     kfree(buf);
     g_brk = (stack_top + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
@@ -1369,7 +1372,7 @@ static uint64_t sys_execve(uint64_t a1, uint64_t a2, uint64_t a3,
                                 syscall_uregs.rflags, path) != 0)
     {
         vmm_free_root(mmu);
-        return (uint64_t)-1;
+        return (uint64_t)-EPERM;
     }
     t->ustack_base = stack_base;
     t->ustack_top = stack_base + 256 * PAGE_SIZE;
@@ -1411,7 +1414,7 @@ static uint64_t sys_spawn_cmd(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4
         }
     }
     if (argc == 0)
-        return (uint64_t)(-1);
+        return (uint64_t)-EINVAL;
 
     {
         const char *p = argv[0];
@@ -1423,7 +1426,7 @@ static uint64_t sys_spawn_cmd(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4
             if (pid >= 0)
                 return (uint64_t)pid;
             printk("SPAWN_CMD: cannot exec '%s'\n", argv[0]);
-            return (uint64_t)(-1);
+            return (uint64_t)-ENOENT;
         }
     }
 
@@ -1445,7 +1448,7 @@ static uint64_t sys_spawn_cmd(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4
     }
 
     printk("SPAWN_CMD: unknown program '%s'\n", argv[0]);
-    return (uint64_t)(-1);
+    return (uint64_t)-ENOENT;
 }
 
 static uint64_t sys_ps(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
@@ -1485,7 +1488,7 @@ static uint64_t sys_socket_bind(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t 
     (void)a4; (void)a5;
     int addrlen = (int)a3;
     if (addrlen < (int)sizeof(struct sockaddr_in))
-        return (uint64_t)-1;
+        return (uint64_t)-EINVAL;
     struct sockaddr_in sin;
     if (copy_from_user(&sin, (const void *)a2, sizeof(sin)) < 0)
         return (uint64_t)-EFAULT;
@@ -1497,7 +1500,7 @@ static uint64_t sys_socket_connect(uint64_t a1, uint64_t a2, uint64_t a3, uint64
     (void)a4; (void)a5;
     int addrlen = (int)a3;
     if (addrlen < (int)sizeof(struct sockaddr_in))
-        return (uint64_t)-1;
+        return (uint64_t)-EINVAL;
     struct sockaddr_in sin;
     if (copy_from_user(&sin, (const void *)a2, sizeof(sin)) < 0)
         return (uint64_t)-EFAULT;
@@ -1523,12 +1526,12 @@ static uint64_t sys_socket_recv(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t 
         max = 65536;
     uint8_t *kbuf = kmalloc(max);
     if (!kbuf)
-        return (uint64_t)-1;
+        return (uint64_t)-ENOMEM;
     long got = sock_recv((int)a1, kbuf, max);
     if (got < 0)
     {
         kfree(kbuf);
-        return (uint64_t)-1;
+        return (uint64_t)-EBADF;
     }
     long r = copy_to_user((void *)a2, kbuf, (size_t)got);
     kfree(kbuf);
@@ -1566,7 +1569,7 @@ static uint64_t sys_dns_resolve(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t 
         return (uint64_t)r;
     ip4_addr_t ip = 0;
     if (dns_resolve(netdev_up(), name, &ip) != 0)
-        return (uint64_t)-1;
+        return (uint64_t)-EIO;
     if (a2)
     {
         r = copy_to_user((void *)a2, &ip, sizeof(ip));
@@ -1582,7 +1585,7 @@ static uint64_t sys_ping(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uin
     uint32_t rtt = 0;
     int rc = icmp_echo((ip4_addr_t)(uint32_t)a1, (uint32_t)a2, &rtt);
     if (rc != 0)
-        return (uint64_t)-1;
+        return (uint64_t)-EIO;
     if (a3)
     {
         long r2 = copy_to_user((void *)a3, &rtt, sizeof(rtt));
@@ -1601,12 +1604,12 @@ static uint64_t sys_sigaction(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4
     const struct sigaction *act = (const struct sigaction *)a2;
     struct sigaction *oldact = (struct sigaction *)a3;
     if (sig <= 0 || sig >= NSIG)
-        return (uint64_t)(-1);
+        return (uint64_t)-EINVAL;
     if (sig == SIGKILL || sig == SIGSTOP)
-        return (uint64_t)(-1);
+        return (uint64_t)-EINVAL;
     struct thread *t = sched_current();
     if (!t)
-        return (uint64_t)(-1);
+        return (uint64_t)-EPERM;
 
     struct sigaction kact;
     if (act)
@@ -1641,7 +1644,7 @@ static uint64_t sys_kill(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uin
     int pid = (int)a1;
     int sig = (int)a2;
     if (sig <= 0 || sig >= NSIG)
-        return (uint64_t)(-1);
+        return (uint64_t)-EINVAL;
     struct thread *self = sched_current();
     if (self)
     {
@@ -1673,9 +1676,9 @@ static uint64_t sys_kill(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uin
             sched_foreach(kill_fn, &ka);
             return 0;
         }
-        return (uint64_t)(-1);
+        return (uint64_t)-EINVAL;
     }
-    return (uint64_t)(-1);
+    return (uint64_t)-EPERM;
 }
 
 static uint64_t sys_sigreturn(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
@@ -1683,7 +1686,7 @@ static uint64_t sys_sigreturn(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4
     (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
     struct thread *t = sched_current();
     if (!t || !t->syscall_iret)
-        return (uint64_t)(-1);
+        return (uint64_t)-EFAULT;
     uint64_t *frame = t->syscall_iret;
     uint64_t user_rsp = frame[3];
     if (!user_range_ok(user_rsp, sizeof(struct sigframe), 0))
@@ -1810,7 +1813,7 @@ static uint64_t sys_getpwnam(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
     if (copy_user_str(a1, name, sizeof(name)) < 0)
         return (uint64_t)-EFAULT;
     const struct user_entry *u = security_lookup_name(name);
-    if (!u) return (uint64_t)-1;
+    if (!u) return (uint64_t)-ENOENT;
     if (uout)
     {
         if (copy_to_user(uout, &u->uid, sizeof(u->uid)) < 0)
@@ -2048,12 +2051,12 @@ static uint64_t sys_ipc_create(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a
     (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
     struct thread *t = sched_current();
     if (!t)
-        return (uint64_t)(-1);
+        return (uint64_t)-EPERM;
     int c = -1;
     for (int i = 0; i < IPC_CHANS; i++)
         if (!g_ipc[i].used) { c = i; break; }
     if (c < 0)
-        return (uint64_t)(-1);
+        return (uint64_t)-ENOMEM;
     g_ipc[c].used = 1;
     g_ipc[c].id = ++g_ipc_next_id;
     g_ipc[c].count = 0;
@@ -2063,7 +2066,7 @@ static uint64_t sys_ipc_create(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a
     int h = -1;
     for (int i = 0; i < IPC_MAX; i++)
         if (t->ipc[i] < 0) { h = i; break; }
-    if (h < 0) { g_ipc[c].used = 0; return (uint64_t)(-1); }
+    if (h < 0) { g_ipc[c].used = 0; return (uint64_t)-ENOMEM; }
     t->ipc[h] = c;
     return (uint64_t)h;
 }
@@ -2076,16 +2079,16 @@ static uint64_t sys_ipc_send(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
     size_t len = (size_t)a3;
     struct thread *t = sched_current();
     if (!t || handle < 0 || handle >= IPC_MAX)
-        return (uint64_t)(-1);
+        return (uint64_t)-EBADF;
     int c = t->ipc[handle];
     if (c < 0 || c >= IPC_CHANS || !g_ipc[c].used)
-        return (uint64_t)(-1);
+        return (uint64_t)-EBADF;
     struct ipc_chan *ch = &g_ipc[c];
     size_t n = len;
     if (n > IPC_MSG_LEN)
         n = IPC_MSG_LEN;
     if (ch->count >= IPC_MSG_MAX)
-        return (uint64_t)(-1);
+        return (uint64_t)-E2BIG;
     uint8_t tmp[IPC_MSG_LEN];
     if (n && copy_from_user(tmp, ubuf, n) < 0)
         return (uint64_t)-EFAULT;
@@ -2110,10 +2113,10 @@ static uint64_t sys_ipc_recv(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
     size_t max = (size_t)a3;
     struct thread *t = sched_current();
     if (!t || handle < 0 || handle >= IPC_MAX)
-        return (uint64_t)(-1);
+        return (uint64_t)-EBADF;
     int c = t->ipc[handle];
     if (c < 0 || c >= IPC_CHANS || !g_ipc[c].used)
-        return (uint64_t)(-1);
+        return (uint64_t)-EBADF;
     struct ipc_chan *ch = &g_ipc[c];
     for (;;)
     {
@@ -2157,19 +2160,19 @@ static uint64_t sys_shm_create(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a
     (void)a2; (void)a3; (void)a4; (void)a5;
     size_t bytes = (size_t)a1;
     if (bytes == 0)
-        return (uint64_t)(-1);
+        return (uint64_t)-EINVAL;
     uint64_t pages = (bytes + PAGE_SIZE - 1) / PAGE_SIZE;
     /* A segment lives in its own SHM_SLOT (8 MiB). */
     if (pages > SHM_SLOT / PAGE_SIZE)
-        return (uint64_t)(-1);
+        return (uint64_t)-E2BIG;
     int s = -1;
     for (int i = 0; i < SHM_MAX; i++)
         if (!g_shm[i].used) { s = i; break; }
     if (s < 0)
-        return (uint64_t)(-1);
+        return (uint64_t)-ENOMEM;
     void *phys = pmm_alloc_frames(pages);
     if (!phys)
-        return (uint64_t)(-1);
+        return (uint64_t)-ENOMEM;
     __builtin_memset(&g_shm[s], 0, sizeof(g_shm[s]));
     g_shm[s].used = 1;
     /* The id is the slot index + 1, so a freed slot's id is reused by
@@ -2195,10 +2198,10 @@ static uint64_t sys_shm_attach(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a
     int id = (int)a1;
     struct thread *t = sched_current();
     if (!t)
-        return (uint64_t)(-1);
+        return (uint64_t)-EPERM;
     struct shm_obj *o = shm_obj_find(id);
     if (!o)
-        return (uint64_t)(-1);
+        return (uint64_t)-ENOENT;
     uint64_t va = SHM_BASE + (uint64_t)(o->id - 1) * SHM_SLOT;
     uint64_t phys = (uint64_t)o->phys;
     uint64_t new_pages = 0;
@@ -2218,7 +2221,7 @@ static uint64_t sys_shm_attach(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a
                 /* Roll back the pages mapped by this call. */
                 for (uint64_t q = 0; q < new_pages; q++)
                     vmm_unmap_page_in(t->mmu, va + q * PAGE_SIZE);
-                return (uint64_t)(-1);
+                return (uint64_t)-ENOMEM;
             }
             new_pages++;
         }
@@ -2250,7 +2253,7 @@ static uint64_t sys_shm_destroy(uint64_t a1, uint64_t a2, uint64_t a3,
         __builtin_memset(&g_shm[i], 0, sizeof(g_shm[i]));
         return 0;
     }
-    return (uint64_t)(-1);
+    return (uint64_t)-ENOENT;
 }
 
 static uint64_t sys_fcntl(uint64_t a1, uint64_t a2, uint64_t a3,
@@ -2263,7 +2266,7 @@ static uint64_t sys_fcntl(uint64_t a1, uint64_t a2, uint64_t a3,
     vfs_ensure_proc();
     struct thread *t = sched_current();
     if (fd < 0 || fd >= MAX_FD || !t->fds[fd].used)
-        return (uint64_t)-1;
+        return (uint64_t)-EBADF;
     struct vfs_file *f = &t->fds[fd];
     if (cmd == F_GETFL)
         return (uint64_t)f->flags;
@@ -2272,7 +2275,7 @@ static uint64_t sys_fcntl(uint64_t a1, uint64_t a2, uint64_t a3,
         f->flags = arg;
         return 0;
     }
-    return (uint64_t)-1;
+    return (uint64_t)-EINVAL;
 }
 
 /* ---- time syscalls ---- */
@@ -2325,12 +2328,12 @@ static uint64_t sys_nanosleep(uint64_t a1, uint64_t a2, uint64_t a3,
 {
     (void)a3; (void)a4; (void)a5;
     if (!a1)
-        return (uint64_t)-1;
+        return (uint64_t)-EINVAL;
     struct k_timespec req;
     if (copy_from_user(&req, (const void *)a1, sizeof(req)) < 0)
         return (uint64_t)-EFAULT;
     if (req.tv_sec < 0 || req.tv_nsec < 0 || req.tv_nsec >= 1000000000L)
-        return (uint64_t)-1;
+        return (uint64_t)-EINVAL;
     uint64_t ns = (uint64_t)req.tv_sec * 1000000000ULL
                 + (uint64_t)req.tv_nsec;
     sched_sleep_ns(ns);
