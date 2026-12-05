@@ -1708,6 +1708,7 @@ static uint64_t sys_sigreturn(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4
     frame[3] = sf->rsp;
     frame[4] = sf->ss;
     t->sig_mask = sf->oldmask;
+    restore_fpu_state((const void *)&sf->fpu_area);
     return 0;
 }
 
@@ -1944,6 +1945,9 @@ static int deliver_signal_ctx(struct thread *t, struct sigframe *ctx)
         return 1;
     if (!sa->sa_restorer)
         return 1;
+
+    /* Capture the current x87/SSE/MXCSR state for the signal frame. */
+    save_fpu_state((void *)&ctx->fpu_area);
 
     uint64_t u_rsp = ctx->rsp;
     size_t fsz = sizeof(struct sigframe);

@@ -47,12 +47,20 @@ struct sigaction {
 /* Full user register context saved when a signal is delivered. The kernel
    writes this to the user stack; sigreturn reads it back to resume. The GP
    register order matches the kernel stack (see syscall.S): rax,rdi,rsi,rdx,
-   r10,r8,r9,rbx,rbp,r12,r13,r14,r15, then the iret frame, then oldmask. */
+   r10,r8,r9,rbx,rbp,r12,r13,r14,r15, then the iret frame, then oldmask.
+
+   fpu_area holds the x87 FPU + MMX + SSE + MXCSR state (512 bytes, as
+   written by FXSAVE / restored by FXRESTOR). */
 struct sigframe {
     uint64_t rax, rdi, rsi, rdx, r10, r8, r9, rbx, rbp, r12, r13, r14, r15;
     uint64_t rip, cs, rflags, rsp, ss;
     uint64_t oldmask;
+    uint8_t fpu_area[512];
 };
+
+/* FXSAVE/FXRSTOR helpers (kernel/arch/x86_64/fpu.S). */
+extern void save_fpu_state(void *buf);
+extern void restore_fpu_state(const void *buf);
 
 /* Called from syscall.S right before iretq to deliver any pending,
    unblocked signal by rewriting the iret frame on the kernel stack. */
