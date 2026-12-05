@@ -49,6 +49,17 @@ static void drm_file_free(struct drm_file *file)
     __builtin_memset(file, 0, sizeof(*file));
 }
 
+/* Resolve the struct drm_file for a VFS fd. All DRM ioctls share the
+   default file (the device read/write path passes fd 0). */
+static struct drm_file *drm_file_for_fd(int fd)
+{
+    (void)fd;
+    for (int i = 0; i < DRM_MAX_FILES; i++)
+        if (g_drm_files[i].dev)
+            return &g_drm_files[i];
+    return 0;
+}
+
 /* ---- DRM ioctl handlers ---- */
 
 static long drm_ioctl_get_resources(struct drm_file *file, void *arg)
@@ -148,8 +159,10 @@ static long drm_ioctl_set_crtc(struct drm_file *file, void *arg)
 }
 
 /* Resolve a framebuffer by id. A raw GEM handle is wrapped in a new
-   framebuffer so it can be presented. */
-static struct drm_framebuffer *drm_fb_resolve(uint32_t fb_id)
+   framebuffer so it can be presented. A raw GEM handle is only visible
+   to the file that created it. */
+static struct drm_framebuffer *drm_fb_resolve(struct drm_file *file,
+                                             uint32_t fb_id)
 {
     if (!g_drm_dev)
         return 0;
@@ -160,6 +173,8 @@ static struct drm_framebuffer *drm_fb_resolve(uint32_t fb_id)
     }
     struct drm_gem_object *gem = drm_gem_lookup_handle(g_drm_dev, fb_id);
     if (!gem || !gem->phys)
+        return 0;
+    if (!file || gem->owner != file)
         return 0;
     /* Fall back to the first crtc's geometry when the gem does not
        carry pitch/height information. */
@@ -190,7 +205,7 @@ static long drm_ioctl_page_flip(struct drm_file *file, void *arg)
 
     /* Resolve the target framebuffer: either a registered framebuffer
        or a raw GEM handle (wrapped on demand). */
-    struct drm_framebuffer *fb = drm_fb_resolve(pf->fb_id);
+    struct drm_framebuffer *fb = drm_fb_resolve(file, pf->fb_id);
     if (!fb || !fb->gem)
         return -1;
 
@@ -283,6 +298,7 @@ static long drm_ioctl_gem_create(struct drm_file *file, void *arg)
     struct drm_gem_object *gem = drm_gem_alloc(g_drm_dev, req->size);
     if (!gem)
         return -1;
+    gem->owner = file;
     req->handle = gem->handle;
     return 0;
 }
@@ -295,7 +311,7 @@ static long drm_ioctl_gem_mmap(struct drm_file *file, void *arg)
     /* Offset encoding: high 32 bits = GEM handle, low 32 = byte offset.
        drm_sys_mmap() decodes this and maps the gem pages userside. */
     struct drm_gem_object *gem = drm_gem_lookup_handle(g_drm_dev, req->handle);
-    if (!gem)
+    if (!gem || gem->owner != file)
         return -1;
     req->offset = ((uint64_t)req->handle << 32);
     req->size = gem->size;
@@ -311,7 +327,7 @@ static long drm_ioctl_gem_free(struct drm_file *file, void *arg)
     if (req->handle == 0)
         return -1;
     struct drm_gem_object *gem = drm_gem_lookup_handle(g_drm_dev, req->handle);
-    if (!gem)
+    if (!gem || gem->owner != file)
         return -1;
     drm_gem_free(gem);
     return 0;
@@ -355,7 +371,11 @@ static long drm_ioctl_get_caps(struct drm_file *file, void *arg)
 static long drm_ioctl_set_master(struct drm_file *file, void *arg)
 {
     (void)arg;
-    if (!g_drm_dev)
+    if (!g_drm_dev || !file)
+        return -1;
+    /* Only the system role may take the DRM master role. */
+    struct thread *t = sched_current();
+    if (!t || t->role != ROLE_SYSTEM)
         return -1;
     if (g_drm_dev->master_file && g_drm_dev->master_file != file)
         return -1; /* EBUSY: another client is master */
@@ -369,7 +389,7 @@ static long drm_ioctl_set_master(struct drm_file *file, void *arg)
 static long drm_ioctl_drop_master(struct drm_file *file, void *arg)
 {
     (void)arg;
-    if (!g_drm_dev || !g_drm_dev->master_file)
+    if (!g_drm_dev || !g_drm_dev->master_file || !file)
         return -1;
     if (g_drm_dev->master_file != file)
         return -1;
@@ -452,7 +472,7 @@ static long drm_ioctl_set_atomic(struct drm_file *file, void *arg)
         }
         if (req->fb_id)
         {
-            struct drm_framebuffer *fb = drm_fb_resolve(req->fb_id);
+            struct drm_framebuffer *fb = drm_fb_resolve(file, req->fb_id);
             if (!fb || !fb->gem)
                 return -1;
             c->fb = fb;
@@ -462,6 +482,42 @@ static long drm_ioctl_set_atomic(struct drm_file *file, void *arg)
         }
     }
     return 0;
+}
+
+/* ---- ioctl argument sizing ----
+   Each DRM ioctl has its own argument struct; the syscall layer must copy
+   exactly that many bytes (in and out), not a fixed 64. */
+
+#define DRM_IOCTL_MAX_ARG 512
+static uint8_t g_drm_ioctl_buf[DRM_IOCTL_MAX_ARG];
+
+/* Returns the size of the ioctl argument buffer for `op`, 0 for ops that
+   take no argument, or (size_t)-1 for an unknown op. */
+static size_t drm_ioctl_arg_size(uint32_t op)
+{
+    switch (op)
+    {
+        case DRM_IOCTL_GET_RESOURCES:   return sizeof(struct drm_resource);
+        case DRM_IOCTL_GET_CONNECTOR:   return sizeof(struct drm_connector_info);
+        case DRM_IOCTL_GET_CRTC:        return sizeof(struct drm_crtc_info);
+        case DRM_IOCTL_SET_CRTC:        return sizeof(struct drm_mode_crtc);
+        case DRM_IOCTL_PAGE_FLIP:       return sizeof(struct drm_mode_page_flip);
+        case DRM_IOCTL_DIRTYFB:         return sizeof(struct drm_mode_dirtyfb);
+        case DRM_IOCTL_GEM_CREATE:      return sizeof(struct drm_gem_create);
+        case DRM_IOCTL_GEM_MMAP:        return sizeof(struct drm_gem_mmap);
+        case DRM_IOCTL_GEM_FREE:        return sizeof(struct drm_gem_free);
+        case DRM_IOCTL_GET_MODE:        return sizeof(uint32_t) * 5;
+        case DRM_IOCTL_GET_CAPS:        return sizeof(struct drm_get_caps);
+        case DRM_IOCTL_GET_PLANES:      return sizeof(struct drm_plane_list);
+        case DRM_IOCTL_GET_VBLANK:
+            return sizeof(struct drm_vblank_req) + sizeof(struct drm_vblank);
+        case DRM_IOCTL_SET_ATOMIC:      return sizeof(struct drm_atomic_commit);
+        case DRM_IOCTL_SET_MASTER:
+        case DRM_IOCTL_DROP_MASTER:
+            return 0;
+        default:
+            return (size_t)-1;
+    }
 }
 
 /* ---- main ioctl dispatcher ---- */
@@ -510,40 +566,15 @@ int drm_ioctl(struct drm_file *file, uint32_t op, void *arg)
 
 /* ---- C ABI for syscall layer ---- */
 
-int drm_sys_open(const char *path, int flags)
-{
-    (void)path; (void)flags;
-    if (!g_drm_dev)
-        return -1;
-    struct drm_file *file = drm_file_alloc();
-    if (!file)
-        return -1;
-    file->dev = g_drm_dev;
-    /* Return a pseudo-fd; the VFS layer will map this. For now use index. */
-    for (int i = 0; i < DRM_MAX_FILES; i++)
-    {
-        if (&g_drm_files[i] == file)
-            return i;
-    }
-    return -1;
-}
-
-int drm_sys_close(int fd)
-{
-    if (fd < 0 || fd >= DRM_MAX_FILES)
-        return -1;
-    drm_file_free(&g_drm_files[fd]);
-    return 0;
-}
-
 long drm_sys_read(int fd, void *buf, size_t len)
 {
-    (void)fd; (void)buf; (void)len;
+    struct drm_file *file = drm_file_for_fd(fd);
+    (void)buf; (void)len;
     /* GET_MODE via read for compat */
     if (len == sizeof(uint32_t) * 5)
     {
         uint32_t out[5];
-        long r = drm_ioctl_get_mode(0, out);
+        long r = drm_ioctl_get_mode(file, out);
         if (r < 0)
             return r;
         __builtin_memcpy(buf, out, sizeof(out));
@@ -554,7 +585,9 @@ long drm_sys_read(int fd, void *buf, size_t len)
 
 long drm_sys_write(int fd, const void *buf, size_t len)
 {
-    (void)fd;
+    struct drm_file *file = drm_file_for_fd(fd);
+    if (!file)
+        return -1;
     if (!g_drm_dev)
         return -1;
     if (len < sizeof(struct drm_cmd))
@@ -563,7 +596,7 @@ long drm_sys_write(int fd, const void *buf, size_t len)
     __builtin_memcpy(&cmd, buf, sizeof(cmd));
     if (cmd.magic != DRM_IOCTL_MAGIC)
         return -1;
-    long r = drm_ioctl(0, cmd.op, (void *)cmd.args);
+    long r = drm_ioctl(file, cmd.op, (void *)cmd.args);
     if (r < 0)
         return r;
     /* Copy results back to userspace (in-out ioctl-over-write, like dri.c).
@@ -574,14 +607,16 @@ long drm_sys_write(int fd, const void *buf, size_t len)
 
 long drm_sys_mmap(int fd, uint64_t off, uint64_t virt, size_t len, uint64_t flags)
 {
-    (void)fd;
+    (void)flags;
     if (!g_drm_dev)
         return -1;
+    /* Only the file that created a GEM may map it. */
+    struct drm_file *file = drm_file_for_fd(fd);
     /* Offset encoding: high 32 = GEM handle, low 32 = byte offset. */
     uint32_t handle = (uint32_t)(off >> 32);
     uint32_t byte_off = (uint32_t)(off & 0xFFFFFFFFu);
     struct drm_gem_object *gem = drm_gem_lookup_handle(g_drm_dev, handle);
-    if (!gem)
+    if (!gem || !file || gem->owner != file)
         return -1;
     if (byte_off >= gem->size)
         return -1;
@@ -608,20 +643,33 @@ long drm_sys_mmap(int fd, uint64_t off, uint64_t virt, size_t len, uint64_t flag
 
 long drm_sys_ioctl(int fd, uint32_t op, void *arg)
 {
-    (void)fd;
     if (!g_drm_dev)
         return -1;
+    struct drm_file *file = drm_file_for_fd(fd);
+    if (!file)
+        return (uint64_t)-EBADF;
     if (!arg)
-        return drm_ioctl(0, op, 0);
+        return (uint64_t)drm_ioctl(file, op, 0);
+    size_t sz = drm_ioctl_arg_size(op);
+    if (sz == (size_t)-1)
+        return (uint64_t)-EINVAL;
+    if (sz == 0)
+        return (uint64_t)drm_ioctl(file, op, 0);
+    if (sz > sizeof(g_drm_ioctl_buf))
+        return (uint64_t)-EINVAL;
     /* ioctl arguments live in userspace; copy into a kernel buffer so the
        ioctl handlers (which expect kernel pointers) operate on safe memory,
-       then copy any in/out results back. */
-    uint8_t buf[64];
-    if (copy_from_user(buf, arg, sizeof(buf)) < 0)
-        return -1;
-    long r = drm_ioctl(0, op, buf);
+       then copy any in/out results back. Only the bytes the op's struct
+       needs are copied, so a struct at the very end of a mapping is not
+       rejected with EFAULT. */
+    if (copy_from_user(g_drm_ioctl_buf, arg, sz) < 0)
+        return (uint64_t)-EFAULT;
+    long r = drm_ioctl(file, op, g_drm_ioctl_buf);
     if (r >= 0)
-        copy_to_user(arg, buf, sizeof(buf));
+    {
+        if (copy_to_user(arg, g_drm_ioctl_buf, sz) < 0)
+            return (uint64_t)-EFAULT;
+    }
     return r;
 }
 
@@ -695,6 +743,14 @@ int drm_init(void)
     dev->ops = drm_dev_ops;
     device_register(dev);
     printk("DRM: core initialized (card0 -> /devices/card0)\n");
+
+    /* Default DRM file: ioctls that arrive without a per-open file (the
+       device read/write path passes fd 0) resolve to this one. */
+    {
+        struct drm_file *df = drm_file_alloc();
+        if (df)
+            df->dev = g_drm_dev;
+    }
 
     /* Initialize KMS + GEM + GOP driver */
     if (gop_drm_init() < 0)

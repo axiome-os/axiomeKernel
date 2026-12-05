@@ -10,11 +10,18 @@ struct axw_conn;
 long axw_dev_read_conn(struct axw_conn *c, void *buf, size_t len);
 long axw_dev_write_conn(struct axw_conn *c, const void *buf, size_t len);
 
-/* Create a new axw connection (called from sys_open). Returns conn index or -1. */
-int axw_dev_open_conn(void);
+/* Create a new axw connection (called from sys_open).
+   `pid` is the pid of the opening thread, stored for identity checks. */
+int axw_dev_open_conn(int pid);
 
 /* Get connection by index. */
 struct axw_conn *axw_dev_conn_at(int index);
+
+/* Pid of the process that opened connection `index` (or -1). */
+int axw_dev_conn_pid(int index);
+
+/* Number of live connections. */
+int axw_dev_conn_count(void);
 
 /* Increment the connection's reference count. */
 void axw_dev_ref_conn(int index);

@@ -31,6 +31,11 @@ int vmm_unmap_page(uint64_t virt)
     return mmu_unmap(0, virt);
 }
 
+int vmm_unmap_page_in(struct mmu_root *root, uint64_t virt)
+{
+    return mmu_unmap(root, virt);
+}
+
 int vmm_protect_page(struct mmu_root *root, uint64_t virt, uint32_t flags)
 {
     return mmu_protect(root, virt, flags);

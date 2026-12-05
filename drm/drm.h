@@ -85,6 +85,7 @@ struct drm_gem_object {
     uint64_t pages;
     int refcount;
     int mapped;
+    struct drm_file *owner;      /* file that created the gem */
 };
 
 /* ---- global DRM device (defined in drm.c) ---- */
@@ -123,8 +124,6 @@ void *drm_gem_mmap(struct drm_gem_object *gem, uint64_t offset, size_t len);
 extern "C" {
 #endif
 
-int drm_sys_open(const char *path, int flags);
-int drm_sys_close(int fd);
 long drm_sys_read(int fd, void *buf, size_t len);
 long drm_sys_write(int fd, const void *buf, size_t len);
 long drm_sys_mmap(int fd, uint64_t off, uint64_t virt, size_t len, uint64_t flags);

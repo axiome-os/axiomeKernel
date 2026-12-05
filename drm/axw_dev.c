@@ -24,6 +24,7 @@ struct axw_conn {
     int used;
     int refs;               /* number of fds referencing this connection */
     int is_server;          /* first opener = compositor */
+    int pid;                /* pid of the process that opened this conn */
     uint32_t id;            /* connection id (1-based) */
     struct axw_msg_hdr rxq[AXW_QUEUE_DEPTH];
     uint32_t rx_args[AXW_QUEUE_DEPTH][AXW_MAX_ARGS];
@@ -46,6 +47,23 @@ static struct axw_conn *conn_at(int index)
 struct axw_conn *axw_dev_conn_at(int index)
 {
     return conn_at(index);
+}
+
+/* Pid of the process that opened connection `index` (or -1). */
+int axw_dev_conn_pid(int index)
+{
+    struct axw_conn *c = conn_at(index);
+    return c ? c->pid : -1;
+}
+
+/* Number of live connections. */
+int axw_dev_conn_count(void)
+{
+    int n = 0;
+    for (int i = 0; i < AXW_MAX_CONNS; i++)
+        if (conn_at(i))
+            n++;
+    return n;
 }
 
 void axw_dev_ref_conn(int index)
@@ -94,8 +112,11 @@ long axw_dev_write_conn(struct axw_conn *c, const void *buf, size_t len)
 
     if (c->is_server)
     {
-        /* Server broadcasting: deliver to all client connections */
+        /* Server broadcasting: deliver to all client connections.
+           A target whose queue is full is a drop: report it instead of
+           silently losing the message. */
         int delivered = 0;
+        int dropped = 0;
         for (int i = 0; i < AXW_MAX_CONNS; i++)
         {
             struct axw_conn *t = conn_at(i);
@@ -118,8 +139,14 @@ long axw_dev_write_conn(struct axw_conn *c, const void *buf, size_t len)
                 t->rx_count++;
                 delivered++;
             }
+            else
+            {
+                dropped++;
+            }
             spin_unlock_irq(&t->lock, f2);
         }
+        if (delivered > 0 && dropped > 0)
+            return -1; /* some clients dropped the message */
         return delivered > 0 ? (long)total : -1;
     }
     else
@@ -149,7 +176,7 @@ long axw_dev_write_conn(struct axw_conn *c, const void *buf, size_t len)
     }
 }
 
-int axw_dev_open_conn(void)
+int axw_dev_open_conn(int pid)
 {
     for (int i = 0; i < AXW_MAX_CONNS; i++)
     {
@@ -159,6 +186,7 @@ int axw_dev_open_conn(void)
             __builtin_memset(c, 0, sizeof(*c));
             c->used = 1;
             c->refs = 1;
+            c->pid = pid;
             c->id = (uint32_t)(i + 1);
             c->rx_tail = 0;
             c->rx_count = 0;

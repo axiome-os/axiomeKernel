@@ -693,11 +693,17 @@ static uint64_t sys_open(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uin
     vfs_ensure_proc();
     struct thread *t = sched_current();
 
-    /* Graphics/input device access control.
-       Opening /dev/dri/card0 (or /devices/dri0 compat) is allowed for any
-       role, but DRM master/ioctl operations require ROLE_SYSTEM (enforced in
-       drm_ioctl SET_MASTER). Regular users reach the desktop through the
-       display server, never raw hardware. */
+    /* DRM access control: only the system role may open the raw DRM
+       device (/dev/dri/card0, /devices/card0, /devices/dri0).
+       Regular users reach the desktop through the display server, never
+       raw hardware. */
+    if (strncmp(path, "/dev/dri/card0", 14) == 0 ||
+        strcmp(path, "/devices/card0") == 0 ||
+        strcmp(path, "/devices/dri0") == 0)
+    {
+        if (!t || t->role != ROLE_SYSTEM)
+            return (uint64_t)-EACCES;
+    }
     if (strncmp(path, "/dev/dri/card0", 14) == 0)
     {
         /* Translate /dev/dri/card0 → /Devices/card0 for devfs lookup. */
@@ -788,7 +794,7 @@ static uint64_t sys_open(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uin
         if (dn->dev && dn->dev->type == DEV_CHAR &&
             dn->dev->major == 229 && dn->dev->minor == 0)
         {
-            int ci = axw_dev_open_conn();
+            int ci = axw_dev_open_conn(t->pid);
             if (ci >= 0)
                 t->fds[fd].priv = (void *)(uintptr_t)(ci + 1); /* 1-based */
         }
@@ -2104,9 +2110,9 @@ struct shm_obj {
     int used;
     void *phys;
     uint64_t pages;
+    uint32_t refs;      /* shm_attach() callers: frames must live while > 0 */
 };
 static struct shm_obj g_shm[SHM_MAX];
-static int g_shm_next_id;
 
 static uint64_t sys_shm_create(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
 {
@@ -2115,6 +2121,9 @@ static uint64_t sys_shm_create(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a
     if (bytes == 0)
         return (uint64_t)(-1);
     uint64_t pages = (bytes + PAGE_SIZE - 1) / PAGE_SIZE;
+    /* A segment lives in its own SHM_SLOT (8 MiB). */
+    if (pages > SHM_SLOT / PAGE_SIZE)
+        return (uint64_t)(-1);
     int s = -1;
     for (int i = 0; i < SHM_MAX; i++)
         if (!g_shm[i].used) { s = i; break; }
@@ -2123,11 +2132,23 @@ static uint64_t sys_shm_create(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a
     void *phys = pmm_alloc_frames(pages);
     if (!phys)
         return (uint64_t)(-1);
+    __builtin_memset(&g_shm[s], 0, sizeof(g_shm[s]));
     g_shm[s].used = 1;
-    g_shm[s].id = ++g_shm_next_id;
+    /* The id is the slot index + 1, so a freed slot's id is reused by
+       the next create (VA = SHM_BASE + (id - 1) * SHM_SLOT stays valid). */
+    g_shm[s].id = s + 1;
     g_shm[s].phys = phys;
     g_shm[s].pages = pages;
     return (uint64_t)g_shm[s].id;
+}
+
+/* Returns the shm object for `id`, or 0. */
+static struct shm_obj *shm_obj_find(int id)
+{
+    for (int i = 0; i < SHM_MAX; i++)
+        if (g_shm[i].used && g_shm[i].id == id)
+            return &g_shm[i];
+    return 0;
 }
 
 static uint64_t sys_shm_attach(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
@@ -2137,22 +2158,35 @@ static uint64_t sys_shm_attach(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a
     struct thread *t = sched_current();
     if (!t)
         return (uint64_t)(-1);
-    int s = -1;
-    for (int i = 0; i < SHM_MAX; i++)
-        if (g_shm[i].used && g_shm[i].id == id) { s = i; break; }
-    if (s < 0)
+    struct shm_obj *o = shm_obj_find(id);
+    if (!o)
         return (uint64_t)(-1);
-    uint64_t va = SHM_BASE + (uint64_t)(id - 1) * SHM_SLOT;
-    uint64_t phys = (uint64_t)g_shm[s].phys;
-    for (uint64_t p = 0; p < g_shm[s].pages; p++)
+    uint64_t va = SHM_BASE + (uint64_t)(o->id - 1) * SHM_SLOT;
+    uint64_t phys = (uint64_t)o->phys;
+    uint64_t new_pages = 0;
+    for (uint64_t p = 0; p < o->pages; p++)
     {
-        /* MMU_SHARED: these frames belong to the segment, not to this
-           process — the exit path must never return them to the PMM
-           (otherwise the next thread stack can land on live pixels). */
-        if (vmm_map_page_in(t->mmu, va + p * PAGE_SIZE, phys + p * PAGE_SIZE,
-                             MMU_USER | MMU_WRITE | MMU_SHARED) < 0)
-            return (uint64_t)(-1);
+        uint64_t vaddr = va + p * PAGE_SIZE;
+        /* Idempotent: attaching the same id twice from one process is a
+           no-op (the mapping already exists in this root). */
+        if (vmm_virt_to_phys_in(t->mmu, vaddr) == 0)
+        {
+            /* MMU_SHARED: these frames belong to the segment, not to this
+               process — the exit path must never return them to the PMM
+               (otherwise the next thread stack can land on live pixels). */
+            if (vmm_map_page_in(t->mmu, vaddr, phys + p * PAGE_SIZE,
+                                 MMU_USER | MMU_WRITE | MMU_SHARED) < 0)
+            {
+                /* Roll back the pages mapped by this call. */
+                for (uint64_t q = 0; q < new_pages; q++)
+                    vmm_unmap_page_in(t->mmu, va + q * PAGE_SIZE);
+                return (uint64_t)(-1);
+            }
+            new_pages++;
+        }
     }
+    /* The segment's frames are now referenced by this mapping. */
+    o->refs++;
     return va;
 }
 
@@ -2163,15 +2197,20 @@ static uint64_t sys_shm_destroy(uint64_t a1, uint64_t a2, uint64_t a3,
     int id = (int)a1;
     for (int i = 0; i < SHM_MAX; i++)
     {
-        if (g_shm[i].used && g_shm[i].id == id)
+        if (!g_shm[i].used || g_shm[i].id != id)
+            continue;
+        if (g_shm[i].refs > 0)
         {
-            pmm_free_frames(g_shm[i].phys, g_shm[i].pages);
-            g_shm[i].used = 0;
-            g_shm[i].id = 0;
-            g_shm[i].phys = 0;
-            g_shm[i].pages = 0;
-            return 0;
+            /* Another process still maps this segment: keep the frames
+               alive (freeing them now would leave a use-after-free
+               read for those mappings). */
+            g_shm[i].refs--;
+            if (g_shm[i].refs > 0)
+                return 0;
         }
+        pmm_free_frames(g_shm[i].phys, g_shm[i].pages);
+        __builtin_memset(&g_shm[i], 0, sizeof(g_shm[i]));
+        return 0;
     }
     return (uint64_t)(-1);
 }
