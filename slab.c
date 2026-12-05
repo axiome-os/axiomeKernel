@@ -101,8 +101,11 @@ void *kmalloc(size_t size)
     int idx = size_to_idx(size);
     if (idx < 0)
     {
-        /* Large allocation: back it with whole pages. */
-        uint64_t npages = (size + sizeof(struct big_hdr) + PAGE_SIZE - 1) / PAGE_SIZE;
+        /* Large allocation: back it with whole pages. The data
+           pointer is rounded up to a 16-byte boundary below, so
+           reserve room for that padding too. */
+        uintptr_t data_off = (sizeof(struct big_hdr) + 15) & ~(uintptr_t)15;
+        uint64_t npages = (data_off + size + PAGE_SIZE - 1) / PAGE_SIZE;
         uint64_t phys = (uint64_t)pmm_alloc_frames(npages);
         if (!phys)
             return 0;
