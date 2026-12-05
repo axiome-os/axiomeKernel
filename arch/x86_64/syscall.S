@@ -53,6 +53,7 @@ syscall_entry:
     mov rcx, [rsp + 8*9]
     mov r8,  [rsp + 8*8]
     mov r9,  [rsp + 8*7]
+    mov r10, [rsp + 8*6]
     call syscall_dispatch
 
     pop r15

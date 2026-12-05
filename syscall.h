@@ -36,7 +36,7 @@ struct utsname {
 
 void syscall_init(void);
 uint64_t syscall_dispatch(uint64_t n, uint64_t a1, uint64_t a2, uint64_t a3,
-                          uint64_t a4, uint64_t a5);
+                          uint64_t a4, uint64_t a5, uint64_t a6);
 
 /* Validated userspace access (copy-in / copy-out). See kernel/syscall.c. */
 int user_range_ok(uint64_t uptr, size_t n, int write);

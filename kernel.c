@@ -231,7 +231,7 @@ void kmain(struct axboot_info *info)
     klog_init_late();
     splash_set_progress(880);
 
-    uint64_t sys_ret = syscall_dispatch(SYS_PRINT, (uint64_t)"hello from syscall dispatch", 0, 0, 0, 0);
+    uint64_t sys_ret = syscall_dispatch(SYS_PRINT, (uint64_t)"hello from syscall dispatch", 0, 0, 0, 0, 0);
     printk("Syscall dispatch returned: %lu\n", sys_ret);
 
     exec_init_from_disk();

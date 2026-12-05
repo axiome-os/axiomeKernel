@@ -60,7 +60,7 @@ static uint64_t sys_write_pipe(struct vfs_file *f, const char *s, size_t len);
 
 extern void syscall_entry(void);
 
-typedef uint64_t (*syscall_fn)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+typedef uint64_t (*syscall_fn)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 
 /* ---- validated userspace access (copy-in / copy-out) ----
    Every user pointer crossing the syscall boundary must go through these.
@@ -180,7 +180,7 @@ done:
     return (long)copied;
 }
 
-static uint64_t sys_print(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+static uint64_t sys_print(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     char buf[256];
     if (copy_user_str(a1, buf, sizeof(buf)) < 0)
@@ -190,21 +190,21 @@ static uint64_t sys_print(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, ui
     return 0;
 }
 
-static uint64_t sys_yield(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+static uint64_t sys_yield(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
     sched_yield();
     return 0;
 }
 
-static uint64_t sys_exit(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+static uint64_t sys_exit(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a2; (void)a3; (void)a4; (void)a5;
     sched_exit((int)a1);
     return 0;
 }
 
-static uint64_t sys_fork(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+static uint64_t sys_fork(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
     return (uint64_t)fork_process(syscall_uregs.rip,
@@ -218,14 +218,14 @@ static uint64_t sys_fork(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uin
                                   syscall_uregs.r15);
 }
 
-static uint64_t sys_getpid(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+static uint64_t sys_getpid(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
     struct thread *t = sched_current();
     return (uint64_t)(t ? t->pid : 0);
 }
 
-static uint64_t sys_waitpid(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+static uint64_t sys_waitpid(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a3; (void)a4; (void)a5;
     int pid_filter = (int)a1;
@@ -259,7 +259,7 @@ static uint64_t sys_waitpid(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, 
    -ECHILD when no children remain, or -EAGAIN when children exist but none
    has exited yet. */
 static uint64_t sys_waitpid_nb(uint64_t a1, uint64_t a2, uint64_t a3,
-                               uint64_t a4, uint64_t a5)
+                               uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a3; (void)a4; (void)a5;
     int pid_filter = (int)a1;
@@ -298,7 +298,7 @@ static uint64_t sys_power_check(void)
 }
 
 static uint64_t sys_reboot(uint64_t a1, uint64_t a2, uint64_t a3,
-                           uint64_t a4, uint64_t a5)
+                           uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
     uint64_t deny = sys_power_check();
@@ -310,7 +310,7 @@ static uint64_t sys_reboot(uint64_t a1, uint64_t a2, uint64_t a3,
 }
 
 static uint64_t sys_poweroff(uint64_t a1, uint64_t a2, uint64_t a3,
-                             uint64_t a4, uint64_t a5)
+                             uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
     uint64_t deny = sys_power_check();
@@ -322,7 +322,7 @@ static uint64_t sys_poweroff(uint64_t a1, uint64_t a2, uint64_t a3,
 }
 
 static uint64_t sys_gfx_flip(uint64_t a1, uint64_t a2, uint64_t a3,
-                             uint64_t a4, uint64_t a5)
+                             uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a2; (void)a3; (void)a4; (void)a5;
     uint32_t resource_id = (uint32_t)a1;
@@ -338,7 +338,7 @@ static uint64_t sys_gfx_flip(uint64_t a1, uint64_t a2, uint64_t a3,
    a1 = ctx_id, a2 = cmd buffer (user pointer), a3 = cmd size. */
 static uint64_t sys_gfx_submit_3d(uint64_t a1, uint64_t a2,
                                    uint64_t a3,
-                                   uint64_t a4, uint64_t a5)
+                                   uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a4; (void)a5;
     uint32_t ctx_id = (uint32_t)a1;
@@ -356,7 +356,7 @@ static uint64_t sys_gfx_submit_3d(uint64_t a1, uint64_t a2,
 /* ---- ioctl ---- */
 
 static uint64_t sys_ioctl(uint64_t a1, uint64_t a2, uint64_t a3,
-                          uint64_t a4, uint64_t a5)
+                          uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a4; (void)a5;
     int fd = (int)a1;
@@ -391,7 +391,7 @@ static void con_putchar(char c)
     serial_putchar(COM1, c);
 }
 
-static uint64_t sys_write(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+static uint64_t sys_write(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a4; (void)a5;
     int fd = (int)a1;
@@ -431,7 +431,7 @@ static uint64_t sys_write(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, ui
     return (uint64_t)w;
 }
 
-static uint64_t sys_uname(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+static uint64_t sys_uname(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a2; (void)a3; (void)a4; (void)a5;
     struct utsname *u = (struct utsname *)a1;
@@ -463,9 +463,10 @@ static uint64_t sys_uname(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, ui
     return (uint64_t)r;
 }
 
-static uint64_t sys_mmap(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+static uint64_t sys_mmap(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a5;
+    (void)a6;
     int fd = (int)a1;
     uint64_t off = a2;
     uint64_t virt = a3;
@@ -506,7 +507,7 @@ static uint64_t sys_write_pipe(struct vfs_file *f, const char *s, size_t len)
     return len;
 }
 
-static uint64_t sys_read(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+static uint64_t sys_read(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a4; (void)a5;
     int fd = (int)a1;
@@ -683,7 +684,7 @@ static void make_abs(const char *path, const char *cwd, char *out, size_t outsz)
     vfs_apply_aliases(out);
 }
 
-static uint64_t sys_open(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+static uint64_t sys_open(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a3; (void)a4; (void)a5;
     char path[1024];
@@ -802,7 +803,7 @@ static uint64_t sys_open(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uin
     return (uint64_t)fd;
 }
 
-static uint64_t sys_close(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+static uint64_t sys_close(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a2; (void)a3; (void)a4; (void)a5;
     int fd = (int)a1;
@@ -864,7 +865,7 @@ static uint64_t sys_close(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, ui
     return 0;
 }
 
-static uint64_t sys_mkdir(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+static uint64_t sys_mkdir(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a2; (void)a3; (void)a4; (void)a5;
     char path[1024];
@@ -880,7 +881,7 @@ static uint64_t sys_mkdir(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, ui
     return 0;
 }
 
-static uint64_t sys_unlink(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+static uint64_t sys_unlink(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a2; (void)a3; (void)a4; (void)a5;
     char path[1024];
@@ -906,7 +907,7 @@ static uint64_t sys_unlink(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, u
 /* Verify a username/password pair against the kernel user database (issue
    #32: the libc sys_authenticate used to be an unused -1 stub). Returns the
    user's uid on success, -1 on bad credentials. */
-static uint64_t sys_authenticate(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+static uint64_t sys_authenticate(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a3; (void)a4; (void)a5;
     char user[64], pass[128];
@@ -917,7 +918,7 @@ static uint64_t sys_authenticate(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t
     return (uint64_t)security_authenticate(user, pass);
 }
 
-static uint64_t sys_rmdir(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+static uint64_t sys_rmdir(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a2; (void)a3; (void)a4; (void)a5;
     char path[1024];
@@ -953,7 +954,7 @@ static uint64_t sys_rmdir(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, ui
     return 0;
 }
 
-static uint64_t sys_readdir(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+static uint64_t sys_readdir(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a4; (void)a5;
     char path[1024];
@@ -1004,7 +1005,7 @@ static uint64_t sys_readdir(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, 
     return (uint64_t)count;
 }
 
-static uint64_t sys_chdir(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+static uint64_t sys_chdir(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a2; (void)a3; (void)a4; (void)a5;
     char path[1024];
@@ -1029,7 +1030,7 @@ static uint64_t sys_chdir(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, ui
     return 0;
 }
 
-static uint64_t sys_getcwd(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+static uint64_t sys_getcwd(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a3; (void)a4; (void)a5;
     char *ubuf = (char *)a1;
@@ -1043,7 +1044,7 @@ static uint64_t sys_getcwd(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, u
     return (uint64_t)copy_to_user(ubuf, t->cwd, l + 1);
 }
 
-static uint64_t sys_fstat(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+static uint64_t sys_fstat(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a3; (void)a4; (void)a5;
     int fd = (int)a1;
@@ -1068,7 +1069,7 @@ static uint64_t sys_fstat(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, ui
 /* Path-based stat() (issue #28). Unlike the stat() helper in libc, this does
    not require opening the file first, so it works on directories and on
    files that cannot be opened read-only. */
-static uint64_t sys_stat(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+static uint64_t sys_stat(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a3; (void)a4; (void)a5;
     char path[1024];
@@ -1096,7 +1097,7 @@ static uint64_t sys_stat(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uin
     return (uint64_t)copy_to_user(ust, &st, sizeof(st));
 }
 
-static uint64_t sys_dup2(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+static uint64_t sys_dup2(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a3; (void)a4; (void)a5;
     int oldfd = (int)a1;
@@ -1111,7 +1112,7 @@ static uint64_t sys_dup2(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uin
         return (uint64_t)newfd;
     if (t->fds[newfd].used)
     {
-        uint64_t r = sys_close((uint64_t)newfd, 0, 0, 0, 0);
+        uint64_t r = sys_close((uint64_t)newfd, 0, 0, 0, 0, 0);
         if (r == (uint64_t)-1)
             return (uint64_t)-1;
     }
@@ -1134,7 +1135,7 @@ static uint64_t sys_dup2(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uin
     return (uint64_t)newfd;
 }
 
-static uint64_t sys_pipe(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+static uint64_t sys_pipe(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a2; (void)a3; (void)a4; (void)a5;
     int *ufds = (int *)a1;
@@ -1175,7 +1176,7 @@ static uint64_t sys_pipe(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uin
     return 0;
 }
 
-static uint64_t sys_mkfifo(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+static uint64_t sys_mkfifo(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a2; (void)a3; (void)a4; (void)a5;
     char path[1024];
@@ -1190,14 +1191,14 @@ static uint64_t sys_mkfifo(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, u
     return 0;
 }
 
-static uint64_t sys_drv_rescan(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+static uint64_t sys_drv_rescan(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
     driver_rescan();
     return 0;
 }
 
-static uint64_t sys_mount(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+static uint64_t sys_mount(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a4; (void)a5;
     int fstype = (int)a1;
@@ -1225,7 +1226,7 @@ static uint64_t sys_mount(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, ui
     return (uint64_t)-1;
 }
 
-static uint64_t sys_umount(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+static uint64_t sys_umount(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a2; (void)a3; (void)a4; (void)a5;
     char mp[1024];
@@ -1263,7 +1264,7 @@ static int try_exec_path(const char *path, int argc, char **argv)
 }
 
 static uint64_t sys_execve(uint64_t a1, uint64_t a2, uint64_t a3,
-                           uint64_t a4, uint64_t a5)
+                           uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a4; (void)a5;
     char path[1024];
@@ -1344,7 +1345,7 @@ static uint64_t sys_execve(uint64_t a1, uint64_t a2, uint64_t a3,
 
 static const char *kpath_dirs[] = { "/", "/bin", "/Binaries", 0 };
 
-static uint64_t sys_spawn_cmd(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+static uint64_t sys_spawn_cmd(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a3; (void)a4; (void)a5;
     const char *u_cmd = (const char *)a1;
@@ -1414,7 +1415,7 @@ static uint64_t sys_spawn_cmd(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4
     return (uint64_t)(-1);
 }
 
-static uint64_t sys_ps(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+static uint64_t sys_ps(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a3; (void)a4; (void)a5;
     struct proc_info *ubuf = (struct proc_info *)a1;
@@ -1440,13 +1441,13 @@ static uint64_t sys_ps(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint6
 
 /* ---- sockets (Phase 13) ---- */
 
-static uint64_t sys_socket_create(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+static uint64_t sys_socket_create(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a3; (void)a4; (void)a5;
     return (uint64_t)sock_create((int)a1, (int)a2, 0);
 }
 
-static uint64_t sys_socket_bind(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+static uint64_t sys_socket_bind(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a4; (void)a5;
     int addrlen = (int)a3;
@@ -1458,7 +1459,7 @@ static uint64_t sys_socket_bind(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t 
     return (uint64_t)sock_bind((int)a1, (const struct sockaddr *)&sin, addrlen);
 }
 
-static uint64_t sys_socket_connect(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+static uint64_t sys_socket_connect(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a4; (void)a5;
     int addrlen = (int)a3;
@@ -1470,7 +1471,7 @@ static uint64_t sys_socket_connect(uint64_t a1, uint64_t a2, uint64_t a3, uint64
     return (uint64_t)sock_connect((int)a1, (const struct sockaddr *)&sin, addrlen);
 }
 
-static uint64_t sys_socket_send(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+static uint64_t sys_socket_send(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a4; (void)a5;
     size_t len = (size_t)a3;
@@ -1479,7 +1480,7 @@ static uint64_t sys_socket_send(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t 
     return (uint64_t)sock_send((int)a1, (const void *)a2, len);
 }
 
-static uint64_t sys_socket_recv(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+static uint64_t sys_socket_recv(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a4; (void)a5;
     size_t max = (size_t)a3;
@@ -1503,19 +1504,19 @@ static uint64_t sys_socket_recv(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t 
     return (uint64_t)got;
 }
 
-static uint64_t sys_socket_close(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+static uint64_t sys_socket_close(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a2; (void)a3; (void)a4; (void)a5;
     return (uint64_t)sock_close((int)a1);
 }
 
-static uint64_t sys_socket_listen(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+static uint64_t sys_socket_listen(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a2; (void)a3; (void)a4; (void)a5;
     return (uint64_t)sock_listen((int)a1);
 }
 
-static uint64_t sys_socket_accept(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+static uint64_t sys_socket_accept(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a2; (void)a3; (void)a4; (void)a5;
     return (uint64_t)sock_accept((int)a1);
@@ -1523,7 +1524,7 @@ static uint64_t sys_socket_accept(uint64_t a1, uint64_t a2, uint64_t a3, uint64_
 
 /* ---- DNS / ICMP services (Phase 13) ---- */
 
-static uint64_t sys_dns_resolve(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+static uint64_t sys_dns_resolve(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a3; (void)a4; (void)a5;
     char name[256];
@@ -1542,7 +1543,7 @@ static uint64_t sys_dns_resolve(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t 
     return 0;
 }
 
-static uint64_t sys_ping(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+static uint64_t sys_ping(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a4; (void)a5;
     uint32_t rtt = 0;
@@ -1560,7 +1561,7 @@ static uint64_t sys_ping(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uin
 
 /* ---- signals (Phase 11) ---- */
 
-static uint64_t sys_sigaction(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+static uint64_t sys_sigaction(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a4; (void)a5;
     int sig = (int)a1;
@@ -1601,7 +1602,7 @@ static void kill_fn(struct thread *t, void *arg)
     t->sig_pending |= (1ULL << ka->sig);
 }
 
-static uint64_t sys_kill(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+static uint64_t sys_kill(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a3; (void)a4; (void)a5;
     int pid = (int)a1;
@@ -1644,7 +1645,7 @@ static uint64_t sys_kill(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uin
     return (uint64_t)(-1);
 }
 
-static uint64_t sys_sigreturn(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+static uint64_t sys_sigreturn(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
     struct thread *t = sched_current();
@@ -1681,49 +1682,49 @@ static uint64_t sys_sigreturn(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4
  * User rank system: identity / capability syscalls
  * ================================================================ */
 
-static uint64_t sys_getuid(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+static uint64_t sys_getuid(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a1;(void)a2;(void)a3;(void)a4;(void)a5;
     struct thread *t = sched_current();
     return (uint64_t)(t ? t->uid : 0);
 }
 
-static uint64_t sys_geteuid(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+static uint64_t sys_geteuid(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a1;(void)a2;(void)a3;(void)a4;(void)a5;
     struct thread *t = sched_current();
     return (uint64_t)(t ? t->euid : 0);
 }
 
-static uint64_t sys_getgid(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+static uint64_t sys_getgid(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a1;(void)a2;(void)a3;(void)a4;(void)a5;
     struct thread *t = sched_current();
     return (uint64_t)(t ? t->gid : 0);
 }
 
-static uint64_t sys_getegid(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+static uint64_t sys_getegid(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a1;(void)a2;(void)a3;(void)a4;(void)a5;
     struct thread *t = sched_current();
     return (uint64_t)(t ? t->egid : 0);
 }
 
-static uint64_t sys_getrole(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+static uint64_t sys_getrole(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a1;(void)a2;(void)a3;(void)a4;(void)a5;
     struct thread *t = sched_current();
     return (uint64_t)(t ? (int)t->role : 0);
 }
 
-static uint64_t sys_getcap(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+static uint64_t sys_getcap(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a1;(void)a2;(void)a3;(void)a4;(void)a5;
     struct thread *t = sched_current();
     return (uint64_t)(t ? t->caps_eff : 0);
 }
 
-static uint64_t sys_setuid(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+static uint64_t sys_setuid(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a2;(void)a3;(void)a4;(void)a5;
     struct thread *t = sched_current();
@@ -1740,7 +1741,7 @@ static uint64_t sys_setuid(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, u
     return 0;
 }
 
-static uint64_t sys_setgid(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+static uint64_t sys_setgid(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a2;(void)a3;(void)a4;(void)a5;
     struct thread *t = sched_current();
@@ -1754,7 +1755,7 @@ static uint64_t sys_setgid(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, u
     return 0;
 }
 
-static uint64_t sys_setcap(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+static uint64_t sys_setcap(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a2;(void)a3;(void)a4;(void)a5;
     struct thread *t = sched_current();
@@ -1766,7 +1767,7 @@ static uint64_t sys_setcap(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, u
     return 0;
 }
 
-static uint64_t sys_getpwnam(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+static uint64_t sys_getpwnam(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a4;(void)a5;
     uid_t *uout = (uid_t *)a2;
@@ -1789,7 +1790,7 @@ static uint64_t sys_getpwnam(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
     return 0;
 }
 
-static uint64_t sys_reload_users(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+static uint64_t sys_reload_users(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a1;(void)a2;(void)a3;(void)a4;(void)a5;
     struct thread *t = sched_current();
@@ -1813,7 +1814,7 @@ static int module_privileged(void)
     return (t->caps_prm & CAP_SYS_ADMIN) ? 1 : 0;
 }
 
-static uint64_t sys_module_load(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+static uint64_t sys_module_load(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a2; (void)a3; (void)a4; (void)a5;
     if (!module_privileged())
@@ -1824,7 +1825,7 @@ static uint64_t sys_module_load(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t 
     return (uint64_t)module_load_file(path);
 }
 
-static uint64_t sys_module_unload(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+static uint64_t sys_module_unload(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a2; (void)a3; (void)a4; (void)a5;
     if (!module_privileged())
@@ -1835,7 +1836,7 @@ static uint64_t sys_module_unload(uint64_t a1, uint64_t a2, uint64_t a3, uint64_
     return (uint64_t)module_unload(name);
 }
 
-static uint64_t sys_chmod(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+static uint64_t sys_chmod(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a3;(void)a4;(void)a5;
     char path[1024];
@@ -1856,7 +1857,7 @@ static uint64_t sys_chmod(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, ui
     return 0;
 }
 
-static uint64_t sys_chown(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+static uint64_t sys_chown(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a4;(void)a5;
     char path[1024];
@@ -2005,7 +2006,7 @@ struct ipc_chan {
 static struct ipc_chan g_ipc[IPC_CHANS];
 static int g_ipc_next_id;
 
-static uint64_t sys_ipc_create(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+static uint64_t sys_ipc_create(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
     struct thread *t = sched_current();
@@ -2030,7 +2031,7 @@ static uint64_t sys_ipc_create(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a
     return (uint64_t)h;
 }
 
-static uint64_t sys_ipc_send(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+static uint64_t sys_ipc_send(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a4; (void)a5;
     int handle = (int)a1;
@@ -2064,7 +2065,7 @@ static uint64_t sys_ipc_send(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
     return (uint64_t)n;
 }
 
-static uint64_t sys_ipc_recv(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+static uint64_t sys_ipc_recv(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a4; (void)a5;
     int handle = (int)a1;
@@ -2114,7 +2115,7 @@ struct shm_obj {
 };
 static struct shm_obj g_shm[SHM_MAX];
 
-static uint64_t sys_shm_create(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+static uint64_t sys_shm_create(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a2; (void)a3; (void)a4; (void)a5;
     size_t bytes = (size_t)a1;
@@ -2151,7 +2152,7 @@ static struct shm_obj *shm_obj_find(int id)
     return 0;
 }
 
-static uint64_t sys_shm_attach(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+static uint64_t sys_shm_attach(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a2; (void)a3; (void)a4; (void)a5;
     int id = (int)a1;
@@ -2191,7 +2192,7 @@ static uint64_t sys_shm_attach(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a
 }
 
 static uint64_t sys_shm_destroy(uint64_t a1, uint64_t a2, uint64_t a3,
-                                uint64_t a4, uint64_t a5)
+                                uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a2; (void)a3; (void)a4; (void)a5;
     int id = (int)a1;
@@ -2216,7 +2217,7 @@ static uint64_t sys_shm_destroy(uint64_t a1, uint64_t a2, uint64_t a3,
 }
 
 static uint64_t sys_fcntl(uint64_t a1, uint64_t a2, uint64_t a3,
-                          uint64_t a4, uint64_t a5)
+                          uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a4; (void)a5;
     int fd = (int)a1;
@@ -2241,7 +2242,7 @@ static uint64_t sys_fcntl(uint64_t a1, uint64_t a2, uint64_t a3,
 
 /* SYS_TIME: return wall-clock seconds; optionally write to *a1. */
 static uint64_t sys_time(uint64_t a1, uint64_t a2, uint64_t a3,
-                         uint64_t a4, uint64_t a5)
+                         uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a2; (void)a3; (void)a4; (void)a5;
     uint64_t sec = clock_wall_sec();
@@ -2261,7 +2262,7 @@ struct k_timeval {
 
 /* SYS_GETTIMEOFDAY: fill *tv with wall-clock seconds + microseconds. */
 static uint64_t sys_gettimeofday(uint64_t a1, uint64_t a2, uint64_t a3,
-                                 uint64_t a4, uint64_t a5)
+                                 uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a2; (void)a3; (void)a4; (void)a5;
     if (!a1)
@@ -2283,7 +2284,7 @@ struct k_timespec {
 /* SYS_NANOSLEEP: block for at least req nanoseconds; write remainder to rem
    (always zero on axiomeOS — we don't support signal interruption yet). */
 static uint64_t sys_nanosleep(uint64_t a1, uint64_t a2, uint64_t a3,
-                              uint64_t a4, uint64_t a5)
+                              uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a3; (void)a4; (void)a5;
     if (!a1)
@@ -2309,7 +2310,7 @@ static uint64_t sys_nanosleep(uint64_t a1, uint64_t a2, uint64_t a3,
 
 /* ---- file positioning / positional I/O (issue #28) ---- */
 
-static uint64_t sys_lseek(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+static uint64_t sys_lseek(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a4; (void)a5;
     int fd = (int)a1;
@@ -2340,7 +2341,7 @@ static uint64_t sys_lseek(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, ui
     return (uint64_t)-ESPIPE;
 }
 
-static uint64_t sys_pread(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+static uint64_t sys_pread(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a5;
     int fd = (int)a1;
@@ -2363,7 +2364,7 @@ static uint64_t sys_pread(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, ui
     return (uint64_t)vfs_read(f->node, (size_t)off, buf, len);
 }
 
-static uint64_t sys_pwrite(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+static uint64_t sys_pwrite(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a5;
     int fd = (int)a1;
@@ -2385,6 +2386,37 @@ static uint64_t sys_pwrite(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, u
     if (w < 0)
         return (uint64_t)(size_t)w;
     return (uint64_t)w;
+}
+
+/* Stubs for syscalls that are defined in userspace/libc/syscall_numbers.h
+   but whose implementation lands in a later commit. They report -ENOSYS;
+   the dispatch table must cover every number (see _Static_assert). */
+static uint64_t sys_munmap(uint64_t a1, uint64_t a2, uint64_t a3,
+                            uint64_t a4, uint64_t a5, uint64_t a6)
+{
+    (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
+    return (uint64_t)-ENOSYS;
+}
+
+static uint64_t sys_brk(uint64_t a1, uint64_t a2, uint64_t a3,
+                        uint64_t a4, uint64_t a5, uint64_t a6)
+{
+    (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
+    return (uint64_t)-ENOSYS;
+}
+
+static uint64_t sys_getrandom(uint64_t a1, uint64_t a2, uint64_t a3,
+                              uint64_t a4, uint64_t a5, uint64_t a6)
+{
+    (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
+    return (uint64_t)-ENOSYS;
+}
+
+static uint64_t sys_set_tls(uint64_t a1, uint64_t a2, uint64_t a3,
+                            uint64_t a4, uint64_t a5, uint64_t a6)
+{
+    (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
+    return (uint64_t)-ENOSYS;
 }
 
 static syscall_fn syscall_table[] = {
@@ -2476,6 +2508,10 @@ static syscall_fn syscall_table[] = {
     [SYS_FCNTL]         = sys_fcntl,
     /* device ioctl */
     [SYS_IOCTL]         = sys_ioctl,
+    [SYS_MUNMAP]       = sys_munmap,
+    [SYS_BRK]          = sys_brk,
+    [SYS_GETRANDOM]    = sys_getrandom,
+    [SYS_SET_TLS]      = sys_set_tls,
 };
 
 /* ABI guard (issue #33): the table must cover every number defined in the
@@ -2487,14 +2523,14 @@ _Static_assert(sizeof(syscall_table) / sizeof(syscall_fn) >= __SYS_LAST,
 static int syscall_count = sizeof(syscall_table) / sizeof(syscall_fn);
 
 uint64_t syscall_dispatch(uint64_t n, uint64_t a1, uint64_t a2, uint64_t a3,
-                          uint64_t a4, uint64_t a5)
+                          uint64_t a4, uint64_t a5, uint64_t a6)
 {
     if (n >= (uint64_t)syscall_count || !syscall_table[n])
     {
         printk("SYS: unknown syscall %lu\n", n);
         return -1;
     }
-    uint64_t ret = syscall_table[n](a1, a2, a3, a4, a5);
+    uint64_t ret = syscall_table[n](a1, a2, a3, a4, a5, a6);
     syscall_deliver_signals();
     return ret;
 }
