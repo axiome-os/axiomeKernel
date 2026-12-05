@@ -39,6 +39,10 @@ struct thread {
     struct vfs_file fds[MAX_FD];
     char cwd[256];
 
+    /* Per-thread saved FPU/SSE state (x87 + MXCSR + XMM, 512-byte
+       FXSAVE area). Used across context switches. */
+    uint8_t fpu_area[512];
+
     /* Signals (Phase 11). */
     uint64_t sig_pending;
     uint64_t sig_mask;

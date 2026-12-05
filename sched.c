@@ -7,6 +7,7 @@
 #include "string.h"
 #include "hal/cshim.h"
 #include "drm/axw_dev.h"
+#include "signal.h"
 
 void context_switch(uint64_t *old_rsp, uint64_t new_rsp, uint64_t new_kstack_top);
 extern void user_iret_stub(void);
@@ -225,10 +226,22 @@ void sched_init(void)
     klog("Sched: initialized\n");
 }
 
+/* Fill t->fpu_area with a default FXSAVE image (cwd=0x37f, MXCSR=0x1f80,
+   zeroed registers) so a fresh thread's user code starts with a sane
+   x87/SSE state. */
+static void thread_init_fpu(struct thread *t)
+{
+    uint8_t *buf = t->fpu_area;
+    memset(buf, 0, 512);
+    buf[0] = 0x7f; buf[1] = 0x37;   /* FCW = 0x37f (little endian) */
+    buf[24] = 0x80; buf[25] = 0x1f; buf[26] = 0; buf[27] = 0;  /* MXCSR = 0x1f80 */
+}
+
 struct thread *sched_spawn(void (*func)(void*), void *arg, const char *name)
 {
     struct thread *t = kmalloc(sizeof(struct thread));
     if (!t) return 0;
+    thread_init_fpu(t);
 
     uint64_t stack_frames = (THREAD_STACK_SIZE + PAGE_SIZE - 1) / PAGE_SIZE;
     uint8_t *stack = pmm_alloc_frames(stack_frames);
@@ -294,6 +307,7 @@ struct thread *sched_spawn_user_in(struct mmu_root *mmu, void *rip, void *user_r
 {
     struct thread *t = kmalloc(sizeof(struct thread));
     if (!t) return 0;
+    thread_init_fpu(t);
 
     uint64_t stack_frames = (THREAD_STACK_SIZE + PAGE_SIZE - 1) / PAGE_SIZE;
     uint8_t *stack = pmm_alloc_frames(stack_frames);
@@ -463,6 +477,10 @@ void sched_yield(void)
     current->quantum = THREAD_QUANTUM;
 
     vmm_switch(current->mmu);
+    /* Save the outgoing thread's FPU/SSE state, then make the new
+       context start from the new thread's saved state. */
+    save_fpu_state((void *)old->fpu_area);
+    restore_fpu_state((void *)current->fpu_area);
     context_switch(&old->rsp, current->rsp, current->kstack_top);
 }
 
@@ -508,6 +526,10 @@ void sched_exit(int status)
     current->quantum = THREAD_QUANTUM;
 
     vmm_switch(current->mmu);
+    /* Save the outgoing thread's FPU/SSE state, then make the new
+       context start from the new thread's saved state. */
+    save_fpu_state((void *)self->fpu_area);
+    restore_fpu_state((void *)current->fpu_area);
     context_switch(&self->rsp, current->rsp, current->kstack_top);
 }
 
@@ -657,6 +679,10 @@ void sched_suspend(void)
     current->quantum = THREAD_QUANTUM;
 
     vmm_switch(current->mmu);
+    /* Save the outgoing thread's FPU/SSE state, then make the new
+       context start from the new thread's saved state. */
+    save_fpu_state((void *)old->fpu_area);
+    restore_fpu_state((void *)current->fpu_area);
     context_switch(&old->rsp, current->rsp, current->kstack_top);
 }
 
