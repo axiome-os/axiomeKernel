@@ -21,6 +21,7 @@
 #include "icmp.h"
 #include "security.h"
 #include "tls.h"
+#include "random.h"
 #include "module.h"
 #include "signal.h"
 #include "idt.h"
@@ -2475,8 +2476,13 @@ static uint64_t sys_brk(uint64_t a1, uint64_t a2, uint64_t a3,
 static uint64_t sys_getrandom(uint64_t a1, uint64_t a2, uint64_t a3,
                               uint64_t a4, uint64_t a5, uint64_t a6)
 {
-    (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
-    return (uint64_t)-ENOSYS;
+    (void)a3; (void)a4; (void)a5; (void)a6;
+    size_t len = (size_t)a2;
+    if (len && !user_range_ok((uint64_t)a1, len, 1))
+        return (uint64_t)-EFAULT;
+    if (random_fill((void *)(uintptr_t)a1, len) < 0)
+        return (uint64_t)-EAGAIN;
+    return 0;
 }
 
 static uint64_t sys_set_tls(uint64_t a1, uint64_t a2, uint64_t a3,

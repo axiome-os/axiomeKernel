@@ -12,6 +12,7 @@
 #include "drm/drm.h"
 #include "drm/axw_dev.h"
 #include "aluminium.h"
+#include "random.h"
 #include <stddef.h>
 
 static struct driver *g_drivers;
@@ -153,6 +154,14 @@ static long zero_read(struct device *d, uint64_t off, void *buf, size_t len)
 static long zero_write(struct device *d, uint64_t off, const void *buf, size_t len)
 {
     (void)d; (void)off; (void)buf;
+    return (long)len;
+}
+
+/* urandom: the kernel CSPRNG. Shares the RNG with SYS_GETRANDOM. */
+static long urandom_read(struct device *d, uint64_t off, void *buf, size_t len)
+{
+    (void)d; (void)off;
+    random_fill(buf, len);
     return (long)len;
 }
 
@@ -355,6 +364,13 @@ void driver_init(void)
     t->major = 4; t->minor = 0; t->type = DEV_CHAR;
     t->ops.read = tty_read; t->ops.write = tty_write;
     device_register(t);
+
+    struct device *u = (struct device *)kmalloc(sizeof(struct device));
+    memset(u, 0, sizeof(*u));
+    dname(u->name, "urandom");
+    u->major = 1; u->minor = 9; u->type = DEV_CHAR;
+    u->ops.read = urandom_read;
+    device_register(u);
 
     /* DRM/KMS/GEM core: registers /dev/dri/card0, wraps GOP as KMS device. */
     drm_init();
