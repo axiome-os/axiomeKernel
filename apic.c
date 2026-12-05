@@ -19,6 +19,12 @@
 #define APIC_LVT_MASKED      (1 << 16)
 #define APIC_TIMER_DIV16     3
 
+/* x2APIC MSR addresses (offset from 0x800). */
+#define X2APIC_MSR_BASE    0x800
+#define X2APIC_MSR_ID_REG   (X2APIC_MSR_BASE + 0x02)  /* Local APIC ID */
+#define X2APIC_MSR_EOI_REG  (X2APIC_MSR_BASE + 0x0B)  /* EOI */
+#define X2APIC_MSR_ICR      (X2APIC_MSR_BASE + 0x30)  /* Interrupt Command Reg */
+
 /* PIT channel 2 ports used for APIC calibration. */
 #define PIT_CH2_DATA  0x42
 #define PIT_CMD       0x43
@@ -76,9 +82,52 @@ static uint32_t apic_read(unsigned int reg)
     return apic_base[reg / 4];
 }
 
+/* x2APIC mode state. When set, APIC register access goes through the
+   x2APIC MSR interface instead of the MMIO mapping. */
+static int g_x2apic_mode;
+
+/* CPUID leaf 1 ECX bit 21: x2APIC support. */
+static void cpuid_query(uint32_t leaf, uint32_t subleaf,
+                        uint32_t *eax, uint32_t *ebx,
+                        uint32_t *ecx, uint32_t *edx)
+{
+    __asm__ volatile("cpuid"
+                     : "=a"(*eax), "=b"(*ebx), "=c"(*ecx), "=d"(*edx)
+                     : "a"(leaf), "c"(subleaf));
+}
+
+static int apic_x2apic_supported(void)
+{
+    uint32_t a, b, c, d;
+    cpuid_query(1, 0, &a, &b, &c, &d);
+    return (c & (1u << 21)) != 0;
+}
+
+int apic_x2apic_mode(void)
+{
+    return g_x2apic_mode;
+}
+
+/* Switch the local APIC into x2APIC mode by setting the EXTD bit
+   (bit 10) of the IA32_APIC_BASE MSR. Call after the APIC base is
+   known. */
+void apic_enable_x2apic(void)
+{
+    if (!apic_x2apic_supported())
+    {
+        printk("APIC: CPU does not support x2APIC\n");
+        return;
+    }
+    uint64_t msr = rdmsr(IA32_APIC_BASE_MSR);
+    msr |= (1ULL << 10);   /* EXTD */
+    wrmsr(IA32_APIC_BASE_MSR, msr);
+    g_x2apic_mode = 1;
+    printk("APIC: x2APIC mode enabled\n");
+}
+
 void apic_timer_tick(void)
 {
-    apic_eoi();
+    apic_send_eoi();
     timer_ticks++;
 }
 
@@ -208,12 +257,72 @@ void apic_init(void)
 
     apic_calibrate();
 
-    printk("APIC: init complete\n");
+    printk("APIC: init complete (local APIC ID=%u, x2APIC mode=%d)\n",
+           (unsigned)apic_get_id(), apic_x2apic_mode());
 }
 
-void apic_eoi(void)
+void apic_send_eoi(void)
 {
-    apic_write(APIC_OFFSET_EOI, 0);
+    if (g_x2apic_mode)
+        wrmsr(X2APIC_MSR_EOI_REG, 0);
+    else
+        apic_write(APIC_OFFSET_EOI, 0);
+}
+
+/* ---- SMP APIC abstraction API (xAPIC and x2APIC modes) ---- */
+
+uint32_t apic_get_id(void)
+{
+    if (g_x2apic_mode)
+    {
+        uint64_t v = rdmsr(X2APIC_MSR_ID_REG);
+        return (uint32_t)v;
+    }
+    return apic_read(APIC_OFFSET_ID);
+}
+
+/* xAPIC ICR low byte layout: bits 0-7 vector, bits 8-10 delivery mode,
+   bit 14 level (1 = assert). Fixed delivery mode is 0. */
+#define ICR_LOW_INIT    0x500 /* delivery mode 101 (INIT) */
+#define ICR_LOW_STARTUP 0x600 /* delivery mode 110 (Start Up) */
+#define ICR_ASSERT      0x4000
+
+static void apic_xapic_write_icr(uint32_t destination, uint32_t low)
+{
+    /* ICR high (offset 0x310): physical destination in bits 24-27. */
+    apic_base[APIC_OFFSET_ICR_HI / 4] = (destination & 0x0F) << 24;
+    apic_base[APIC_OFFSET_ICR_LO / 4] = low;
+}
+
+static void apic_x2apic_write_icr(uint32_t destination, uint32_t low)
+{
+    /* x2APIC ICR (MSR 0x830) is 64-bit: destination in bits 32-63. */
+    uint64_t v = ((uint64_t)destination << 32) | low;
+    wrmsr(X2APIC_MSR_ICR, v);
+}
+
+/* Dispatch an ICR write to the active APIC mode. */
+static void apic_write_icr(uint32_t destination, uint32_t low)
+{
+    if (g_x2apic_mode)
+        apic_x2apic_write_icr(destination, low);
+    else
+        apic_xapic_write_icr(destination, low);
+}
+
+void apic_send_ipi(uint32_t destination, uint8_t vector)
+{
+    apic_write_icr(destination, vector);
+}
+
+void apic_send_init(uint32_t destination)
+{
+    apic_write_icr(destination, ICR_LOW_INIT | ICR_ASSERT);
+}
+
+void apic_send_startup(uint32_t destination, uint8_t vector)
+{
+    apic_write_icr(destination, ICR_LOW_STARTUP | ICR_ASSERT | vector);
 }
 
 uint64_t apic_get_ticks(void)

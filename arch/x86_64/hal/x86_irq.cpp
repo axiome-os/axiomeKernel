@@ -54,7 +54,7 @@ public:
 
     void eoi(void) override
     {
-        apic_eoi();
+        apic_send_eoi();
     }
 
     void mask(int irq, int masked) override
