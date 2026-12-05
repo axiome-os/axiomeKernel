@@ -8,6 +8,12 @@
 #include "slab.h"
 #include "vfs.h"
 
+/* AT_* tags for the initial auxiliary vector placed on the user stack
+   (see linux/auxvec.h). */
+#define AT_NULL     0
+#define AT_PAGESZ   6
+#define AT_ENTRY    9
+
 /* Bounds on how many user pages one image may claim, so the per-page
    protection bookkeeping stays small even for hostile headers. */
 #define ELF_MAX_SEG_PAGES (1u << 20)
@@ -358,7 +364,7 @@ static int elf_image_readonly(struct elf_image *img, struct mmu_root *mmu)
 
 static int setup_user_stack(uint64_t stack_base, uint64_t stack_pages,
                             int argc, char **argv, int envc, char **envp,
-                            uint64_t *stack_top);
+                            uint64_t entry, uint64_t *stack_top);
 
 int elf_load(struct mmu_root *mmu, const uint8_t *data, size_t size,
               uint64_t *entry, uint64_t *stack_top, uint64_t *stack_base,
@@ -447,7 +453,7 @@ int elf_load(struct mmu_root *mmu, const uint8_t *data, size_t size,
     }
 
     if (setup_user_stack(stack, stack_pages, argc, argv, envc, envp,
-                         &stack_top_ptr))
+                         *entry, &stack_top_ptr))
         goto fail;
 
     *stack_top = stack_top_ptr;
@@ -464,11 +470,12 @@ fail:
     return -1;
 }
 
-/* Build an initial user stack: argc, argv[], NULL, envp[], NULL, with the
-   argument and environment strings copied just above the vectors. */
+/* Build an initial user stack: argc, argv[], NULL, envp[], NULL, then the
+   auxiliary vector (AT_PAGESZ, AT_ENTRY, AT_NULL), with the
+   argument and environment strings copied just above the auxv. */
 static int setup_user_stack(uint64_t stack_base, uint64_t stack_pages,
                             int argc, char **argv, int envc, char **envp,
-                            uint64_t *stack_top)
+                            uint64_t entry, uint64_t *stack_top)
 {
     uint64_t top = stack_base + stack_pages * PAGE_SIZE;
     uint64_t sp = top & ~0xFULL;
@@ -499,11 +506,18 @@ static int setup_user_stack(uint64_t stack_base, uint64_t stack_pages,
     sp &= ~0xFULL;                 /* lowest string address, 16-aligned */
     uint64_t str_lo = sp;
 
+    /* Vector words: argc, argv[0..argc-1], argv NULL, envp[0..envc-1],
+       envp NULL. The auxv block (3 pairs) sits between the vectors
+       and the strings. */
+    uint64_t vec_bytes = 8UL * ((uint64_t)argc + (uint64_t)envc + 3);
+    uint64_t aux_bytes = 48;     /* 3 auxv pairs * 16 bytes */
+
     /* Vectors (high -> low): [envp NULL][envp...][argv NULL][argv...][argc].
-       Reserve it just below the strings and 16-byte align the entry RSP so that,
-       at process entry, %rsp points at argc (16-aligned) with argv[0] at %rsp+8
-       (so `call main` in crt0 yields RSP%16==8 inside main, per the SysV ABI). */
-    uint64_t base = str_lo - 8UL * (argc + envc + 3);
+       Reserve them just below the auxv and strings, and 16-byte align
+       the entry RSP so that, at process entry, %rsp points at argc
+       (16-aligned) with argv[0] at %rsp+8 (so `call main` in crt0
+       yields RSP%16==8 inside main, per the SysV ABI). */
+    uint64_t base = str_lo - vec_bytes - aux_bytes;
     base &= ~0xFULL;              /* entry RSP, 16-aligned, points at argc */
 
     if (base < stack_base)
@@ -526,6 +540,16 @@ static int setup_user_stack(uint64_t stack_base, uint64_t stack_pages,
     /* w == base + 8 == argv[0] slot */
     *(uint64_t *)(uintptr_t)base = (uint64_t)argc;
 
+    /* Auxiliary vector, immediately above the vectors (envp NULL):
+       (AT_PAGESZ, AT_ENTRY, AT_NULL). */
+    uint64_t aux = base + vec_bytes;
+    uint64_t *au = (uint64_t *)(uintptr_t)aux;
+    au[0] = AT_PAGESZ;
+    au[1] = PAGE_SIZE;
+    au[2] = AT_ENTRY;
+    au[3] = entry;
+    au[4] = AT_NULL;
+    au[5] = 0;
     *stack_top = base;
 
     return 0;
