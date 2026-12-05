@@ -20,6 +20,7 @@
 #include "dns.h"
 #include "icmp.h"
 #include "security.h"
+#include "tls.h"
 #include "module.h"
 #include "signal.h"
 #include "idt.h"
@@ -2481,8 +2482,67 @@ static uint64_t sys_getrandom(uint64_t a1, uint64_t a2, uint64_t a3,
 static uint64_t sys_set_tls(uint64_t a1, uint64_t a2, uint64_t a3,
                             uint64_t a4, uint64_t a5, uint64_t a6)
 {
-    (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
-    return (uint64_t)-ENOSYS;
+    (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
+    if (!user_range_ok((uint64_t)a1, sizeof(struct user_desc), 0))
+        return (uint64_t)-EFAULT;
+    struct user_desc ud;
+    if (copy_from_user(&ud, (const void *)(uintptr_t)a1,
+                       sizeof(ud)) < 0)
+        return (uint64_t)-EFAULT;
+    if (!tls_desc_okay(&ud))
+        return (uint64_t)-EINVAL;
+    struct thread *t = sched_current();
+    if (!t)
+        return (uint64_t)-EPERM;
+    int idx = (int)ud.entry_number;
+    int allocated = 0;
+    if (idx == -1)
+    {
+        idx = -1;
+        for (int i = 0; i < GDT_ENTRY_TLS_ENTRIES; i++)
+        {
+            if (desc_empty(&t->tls_array[i]))
+            {
+                idx = GDT_ENTRY_TLS_MIN + i;
+                break;
+            }
+        }
+        if (idx < 0)
+            return (uint64_t)-ESRCH;
+        allocated = 1;
+    }
+    else if (idx < GDT_ENTRY_TLS_MIN || idx > GDT_ENTRY_TLS_MAX)
+        return (uint64_t)-EINVAL;
+    struct desc_struct *desc = &t->tls_array[idx - GDT_ENTRY_TLS_MIN];
+    if (LDT_empty(&ud) || LDT_zero(&ud))
+    {
+        desc->limit0 = 0;
+        desc->base0 = 0;
+        desc->base1 = 0;
+        desc->type = 0;
+        desc->s = 0;
+        desc->dpl = 0;
+        desc->p = 0;
+        desc->limit1 = 0;
+        desc->avl = 0;
+        desc->l = 0;
+        desc->d = 0;
+        desc->g = 0;
+        desc->base2 = 0;
+    }
+    else
+    {
+        fill_ldt(desc, &ud);
+    }
+    if (allocated)
+    {
+        ud.entry_number = (uint32_t)idx;
+        if (copy_to_user((void *)(uintptr_t)a1, &ud, sizeof(ud)) < 0)
+            return (uint64_t)-EFAULT;
+    }
+    /* Record the thread's TLS base from the first TLS descriptor. */
+    t->tls_base = desc_get_base(&t->tls_array[0]);
+    return 0;
 }
 
 static syscall_fn syscall_table[] = {

@@ -5,6 +5,7 @@
 #include "vfs.h"
 #include "signal.h"
 #include "security.h"
+#include "tls.h"
 
 /* Opaque address-space handle (defined by the arch MMU). */
 struct mmu_root;
@@ -42,6 +43,13 @@ struct thread {
     /* Per-thread saved FPU/SSE state (x87 + MXCSR + XMM, 512-byte
        FXSAVE area). Used across context switches. */
     uint8_t fpu_area[512];
+
+    /* Per-thread TLS descriptors (set_thread_area support). */
+    struct desc_struct tls_array[GDT_ENTRY_TLS_ENTRIES];
+
+    /* FS base of the thread (base of the first TLS descriptor,
+       if any was set). */
+    uint64_t tls_base;
 
     /* Signals (Phase 11). */
     uint64_t sig_pending;

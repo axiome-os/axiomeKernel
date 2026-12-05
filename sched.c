@@ -241,6 +241,7 @@ struct thread *sched_spawn(void (*func)(void*), void *arg, const char *name)
 {
     struct thread *t = kmalloc(sizeof(struct thread));
     if (!t) return 0;
+    memset(t, 0, sizeof(*t));
     thread_init_fpu(t);
 
     uint64_t stack_frames = (THREAD_STACK_SIZE + PAGE_SIZE - 1) / PAGE_SIZE;
@@ -307,6 +308,7 @@ struct thread *sched_spawn_user_in(struct mmu_root *mmu, void *rip, void *user_r
 {
     struct thread *t = kmalloc(sizeof(struct thread));
     if (!t) return 0;
+    memset(t, 0, sizeof(*t));
     thread_init_fpu(t);
 
     uint64_t stack_frames = (THREAD_STACK_SIZE + PAGE_SIZE - 1) / PAGE_SIZE;
