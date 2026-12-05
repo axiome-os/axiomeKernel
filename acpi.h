@@ -2,6 +2,7 @@
 #define AXIOME_ACPI_H
 
 #include <stdint.h>
+#include <stdbool.h>
 
 struct acpi_rsdp {
     char     signature[8];
@@ -90,10 +91,19 @@ struct acpi_fadt {
     uint8_t  reset_value;
 } __attribute__((packed));
 
-#define MADT_TYPE_LOCAL_APIC      0
-#define MADT_TYPE_IO_APIC         1
-#define MADT_TYPE_ISO             2
-#define MADT_TYPE_NMI             4
+/* MADT interrupt controller structure types (ACPI 6.x Table 5.21).
+   Unknown types must be skipped using their declared length. */
+#define MADT_TYPE_LOCAL_APIC                0x00
+#define MADT_TYPE_IO_APIC                   0x01
+#define MADT_TYPE_INTERRUPT_SOURCE_OVERRIDE 0x02
+#define MADT_TYPE_NMI_SOURCE                0x03
+#define MADT_TYPE_LOCAL_APIC_NMI            0x04
+#define MADT_TYPE_LOCAL_APIC_ADDRESS_OVERRIDE 0x05
+#define MADT_TYPE_IO_SAPIC                  0x06
+#define MADT_TYPE_LOCAL_SAPIC               0x07
+#define MADT_TYPE_PLATFORM_INTERRUPT_SOURCES 0x08
+#define MADT_TYPE_PROCESSOR_LOCAL_X2APIC    0x09
+#define MADT_TYPE_LOCAL_X2APIC_NMI          0x0A
 
 struct madt_io_apic {
     uint8_t  type;
@@ -104,19 +114,82 @@ struct madt_io_apic {
     uint32_t gsi_base;
 } __attribute__((packed));
 
-struct madt_iso {
+/* Processor Local APIC Structure (length 8). */
+struct madt_processor_local_apic {
     uint8_t  type;
     uint8_t  length;
-    uint8_t  bus_src;
-    uint8_t  irq_src;
+    uint8_t  uid;       /* ACPI processor UID (_UID / Processor()) */
+    uint8_t  apic_id;   /* legacy xAPIC ID */
+    uint32_t flags;     /* bit 0 = enabled */
+} __attribute__((packed));
+
+/* Processor Local x2APIC Structure (length 16). */
+struct madt_processor_local_x2apic {
+    uint8_t  type;
+    uint8_t  length;
+    uint16_t reserved;
+    uint32_t x2apic_id;
+    uint32_t flags;     /* bit 0 = enabled */
+    uint32_t uid;
+} __attribute__((packed));
+
+/* Interrupt Source Override Structure (length 10). Used to remap legacy
+   ISA IRQ numbers to Global System Interrupts. */
+struct madt_interrupt_source_override {
+    uint8_t  type;
+    uint8_t  length;
+    uint8_t  bus;      /* must be 0 (ISA) */
+    uint8_t  source;   /* bus-relative IRQ */
     uint32_t gsi;
     uint16_t flags;
 } __attribute__((packed));
+
+/* Local APIC NMI Structure (length 6). */
+struct madt_local_apic_nmi {
+    uint8_t  type;
+    uint8_t  length;
+    uint8_t  uid;
+    uint16_t flags;
+    uint8_t  lint;
+} __attribute__((packed));
+
+/* Local x2APIC NMI Structure (length 12). */
+struct madt_local_x2apic_nmi {
+    uint8_t  type;
+    uint8_t  length;
+    uint16_t flags;
+    uint32_t uid;
+    uint8_t  lint;
+    uint8_t  reserved[3];
+} __attribute__((packed));
+
+/* Local APIC Address Override Structure (length 12). Only one is allowed;
+   overrides the MADT header's local_apic_addr. */
+struct madt_local_apic_address_override {
+    uint8_t  type;
+    uint8_t  length;
+    uint16_t reserved;
+    uint64_t address;
+} __attribute__((packed));
+
+/* One logical processor collected from the MADT. UID is the ACPI
+   processor UID; it is not assumed to equal the APIC ID. */
+struct acpi_cpu_entry {
+    uint32_t uid;
+    uint8_t  apic_id;
+    uint32_t flags;
+    uint32_t x2apic_id;
+    bool     x2apic;
+};
+
+int  acpi_cpu_count(void);
+int  acpi_cpu_get(int idx, struct acpi_cpu_entry *out);
 
 void acpi_init(void *rsdp_addr);
 int  acpi_ioapic_count(void);
 int  acpi_ioapic_info(int idx, uint64_t *addr, uint32_t *gsi_base);
 int  acpi_iso_lookup(uint8_t irq, uint32_t *gsi, uint16_t *flags);
+int  acpi_lapic_addr_override(uint64_t *addr);
 
 /* System power control (called from sys_reboot / sys_poweroff). Best-effort
    on bare metal; reliable on QEMU. acpi_poweroff() falls back to a reset if

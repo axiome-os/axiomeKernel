@@ -35,6 +35,93 @@ struct iso_info {
 static struct iso_info g_isos[16];
 static int g_iso_count;
 
+/* CPU entries collected from the MADT Processor Local APIC / x2APIC
+   structures. Bounded for now (documented in docs/smp.md); the MADT
+   itself bounds the entry count. */
+#define ACPI_CPU_MAX 64
+
+static struct acpi_cpu_entry g_acpi_cpu_entries[ACPI_CPU_MAX];
+static int g_acpi_cpu_count;
+
+/* Optional Local APIC Address Override (only one is allowed). */
+static uint64_t g_lapic_addr_override;
+static int g_lapic_addr_override_present;
+
+static int acpi_cpu_find_uid(uint32_t uid)
+{
+    for (int i = 0; i < g_acpi_cpu_count; i++)
+        if (g_acpi_cpu_entries[i].uid == uid)
+            return i;
+    return -1;
+}
+
+/* Record one logical processor from a Processor Local APIC entry.
+   UID is the ACPI processor UID; apic_id is the hardware APIC ID and is
+   never used as an array index. */
+static void acpi_cpu_add(uint32_t uid, uint8_t apic_id, uint32_t flags)
+{
+    if (g_acpi_cpu_count >= ACPI_CPU_MAX)
+    {
+        printk("ACPI: too many processors (max %d)\n", ACPI_CPU_MAX);
+        return;
+    }
+    if (acpi_cpu_find_uid(uid) >= 0)
+        return;
+    struct acpi_cpu_entry e;
+    e.uid = uid;
+    e.apic_id = apic_id;
+    e.flags = flags;
+    e.x2apic_id = 0;
+    e.x2apic = false;
+    g_acpi_cpu_entries[g_acpi_cpu_count++] = e;
+}
+
+/* Attach an x2APIC to a previously seen (or new) processor. */
+static void acpi_cpu_add_x2apic(uint32_t uid, uint32_t x2apic_id, uint32_t flags)
+{
+    int i = acpi_cpu_find_uid(uid);
+    if (i < 0)
+    {
+        if (g_acpi_cpu_count >= ACPI_CPU_MAX)
+        {
+            printk("ACPI: too many processors (max %d)\n", ACPI_CPU_MAX);
+            return;
+        }
+        struct acpi_cpu_entry e;
+        e.uid = uid;
+        e.apic_id = 0xFF;   /* no legacy xAPIC for this processor */
+        e.flags = flags;
+        e.x2apic_id = x2apic_id;
+        e.x2apic = true;
+        g_acpi_cpu_entries[g_acpi_cpu_count++] = e;
+        return;
+    }
+    g_acpi_cpu_entries[i].x2apic = true;
+    g_acpi_cpu_entries[i].x2apic_id = x2apic_id;
+}
+
+int acpi_cpu_count(void)
+{
+    return g_acpi_cpu_count;
+}
+
+int acpi_cpu_get(int idx, struct acpi_cpu_entry *out)
+{
+    if (idx < 0 || idx >= g_acpi_cpu_count)
+        return -1;
+    if (out)
+        *out = g_acpi_cpu_entries[idx];
+    return 0;
+}
+
+int acpi_lapic_addr_override(uint64_t *addr)
+{
+    if (!g_lapic_addr_override_present || !addr)
+        return -1;
+    *addr = g_lapic_addr_override;
+    return 0;
+}
+
 static uint8_t acpi_checksum(const void *table, uint32_t length)
 {
     uint8_t sum = 0;
@@ -168,6 +255,8 @@ void acpi_init(void *rsdp_addr)
         {
         case MADT_TYPE_IO_APIC:
         {
+            if (len < (uint8_t)sizeof(struct madt_io_apic))
+                break;
             struct madt_io_apic *ioapic = (struct madt_io_apic *)ptr;
             if (g_ioapic_count < 8)
             {
@@ -179,20 +268,59 @@ void acpi_init(void *rsdp_addr)
             }
             break;
         }
-        case MADT_TYPE_ISO:
+        case MADT_TYPE_INTERRUPT_SOURCE_OVERRIDE:
         {
-            struct madt_iso *iso = (struct madt_iso *)ptr;
+            if (len < (uint8_t)sizeof(struct madt_interrupt_source_override))
+                break;
+            struct madt_interrupt_source_override *iso =
+                (struct madt_interrupt_source_override *)ptr;
             if (g_iso_count < 16)
             {
-                g_isos[g_iso_count].irq = iso->irq_src;
+                g_isos[g_iso_count].irq = iso->source;
                 g_isos[g_iso_count].gsi = iso->gsi;
                 g_isos[g_iso_count].flags = iso->flags;
                 g_iso_count++;
-                printk("ACPI: ISO IRQ%u -> GSI%u flags=0x%x\n",
-                       iso->irq_src, iso->gsi, iso->flags);
+                printk("ACPI: IRQ%u -> GSI%u flags=0x%x\n",
+                       iso->source, iso->gsi, iso->flags);
             }
             break;
         }
+        case MADT_TYPE_LOCAL_APIC:
+        {
+            if (len < (uint8_t)sizeof(struct madt_processor_local_apic))
+                break;
+            struct madt_processor_local_apic *p =
+                (struct madt_processor_local_apic *)ptr;
+            acpi_cpu_add(p->uid, p->apic_id, p->flags);
+            break;
+        }
+        case MADT_TYPE_PROCESSOR_LOCAL_X2APIC:
+        {
+            if (len < (uint8_t)sizeof(struct madt_processor_local_x2apic))
+                break;
+            struct madt_processor_local_x2apic *x =
+                (struct madt_processor_local_x2apic *)ptr;
+            acpi_cpu_add_x2apic(x->uid, x->x2apic_id, x->flags);
+            break;
+        }
+        case MADT_TYPE_LOCAL_APIC_ADDRESS_OVERRIDE:
+        {
+            if (len < (uint8_t)sizeof(struct madt_local_apic_address_override))
+                break;
+            struct madt_local_apic_address_override *o =
+                (struct madt_local_apic_address_override *)ptr;
+            g_lapic_addr_override_present = 1;
+            g_lapic_addr_override = o->address;
+            break;
+        }
+        case MADT_TYPE_LOCAL_APIC_NMI:
+        case MADT_TYPE_LOCAL_X2APIC_NMI:
+            /* NMI source selection is not needed for CPU discovery. */
+            break;
+        default:
+            /* I/O SAPIC, Local SAPIC, Platform Interrupt Sources, and
+               unknown types are skipped using their declared length. */
+            break;
         }
         ptr += len;
         remaining -= len;
@@ -201,7 +329,7 @@ void acpi_init(void *rsdp_addr)
     if (g_ioapic_count == 0)
         printk("ACPI: no IOAPICs found in MADT\n");
     else
-        printk("ACPI: %d IOAPIC(s), %d ISO(s)\n", g_ioapic_count, g_iso_count);
+        printk("ACPI: %d IOAPIC(s), %d IRQ override(s)\n", g_ioapic_count, g_iso_count);
 
     /* Cache the power-control registers from the FACP so sys_reboot /
        sys_poweroff do not need to re-walk the RSDT. Firmware may provide an
