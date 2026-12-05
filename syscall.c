@@ -38,6 +38,10 @@
 
 uint64_t syscall_user_rsp;
 uint64_t current_kstack_top;
+
+/* Per-process program break (brk). Initialized after an ELF image is
+   loaded; the exec paths set it to the top of the user stack. */
+static uint64_t g_brk = 0;
 void syscall_set_frame(uint64_t *f)
 {
     struct thread *t = sched_current();
@@ -1349,6 +1353,7 @@ static uint64_t sys_execve(uint64_t a1, uint64_t a2, uint64_t a3,
         return (uint64_t)-1;
     }
     kfree(buf);
+    g_brk = (stack_top + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
 
     for (int i = 0; i < NSIG; i++)
     {
@@ -2450,8 +2455,13 @@ static uint64_t sys_munmap(uint64_t a1, uint64_t a2, uint64_t a3,
 static uint64_t sys_brk(uint64_t a1, uint64_t a2, uint64_t a3,
                         uint64_t a4, uint64_t a5, uint64_t a6)
 {
-    (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
-    return (uint64_t)-ENOSYS;
+    (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
+    if (a1 == 0)
+        return g_brk;                     /* query the current break */
+    if (a1 < g_brk)
+        return (uint64_t)-EINVAL;
+    g_brk = a1;
+    return g_brk;
 }
 
 static uint64_t sys_getrandom(uint64_t a1, uint64_t a2, uint64_t a3,
