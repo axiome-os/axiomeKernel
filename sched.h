@@ -41,8 +41,9 @@ struct thread {
     char cwd[256];
 
     /* Per-thread saved FPU/SSE state (x87 + MXCSR + XMM, 512-byte
-       FXSAVE area). Used across context switches. */
-    uint8_t fpu_area[512];
+       FXSAVE area). Used across context switches. FXSAVE/FXRSTOR
+       require a 16-byte aligned destination. */
+    uint8_t fpu_area[512] __attribute__((aligned(16)));
 
     /* Per-thread TLS descriptors (set_thread_area support). */
     struct desc_struct tls_array[GDT_ENTRY_TLS_ENTRIES];

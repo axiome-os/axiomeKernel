@@ -116,7 +116,12 @@ void *kmalloc(size_t size)
         h->magic = BIG_MAGIC;
         h->npages = npages;
         h->phys_base = phys;
-        return (void *)((uintptr_t)v + sizeof(struct big_hdr));
+        /* Round the data pointer up so kmalloc returns 16-byte aligned
+           pointers (struct thread's fpu_area needs FXSAVE's 16-byte
+           alignment). */
+        uintptr_t data = (uintptr_t)v + sizeof(struct big_hdr);
+        data = (data + 15) & ~(uintptr_t)15;
+        return (void *)data;
     }
 
     struct slab_header *hdr = slab_caches[idx];
