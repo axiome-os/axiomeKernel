@@ -463,21 +463,49 @@ static uint64_t sys_uname(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, ui
     return (uint64_t)r;
 }
 
-static uint64_t sys_mmap(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
+static uint64_t sys_mmap(uint64_t a1, uint64_t a2, uint64_t a3,
+                        uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a5;
-    (void)a6;
+    (void)a6;                     /* prot, reserved for the mmap ABI */
     int fd = (int)a1;
     uint64_t off = a2;
     uint64_t virt = a3;
-    size_t len = a4;
+    size_t len = (size_t)a4;
+    if (len == 0)
+        return (uint64_t)-EINVAL;
     vfs_ensure_proc();
     struct thread *t = sched_current();
-    if (fd < 0 || fd >= MAX_FD || !t->fds[fd].used)
-        return (uint64_t)-1;
+    if (fd < 0) {
+        /* Anonymous mapping: virt is the target address. */
+        if (virt == 0 || (virt & (PAGE_SIZE - 1)) != 0)
+            return (uint64_t)-EINVAL;
+        if (virt < USERSPACE_BASE)
+            return (uint64_t)-EFAULT;
+        uint64_t npages = ((uint64_t)len + PAGE_SIZE - 1) / PAGE_SIZE;
+        void *phys = pmm_alloc_frames(npages);
+        if (!phys)
+            return (uint64_t)-ENOMEM;
+        for (uint64_t i = 0; i < npages; i++)
+            memset((void *)((uint8_t *)phys + i * PAGE_SIZE), 0, PAGE_SIZE);
+        struct mmu_root *root = (t && t->mmu) ? t->mmu : vmm_kernel_root();
+        for (uint64_t i = 0; i < npages; i++)
+        {
+            if (vmm_map_page_in(root, virt + i * PAGE_SIZE,
+                                (uint64_t)(uintptr_t)((uint8_t *)phys + i * PAGE_SIZE),
+                                MMU_USER | MMU_WRITE) < 0)
+            {
+                pmm_free_frames(phys, npages);
+                return (uint64_t)-ENOMEM;
+            }
+        }
+        return (uint64_t)virt;
+    }
+    if (fd >= MAX_FD || !t->fds[fd].used)
+        return (uint64_t)-EBADF;
     struct vfs_file *f = &t->fds[fd];
     if (f->kind != FD_VNODE || !f->node)
-        return (uint64_t)-1;
+        return (uint64_t)-ENODEV;
     return (uint64_t)vfs_mmap(f->node, off, virt, len, 0);
 }
 
@@ -2394,8 +2422,29 @@ static uint64_t sys_pwrite(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, u
 static uint64_t sys_munmap(uint64_t a1, uint64_t a2, uint64_t a3,
                             uint64_t a4, uint64_t a5, uint64_t a6)
 {
-    (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
-    return (uint64_t)-ENOSYS;
+    (void)a3; (void)a4; (void)a5; (void)a6;
+    uint64_t addr = a1;
+    uint64_t len = a2;
+    if (len == 0)
+        return (uint64_t)-EINVAL;
+    if (addr > UINT64_MAX - len)
+        return (uint64_t)-EFAULT;
+    vfs_ensure_proc();
+    struct thread *t = sched_current();
+    struct mmu_root *root = (t && t->mmu) ? t->mmu : vmm_kernel_root();
+    uint64_t start = addr & ~(uint64_t)(PAGE_SIZE - 1);
+    uint64_t end = (addr + len + (uint64_t)(PAGE_SIZE - 1))
+                   & ~(uint64_t)(PAGE_SIZE - 1);
+    for (uint64_t va = start; va < end; va += PAGE_SIZE)
+    {
+        uint64_t phys = vmm_virt_to_phys_in(root, va);
+        if (phys)
+        {
+            if (vmm_unmap_page_in(root, va) == 0)
+                pmm_free_frame((void *)phys);
+        }
+    }
+    return 0;
 }
 
 static uint64_t sys_brk(uint64_t a1, uint64_t a2, uint64_t a3,
