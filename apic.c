@@ -259,6 +259,11 @@ void apic_init(void)
 
     printk("APIC: init complete (local APIC ID=%u, x2APIC mode=%d)\n",
            (unsigned)apic_get_id(), apic_x2apic_mode());
+    /* Switch to x2APIC mode when the CPU supports it: the x2APIC
+       ICR interface delivers IPIs to the destination APIC ID
+       without needing the target's APIC base address. */
+    if (apic_x2apic_supported())
+        apic_enable_x2apic();
 }
 
 void apic_send_eoi(void)
