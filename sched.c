@@ -8,6 +8,8 @@
 #include "hal/cshim.h"
 #include "drm/axw_dev.h"
 #include "signal.h"
+#include "apic.h"
+#include "security.h"
 
 void context_switch(uint64_t *old_rsp, uint64_t new_rsp, uint64_t new_kstack_top);
 extern void user_iret_stub(void);
@@ -15,10 +17,126 @@ extern char bootstrap_stack_top;
 
 static struct thread *current;
 static struct thread main_thread;
-static struct thread idle_thread;
-static struct thread *ready_head;
 static struct thread *zombie_head;
 static int next_pid = 1;
+
+/* Phase 6: per-CPU scheduler state. A runqueue holds the READY
+   threads owned by one logical CPU; idle threads are per CPU. */
+struct cpu_runqueue {
+    struct thread *head;
+    struct thread *tail;
+};
+static struct cpu_runqueue g_runqueues[CPU_MAX];
+static struct thread g_idle_threads[CPU_MAX];
+
+/* Per-CPU runqueue helpers. Queues are intrusive doubly-linked
+   lists through thread->next/thread->prev (circular). */
+
+static void rq_push(struct thread *t)
+{
+    struct cpu_runqueue *q = &g_runqueues[t->cpu];
+    if (!q->head)
+    {
+        t->next = t;
+        t->prev = t;
+        q->head = t;
+        q->tail = t;
+    }
+    else
+    {
+        t->prev = q->tail;
+        t->next = q->head;
+        q->tail->next = t;
+        q->tail = t;
+    }
+}
+
+static void rq_remove(struct thread *t)
+{
+    struct cpu_runqueue *q = &g_runqueues[t->cpu];
+    if (t->prev == t)
+    {
+        q->head = 0;
+        q->tail = 0;
+        return;
+    }
+    t->prev->next = t->next;
+    t->next->prev = t->prev;
+    if (q->tail == t)
+        q->tail = t->prev;
+    if (q->head == t)
+        q->head = t->next;
+}
+
+static struct thread *rq_head(uint32_t cpu_id)
+{
+    if (cpu_id >= (uint32_t)CPU_MAX)
+        return 0;
+    return g_runqueues[cpu_id].head;
+}
+
+static int rq_any(void)
+{
+    for (uint32_t i = 0; i < (uint32_t)CPU_MAX; i++)
+    {
+        if (g_runqueues[i].head)
+            return 1;
+    }
+    return 0;
+}
+
+/* First READY thread after `from` in its CPU's runqueue
+   (round-robin order). Returns 0 if none. */
+static struct thread *rq_next_after(struct thread *from)
+{
+    if (!from)
+        return 0;
+    struct thread *next = from->next;
+    while (next && next != from && next->state != THREAD_READY)
+        next = next->next;
+    if (next && next->state == THREAD_READY)
+        return next;
+    return 0;
+}
+
+/* The idle thread of a logical CPU (per-CPU idle threads). */
+static struct thread *cpu_idle(uint32_t cpu_id)
+{
+    if (cpu_id >= (uint32_t)CPU_MAX)
+        return 0;
+    return &g_idle_threads[cpu_id];
+}
+
+static int is_idle(struct thread *t)
+{
+    for (uint32_t i = 0; i < (uint32_t)CPU_MAX; i++)
+    {
+        if (t == &g_idle_threads[i])
+            return 1;
+    }
+    return 0;
+}
+
+/* Steal the head of another CPU's runqueue (first CPU with a
+   READY thread) into the current thread's CPU runqueue. */
+struct thread *sched_steal_work(void)
+{
+    uint32_t cpu = current ? (uint32_t)current->cpu : 0;
+    for (uint32_t i = 0; i < (uint32_t)cpu_count(); i++)
+    {
+        if (i == cpu)
+            continue;
+        struct thread *t = rq_head(i);
+        if (t && t->state == THREAD_READY)
+        {
+            rq_remove(t);
+            t->cpu = cpu;
+            rq_push(t);
+            return t;
+        }
+    }
+    return 0;
+}
 
 /* The userspace init process. If it ever exits (killed or naturally), the
    scheduler respawns it on the next yield. */
@@ -159,8 +277,6 @@ static void thread_set_system(struct thread *t)
 
 static struct thread *thread_find_by_pid(int pid);
 
-static struct thread *idle_ptr;
-
 static void sched_check_init(void);
 
 int sched_new_pid(void)
@@ -185,6 +301,26 @@ static void idle_func(void *arg)
     }
 }
 
+/* Initialize one per-CPU idle thread. */
+static void init_idle_thread(struct thread *t, cpu_id_t cpu)
+{
+    t->state = THREAD_READY;
+    t->priority = 0;
+    t->quantum = THREAD_QUANTUM;
+    t->func = idle_func;
+    t->arg = 0;
+    __builtin_strcpy(t->name, "idle");
+    t->cpu = cpu;
+    t->next = 0;
+    t->prev = 0;
+    t->stack_base = 0;
+    t->mmu = vmm_kernel_root();
+    t->pid = sched_new_pid();
+    t->parent_pid = 0;
+    t->exit_status = 0;
+    thread_set_system(t);
+}
+
 void sched_init(void)
 {
     current = &main_thread;
@@ -204,24 +340,16 @@ void sched_init(void)
     __builtin_strcpy(current->name, "main");
     thread_set_system(current);
 
-    ready_head = current;
+    /* The main thread starts in its CPU's runqueue. */
+    main_thread.cpu = 0;
+    rq_push(&main_thread);
 
-    idle_thread.state = THREAD_READY;
-    idle_thread.priority = 0;
-    idle_thread.quantum = THREAD_QUANTUM;
-    idle_thread.func = idle_func;
-    idle_thread.arg = 0;
-    __builtin_strcpy(idle_thread.name, "idle");
-    idle_thread.next = 0;
-    idle_thread.prev = 0;
-    idle_thread.stack_base = 0;
-    idle_thread.mmu = vmm_kernel_root();
-    idle_thread.pid = sched_new_pid();
-    idle_thread.parent_pid = 0;
-    idle_thread.exit_status = 0;
-    thread_set_system(&idle_thread);
-
-    idle_ptr = &idle_thread;
+    /* One idle thread per online logical CPU. */
+    {
+        uint32_t ncpu = (uint32_t)cpu_count();
+        for (uint32_t i = 0; i < ncpu; i++)
+            init_idle_thread(&g_idle_threads[i], (cpu_id_t)i);
+    }
 
     klog("Sched: initialized\n");
 }
@@ -282,19 +410,8 @@ struct thread *sched_spawn(void (*func)(void*), void *arg, const char *name)
     t->name[i] = 0;
     thread_init_vfs(t);
 
-    if (ready_head)
-    {
-        t->next = ready_head;
-        t->prev = ready_head->prev;
-        ready_head->prev->next = t;
-        ready_head->prev = t;
-    }
-    else
-    {
-        t->next = t;
-        t->prev = t;
-        ready_head = t;
-    }
+    t->cpu = (current ? (cpu_id_t)current->cpu : 0);
+    rq_push(t);
 
     klog("Sched: spawned '%s' rsp=0x%lx\n", t->name, t->rsp);
     return t;
@@ -382,19 +499,8 @@ struct thread *sched_spawn_user_in(struct mmu_root *mmu, void *rip, void *user_r
         }
     }
 
-    if (ready_head)
-    {
-        t->next = ready_head;
-        t->prev = ready_head->prev;
-        ready_head->prev->next = t;
-        ready_head->prev = t;
-    }
-    else
-    {
-        t->next = t;
-        t->prev = t;
-        ready_head = t;
-    }
+    t->cpu = (current ? (cpu_id_t)current->cpu : 0);
+    rq_push(t);
 
     klog("Sched: spawned user thread '%s' pid=%d rsp=0x%lx\n", t->name, t->pid, t->rsp);
     return t;
@@ -460,19 +566,21 @@ void sched_yield(void)
     reap_zombies();
     sched_check_init();
 
-    if (!ready_head)
+    if (!rq_any())
         return;
 
     struct thread *old = current;
     old->state = THREAD_READY;
     old->quantum = THREAD_QUANTUM;
 
-    struct thread *next = old->next;
-    while (next != old && next->state != THREAD_READY)
-        next = next->next;
+    struct thread *next = rq_next_after(old);
+    if (!next)
+        next = sched_steal_work();
+    if (!next)
+        next = cpu_idle((uint32_t)old->cpu);
 
-    if (next->state != THREAD_READY)
-        next = &idle_thread;
+    if (!next)
+        return;
 
     current = next;
     current->state = THREAD_RUNNING;
@@ -500,17 +608,7 @@ void sched_exit(int status)
         klog("Sched: init (pid=%d) exited -- will respawn\n", self->pid);
     }
 
-    if (ready_head == self)
-    {
-        ready_head = self->next;
-        if (ready_head == self)
-            ready_head = 0;
-    }
-    if (ready_head)
-    {
-        self->prev->next = self->next;
-        self->next->prev = self->prev;
-    }
+    rq_remove(self);
 
     self->next = zombie_head;
     zombie_head = self;
@@ -522,7 +620,14 @@ void sched_exit(int status)
             parent->state = THREAD_READY;
     }
 
-    struct thread *next = (ready_head ? ready_head : &idle_thread);
+    struct thread *next = rq_head((uint32_t)self->cpu);
+    if (!next)
+        next = sched_steal_work();
+    if (!next)
+        next = cpu_idle((uint32_t)self->cpu);
+    if (!next)
+        next = &main_thread;
+
     current = next;
     current->state = THREAD_RUNNING;
     current->quantum = THREAD_QUANTUM;
@@ -542,9 +647,11 @@ void sched_tick(void)
 
     /* Wake any threads whose sleep deadline has passed. */
     uint64_t now = clock_mono_ns();
-    if (ready_head)
+    for (uint32_t i = 0; i < (uint32_t)cpu_count(); i++)
     {
-        struct thread *t = ready_head;
+        struct thread *t = rq_head(i);
+        if (!t)
+            continue;
         do {
             if (t->state == THREAD_BLOCKED &&
                 t->sleep_deadline_ns != 0 &&
@@ -554,7 +661,7 @@ void sched_tick(void)
                 t->state = THREAD_READY;
             }
             t = t->next;
-        } while (t != ready_head);
+        } while (t != rq_head(i));
     }
 }
 
@@ -581,16 +688,22 @@ static struct thread *thread_find_by_pid(int pid)
         return current;
     if (main_thread.pid == pid)
         return &main_thread;
-    if (idle_thread.pid == pid)
-        return &idle_thread;
-    if (!ready_head)
-        return 0;
-    struct thread *t = ready_head;
-    do {
-        if (t->pid == pid)
-            return t;
-        t = t->next;
-    } while (t != ready_head);
+    for (uint32_t i = 0; i < (uint32_t)cpu_count(); i++)
+    {
+        if (g_idle_threads[i].pid == pid)
+            return &g_idle_threads[i];
+    }
+    for (uint32_t i = 0; i < (uint32_t)cpu_count(); i++)
+    {
+        struct thread *t = rq_head(i);
+        if (!t)
+            continue;
+        do {
+            if (t->pid == pid)
+                return t;
+            t = t->next;
+        } while (t != rq_head(i));
+    }
     return 0;
 }
 
@@ -606,7 +719,14 @@ void sched_mark_init(struct thread *t)
 
 int sched_is_protected(struct thread *t)
 {
-    return (t == &main_thread || t == &idle_thread);
+    if (t == &main_thread)
+        return 1;
+    for (uint32_t i = 0; i < (uint32_t)CPU_MAX; i++)
+    {
+        if (t == &g_idle_threads[i])
+            return 1;
+    }
+    return 0;
 }
 
 /* Guard the kernel's own threads (main/idle) against being killed.
@@ -646,33 +766,44 @@ void sched_foreach(void (*fn)(struct thread *, void *), void *arg)
         fn(current, arg);
     if (&main_thread != current)
         fn(&main_thread, arg);
-    if (&idle_thread != current && &idle_thread != &main_thread)
-        fn(&idle_thread, arg);
-    if (!ready_head)
-        return;
-    struct thread *t = ready_head;
-    do {
-        if (t != current && t != &main_thread && t != &idle_thread)
-            fn(t, arg);
-        t = t->next;
-    } while (t != ready_head);
+    for (uint32_t i = 0; i < (uint32_t)cpu_count(); i++)
+    {
+        if (&g_idle_threads[i] != current && &g_idle_threads[i] != &main_thread)
+            fn(&g_idle_threads[i], arg);
+    }
+    for (uint32_t i = 0; i < (uint32_t)cpu_count(); i++)
+    {
+        struct thread *start = rq_head(i);
+        if (!start)
+            continue;
+        struct thread *t = start;
+        do {
+            if (t != current && t != &main_thread)
+                fn(t, arg);
+            t = t->next;
+        } while (t != start);
+    }
 }
 
 void sched_suspend(void)
 {
-    if (!ready_head)
+    if (!rq_any())
     {
         hal_cpu_halt();
         return;
     }
 
     struct thread *old = current;
-    struct thread *next = old->next;
-    while (next != old && next->state != THREAD_READY)
-        next = next->next;
-
-    if (next->state != THREAD_READY)
-        next = &idle_thread;
+    struct thread *next = rq_next_after(old);
+    if (!next)
+        next = sched_steal_work();
+    if (!next)
+        next = cpu_idle((uint32_t)old->cpu);
+    if (!next)
+    {
+        hal_cpu_halt();
+        return;
+    }
 
     old->state = THREAD_BLOCKED;
 
@@ -711,10 +842,12 @@ struct thread *sched_child_zombie(int parent_pid, int pid_filter)
 
 int sched_has_child(int parent_pid)
 {
-    struct thread *t = ready_head;
-    if (t)
+    for (uint32_t i = 0; i < (uint32_t)cpu_count(); i++)
     {
-        struct thread *start = t;
+        struct thread *start = rq_head(i);
+        if (!start)
+            continue;
+        struct thread *t = start;
         do {
             if (t->parent_pid == parent_pid)
                 return 1;
@@ -780,16 +913,19 @@ int sched_enum_procs(struct proc_info *buf, int max)
     } while (0)
 
     ADD(&main_thread);
-    ADD(&idle_thread);
-    if (current && current != &main_thread && current != &idle_thread)
+    for (uint32_t i = 0; i < (uint32_t)cpu_count(); i++)
+        ADD(&g_idle_threads[i]);
+    if (current && current != &main_thread)
         ADD(current);
     
-    if (ready_head)
+    for (uint32_t i = 0; i < (uint32_t)cpu_count(); i++)
     {
-        struct thread *start = ready_head;
-        struct thread *t = ready_head;
+        struct thread *start = rq_head(i);
+        if (!start)
+            continue;
+        struct thread *t = start;
         do {
-            if (t != &main_thread && t != &idle_thread && t != current)
+            if (t != &main_thread && t != current)
                 ADD(t);
             t = t->next;
         } while (t != start);
@@ -800,7 +936,7 @@ int sched_enum_procs(struct proc_info *buf, int max)
         struct thread *z = zombie_head;
         while (z)
         {
-            if (z != &main_thread && z != &idle_thread && z != current)
+            if (z != &main_thread && !is_idle(z) && z != current)
                 ADD(z);
             z = z->next;
         }
@@ -808,4 +944,34 @@ int sched_enum_procs(struct proc_info *buf, int max)
 
     #undef ADD
     return n;
+}
+
+/* Phase 6: affinity. Set the owning logical CPU of a thread; a READY
+   thread moves between per-CPU runqueues. Task migration: the
+   target CPU is notified with the reschedule IPI (vector 0x34). */
+int sched_set_affinity(struct thread *t, cpu_id_t cpu)
+{
+    if (!t)
+        return -EINVAL;
+    if (cpu >= (cpu_id_t)cpu_count())
+        return -EINVAL;
+    if (t->cpu != cpu)
+    {
+        if (t->state == THREAD_READY)
+            rq_remove(t);
+        t->cpu = cpu;
+        if (t->state == THREAD_READY)
+            rq_push(t);
+        struct cpu_info *ci = cpu_get((cpu_id_t)cpu);
+        if (ci && !ci->is_bsp)
+            apic_send_ipi(ci->apic_id, IPI_VECTOR_RESCHEDULE);
+    }
+    return 0;
+}
+
+cpu_id_t sched_get_affinity(struct thread *t)
+{
+    if (!t)
+        return 0;
+    return t->cpu;
 }

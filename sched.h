@@ -6,6 +6,7 @@
 #include "signal.h"
 #include "security.h"
 #include "tls.h"
+#include "cpu.h"
 
 /* Opaque address-space handle (defined by the arch MMU). */
 struct mmu_root;
@@ -29,6 +30,9 @@ struct thread {
     int state;
     int priority;
     int quantum;
+
+    /* Phase 6: owning logical CPU (per-CPU runqueues, affinity). */
+    cpu_id_t cpu;
     struct thread *next;
     struct thread *prev;
     uint8_t *stack_base;
@@ -101,6 +105,11 @@ void sched_sleep_ns(uint64_t ns);
 void sched_tick(void);
 struct thread *sched_current(void);
 int sched_new_pid(void);
+
+/* Phase 6: per-CPU scheduler API. */
+int sched_set_affinity(struct thread *t, cpu_id_t cpu);
+cpu_id_t sched_get_affinity(struct thread *t);
+struct thread *sched_steal_work(void);
 
 struct thread *sched_child_zombie(int parent_pid, int pid_filter);
 int sched_has_child(int parent_pid);
