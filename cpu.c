@@ -46,6 +46,9 @@ static void cpu_add_entry(const struct acpi_cpu_entry *e)
         return;
     }
     struct cpu_info ci;
+    ci.irq_enabled = 0;
+    ci.irq_pending = 0;
+    ci.irq_nesting = 0;
     ci.logical_id = (cpu_id_t)g_cpu_total;
     ci.apic_id = e->apic_id;
     ci.is_bsp = (ci.logical_id == 0);
@@ -109,6 +112,127 @@ void cpu_init(void)
         printk("[ SMP ] %d/%d processors online\n",
                online, g_cpu_total);
     }
+
+    /* Install the GS base for the current CPU so the GS base
+       resolves to the current CPU's record (see cpu_local()). */
+    cpu_gs_install();
+}
+
+/* ---- Phase 4: current-CPU access via the GS base ---- */
+
+#define IA32_GS_BASE_MSR 0xE9
+
+/* Set the IA32_GS_BASE MSR (index 0xE9): EAX = low, EDX = high. */
+static void cpu_set_gs_base(uint64_t base)
+{
+    uint32_t lo = (uint32_t)base;
+    uint32_t hi = (uint32_t)(base >> 32);
+    __asm__ volatile("wrmsr"
+                     :
+                     : "a"(lo), "d"(hi), "c"(IA32_GS_BASE_MSR));
+}
+
+/* The record of the current CPU (the GS base is installed to
+   point at this CPU's slot). */
+static struct cpu_info *g_current_cpu;
+
+/* Point the GS base at the slot of logical CPU `id`. */
+void cpu_gs_set(uint32_t id)
+{
+    if (id >= (uint32_t)g_cpu_total)
+        return;
+    cpu_set_gs_base((uint64_t)&g_cpus[id]);
+    g_current_cpu = &g_cpus[id];
+}
+
+/* Install the GS base for the current CPU (logical 0 for now). */
+void cpu_gs_install(void)
+{
+    cpu_gs_set(0);
+}
+
+/* Return the current CPU's record. */
+struct cpu_info *cpu_local(void)
+{
+    return g_current_cpu;
+}
+
+/* ---- Phase 4: per-CPU interrupt state accessors ---- */
+
+static struct cpu_info *cpu_irq_target(struct cpu_info *ci)
+{
+    if (!ci)
+        ci = cpu_local();
+    return ci;
+}
+
+bool cpu_irq_enable(struct cpu_info *ci)
+{
+    struct cpu_info *c = cpu_irq_target(ci);
+    if (!c)
+        return false;
+    c->irq_enabled |= 1u;
+    return true;
+}
+
+bool cpu_irq_disable(struct cpu_info *ci)
+{
+    struct cpu_info *c = cpu_irq_target(ci);
+    if (!c)
+        return false;
+    c->irq_enabled &= ~1u;
+    return true;
+}
+
+uint32_t cpu_irq_get_enabled(const struct cpu_info *ci)
+{
+    if (!ci)
+    {
+        struct cpu_info *c = cpu_local();
+        return c ? (c->irq_enabled & 1u) : 0u;
+    }
+    return ci->irq_enabled & 1u;
+}
+
+void cpu_irq_set_pending(struct cpu_info *ci, uint32_t count)
+{
+    struct cpu_info *c = cpu_irq_target(ci);
+    if (c)
+        c->irq_pending = count;
+}
+
+uint32_t cpu_irq_get_pending(const struct cpu_info *ci)
+{
+    if (!ci)
+    {
+        struct cpu_info *c = cpu_local();
+        return c ? c->irq_pending : 0u;
+    }
+    return ci->irq_pending;
+}
+
+void cpu_irq_nest_enter(struct cpu_info *ci)
+{
+    struct cpu_info *c = cpu_irq_target(ci);
+    if (c && c->irq_nesting < 0xFFFFu)
+        c->irq_nesting++;
+}
+
+void cpu_irq_nest_leave(struct cpu_info *ci)
+{
+    struct cpu_info *c = cpu_irq_target(ci);
+    if (c && c->irq_nesting > 0)
+        c->irq_nesting--;
+}
+
+uint32_t cpu_irq_nesting(const struct cpu_info *ci)
+{
+    if (!ci)
+    {
+        struct cpu_info *c = cpu_local();
+        return c ? c->irq_nesting : 0u;
+    }
+    return ci->irq_nesting;
 }
 
 cpu_id_t cpu_count(void)

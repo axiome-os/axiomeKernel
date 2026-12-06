@@ -47,6 +47,11 @@ struct cpu_info {
     uint32_t x2apic_id;
     bool x2apic;
     enum cpu_state state;
+
+    /* Phase 4: per-CPU interrupt state. */
+    uint32_t irq_enabled;  /* bit 0: IF set (interrupts enabled on this CPU) */
+    uint32_t irq_pending;  /* count of pending (asserted) interrupts */
+    uint32_t irq_nesting;  /* IRQ nesting depth on this CPU */
 };
 
 void cpu_init(void);
@@ -54,5 +59,20 @@ cpu_id_t cpu_count(void);
 struct cpu_info *cpu_get(cpu_id_t logical_id);
 struct cpu_info *cpu_by_apic_id(uint32_t apic_id);
 struct cpu_info *cpu_first(void);
+
+/* Phase 4: current-CPU access via the GS base. */
+struct cpu_info *cpu_local(void);
+void cpu_gs_install(void);
+void cpu_gs_set(uint32_t logical_id);
+
+/* Per-CPU interrupt state accessors (ci may be NULL for the current CPU). */
+bool cpu_irq_enable(struct cpu_info *ci);
+bool cpu_irq_disable(struct cpu_info *ci);
+uint32_t cpu_irq_get_enabled(const struct cpu_info *ci);
+void cpu_irq_set_pending(struct cpu_info *ci, uint32_t count);
+uint32_t cpu_irq_get_pending(const struct cpu_info *ci);
+void cpu_irq_nest_enter(struct cpu_info *ci);
+void cpu_irq_nest_leave(struct cpu_info *ci);
+uint32_t cpu_irq_nesting(const struct cpu_info *ci);
 
 #endif
