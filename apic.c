@@ -1,4 +1,5 @@
 #include "apic.h"
+#include "cpu.h"
 #include "printk.h"
 #include "hal/cshim.h"
 
@@ -318,6 +319,18 @@ static void apic_write_icr(uint32_t destination, uint32_t low)
 void apic_send_ipi(uint32_t destination, uint8_t vector)
 {
     apic_write_icr(destination, vector);
+}
+
+void apic_send_tlb_shootdown(void)
+{
+    /* Notify every non-BSP CPU to TLB-shoot down (vector 0x35). */
+    uint32_t n = cpu_count();
+    for (uint32_t i = 1; i < n; i++)
+    {
+        struct cpu_info *ci = cpu_get((cpu_id_t)i);
+        if (ci && !ci->is_bsp)
+            apic_send_ipi(ci->apic_id, IPI_VECTOR_TLB_SHOOTDOWN);
+    }
 }
 
 void apic_send_init(uint32_t destination)

@@ -34,6 +34,7 @@ uint32_t apic_get_id(void);
 void apic_send_ipi(uint32_t destination, uint8_t vector);
 void apic_send_init(uint32_t destination);
 void apic_send_startup(uint32_t destination, uint8_t vector);
+void apic_send_tlb_shootdown(void);
 int apic_x2apic_mode(void);
 void apic_enable_x2apic(void);
 

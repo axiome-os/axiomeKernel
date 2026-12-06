@@ -2,6 +2,7 @@
 #include "pmm.h"
 #include "vmm.h"
 #include "printk.h"
+#include "spinlock.h"
 
 #define SLAB_MIN_SHIFT 5
 #define SLAB_MAX_SHIFT 10
@@ -30,6 +31,9 @@ struct big_hdr {
 
 static struct slab_header *slab_caches[SLAB_NUM];
 static int slab_sizes[SLAB_NUM];
+
+/* Protects the slab free lists (kmalloc/kfree critical sections). */
+static spinlock_t s_slab_lock = SPINLOCK_INIT;
 
 static int size_to_idx(size_t size)
 {
@@ -136,9 +140,12 @@ void *kmalloc(size_t size)
             return 0;
     }
 
-    void *obj = hdr->free_list;
+    void *obj;
+    spin_lock(&s_slab_lock);
+    obj = hdr->free_list;
     hdr->free_list = *(void **)obj;
     hdr->free_count--;
+    spin_unlock(&s_slab_lock);
 
     return obj;
 }
@@ -164,7 +171,9 @@ void kfree(void *ptr)
         return;
     }
 
+    spin_lock(&s_slab_lock);
     *(void **)ptr = hdr->free_list;
     hdr->free_list = ptr;
     hdr->free_count++;
+    spin_unlock(&s_slab_lock);
 }
