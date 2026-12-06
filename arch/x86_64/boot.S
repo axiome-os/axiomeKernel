@@ -192,6 +192,7 @@ null_handler:
 
 .section .data
 .align 8
+.global gdt_start
 gdt_start:
     .quad 0x0000000000000000
     .quad 0x00CF9A000000FFFF
@@ -200,6 +201,7 @@ gdt_start:
     .quad 0x00CF92000000FFFF
     .quad 0x00AFFA000000FFFF
     .quad 0x00CFF2000000FFFF
+.global gdt_end
 gdt_end:
 .global gdt_tss_desc
 gdt_tss_desc:

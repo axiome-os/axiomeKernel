@@ -5,11 +5,23 @@
 #include "pmm.h"
 #include "hal/cshim.h"
 
+/* Kernel GDT symbols (boot.S .data); copied below to give the
+   real-mode trampoline a loadable GDT (lgdt needs a 16-bit
+   address). */
+extern const uint64_t gdt_start[];
+extern const uint64_t gdt_end[];
+
+/* Fixed low address for the GDT copy (< 0x10000, required by the
+   real-mode lgdt). */
+#define AP_LOW_GDT_ADDR 0x5000ULL
+
 /* Spin budgets for the startup handshake. They only need to be
    generous enough to cover the INIT settle (~10 ms) and the AP
    handoff latency; the exact real-time values are not observable
-   without a clock read. */
-#define AP_INIT_SETTLE_SPINS 0x100000
+   without a clock read. The INIT settle is ~10 ms per the MP
+   initialization protocol; the startup wait is bounded by
+   AP_START_TIMEOUT_SPINS. */
+#define AP_INIT_SETTLE_SPINS 0x1000000
 #define AP_START_TIMEOUT_SPINS 0x1000000
 
 /* Per-CPU startup records, indexed by logical CPU id. */
@@ -49,6 +61,15 @@ static uint64_t ap_trampoline_install(void)
     return (uint64_t)page;
 }
 
+/* Copy the kernel GDT to the low address used by the trampoline. */
+static void ap_install_low_gdt(void)
+{
+    uint64_t n = (uint64_t)(gdt_end - gdt_start);
+    volatile uint64_t *dst = (volatile uint64_t *)AP_LOW_GDT_ADDR;
+    for (uint64_t i = 0; i < n / 8; i++)
+        dst[i] = gdt_start[i];
+}
+
 static void ap_delay_spins(int spins)
 {
     for (int i = 0; i < spins; i++)
@@ -76,6 +97,7 @@ void ap_start_bsp(void)
         printk("[ SMP ] AP start: cannot allocate low trampoline page\n");
         return;
     }
+    ap_install_low_gdt();
     /* The SIPI vector selects the startup page: vector = page >> 12. */
     uint8_t vector = (uint8_t)(page >> 12);
 
@@ -150,5 +172,11 @@ void ap_ap_entry(void)
         return;
     }
     struct ap_startup_data *sd = &g_startups[ci->logical_id];
+    /* The handoff call ran on a temporary stack in the
+       trampoline; switch to the per-AP stack so ap_entry()
+       executes on it. */
+    if (sd->stack_top)
+        __asm__ volatile("mov %%rsp, %0" :: "r"(sd->stack_top)
+                         : "memory");
     ap_entry(sd);
 }
