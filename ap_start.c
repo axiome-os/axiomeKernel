@@ -11,6 +11,11 @@
 extern const uint64_t gdt_start[];
 extern const uint64_t gdt_end[];
 
+/* GDT/IDT descriptor pointer data (boot.S .data); used to install
+   the kernel GDT and IDT in long mode on a secondary CPU. */
+extern const unsigned char gdt_ptr_64[];
+extern const unsigned char idt_ptr[];
+
 /* Fixed low address for the GDT copy (< 0x10000, required by the
    real-mode lgdt). */
 #define AP_LOW_GDT_ADDR 0x5000ULL
@@ -139,11 +144,34 @@ void ap_start_bsp(void)
     }
 }
 
+/* Install the kernel GDT and IDT in long mode, mirroring the
+   boot.S handoff tail (lgdt/lidt with the descriptor pointer
+   data). */
+static void ap_long_mode_tables(void)
+{
+    __asm__ volatile("lgdt %0"
+                     :
+                     : "m"(gdt_ptr_64)
+                     : "memory");
+    __asm__ volatile("lidt %0"
+                     :
+                     : "m"(idt_ptr)
+                     : "memory");
+}
+
 void ap_entry(struct ap_startup_data *startup)
 {
-    /* Per-AP long-mode initialization (GDT/IDT/TSS/stack, GS base,
-       per-CPU state) is completed in later phases; this milestone
-       advances the state machine and marks the CPU schedulable. */
+    /* Phase 3: per-AP long-mode init. The trampoline stub already
+       loaded the GDT copy in real mode; re-install the kernel
+       GDT/IDT for long mode, set the GS base for this CPU
+       (Phase 4), and initialize this CPU's local APIC. */
+    ap_long_mode_tables();
+    cpu_gs_set((cpu_id_t)startup->logical_id);
+    apic_init();
+    apic_timer_start(0);
+    /* TSS setup and the C runtime boot for the AP are later
+       phase work; this advances the state machine and marks
+       the CPU schedulable. */
     ap_state_store(startup, AP_INITIALIZING);
     ap_state_store(startup, AP_ONLINE);
     struct cpu_info *ci = cpu_get(startup->logical_id);

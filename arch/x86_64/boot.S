@@ -202,6 +202,7 @@ gdt_start:
     .quad 0x00AFFA000000FFFF
     .quad 0x00CFF2000000FFFF
 .global gdt_end
+.global gdt_ptr_64
 gdt_end:
 .global gdt_tss_desc
 gdt_tss_desc:
@@ -212,6 +213,7 @@ gdt_ptr_64:
     .word gdt_tss_desc - gdt_start + 15
     .quad gdt_start
 
+.global idt_ptr
 idt_ptr:
     .word 256 * 16 - 1
     .quad idt_table
