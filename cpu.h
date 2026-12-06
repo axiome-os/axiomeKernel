@@ -52,6 +52,9 @@ struct cpu_info {
     uint32_t irq_enabled;  /* bit 0: IF set (interrupts enabled on this CPU) */
     uint32_t irq_pending;  /* count of pending (asserted) interrupts */
     uint32_t irq_nesting;  /* IRQ nesting depth on this CPU */
+
+    /* Phase 8: NUMA node index for this CPU. */
+    uint32_t numa_node;
 };
 
 void cpu_init(void);
@@ -74,5 +77,17 @@ uint32_t cpu_irq_get_pending(const struct cpu_info *ci);
 void cpu_irq_nest_enter(struct cpu_info *ci);
 void cpu_irq_nest_leave(struct cpu_info *ci);
 uint32_t cpu_irq_nesting(const struct cpu_info *ci);
+
+/* Phase 8: simple topology (NUMA) structures. */
+#define CPU_NUMA_MAX 8
+
+struct numa_node {
+    uint32_t first_cpu;
+    uint32_t cpu_count;
+};
+
+uint32_t numa_node_count(void);
+const struct numa_node *numa_node_get(uint32_t node);
+uint32_t numa_node_of(uint32_t logical_id);
 
 #endif

@@ -7,6 +7,13 @@
 static struct cpu_info g_cpus[CPU_MAX];
 static int g_cpu_total;
 
+/* Phase 8: simple topology (NUMA) node table. */
+static struct numa_node g_numa_nodes[CPU_NUMA_MAX];
+static uint32_t g_numa_total;
+
+/* Forward declaration for cpu_init's use. */
+static void cpu_build_numa(void);
+
 /* CPUID query helpers. */
 static void cpuid_query(uint32_t leaf, uint32_t subleaf,
                          uint32_t *eax, uint32_t *ebx,
@@ -49,6 +56,7 @@ static void cpu_add_entry(const struct acpi_cpu_entry *e)
     ci.irq_enabled = 0;
     ci.irq_pending = 0;
     ci.irq_nesting = 0;
+    ci.numa_node = 0;
     ci.logical_id = (cpu_id_t)g_cpu_total;
     ci.apic_id = e->apic_id;
     ci.is_bsp = (ci.logical_id == 0);
@@ -112,6 +120,9 @@ void cpu_init(void)
         printk("[ SMP ] %d/%d processors online\n",
                online, g_cpu_total);
     }
+
+    /* Phase 8: build the topology table. */
+    cpu_build_numa();
 
     /* Install the GS base for the current CPU so the GS base
        resolves to the current CPU's record (see cpu_local()). */
@@ -233,6 +244,45 @@ uint32_t cpu_irq_nesting(const struct cpu_info *ci)
         return c ? c->irq_nesting : 0u;
     }
     return ci->irq_nesting;
+}
+
+/* Phase 8: build the simple topology table from the registry.
+   All CPUs currently share node 0 until NUMA information is
+   available. */
+static void cpu_build_numa(void)
+{
+    if (g_cpu_total > 0 && g_numa_total < CPU_NUMA_MAX)
+    {
+        g_numa_nodes[g_numa_total].first_cpu = 0;
+        g_numa_nodes[g_numa_total].cpu_count = (uint32_t)g_cpu_total;
+        g_numa_total++;
+    }
+    for (int i = 0; i < g_cpu_total; i++)
+        g_cpus[i].numa_node = numa_node_of((uint32_t)i);
+}
+
+uint32_t numa_node_count(void)
+{
+    return g_numa_total;
+}
+
+const struct numa_node *numa_node_get(uint32_t node)
+{
+    if (node >= g_numa_total)
+        return 0;
+    return &g_numa_nodes[node];
+}
+
+uint32_t numa_node_of(uint32_t logical_id)
+{
+    for (uint32_t i = 0; i < g_numa_total; i++)
+    {
+        uint32_t first = g_numa_nodes[i].first_cpu;
+        uint32_t end = first + g_numa_nodes[i].cpu_count;
+        if (logical_id >= first && logical_id < end)
+            return i;
+    }
+    return 0;
 }
 
 cpu_id_t cpu_count(void)
