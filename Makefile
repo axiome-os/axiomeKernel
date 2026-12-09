@@ -14,7 +14,8 @@ CFLAGS += -mno-red-zone -mcmodel=kernel -mno-mmx -mno-sse -mno-sse2
 CFLAGS += -fno-PIC -fno-pie
 CFLAGS += -O2 -g -pipe
 CFLAGS += -Wall -Wextra -Wpedantic
-CFLAGS += -I$(REPO_ROOT) -I$(REPO_ROOT)/kernel -I$(REPO_ROOT)/include
+CFLAGS += -I$(REPO_ROOT) -I$(REPO_ROOT)/kernel -I$(REPO_ROOT)/include \
+           -I$(REPO_ROOT)/axdrivers/include
 CFLAGS += -DGIT_COMMIT=\"$(shell git rev-parse --short HEAD)\"
 CFLAGS += -DBUILD_TIME=\"$(shell date +%s)\"
 CFLAGS += -DBUILD_TIME_UNIX=$(shell date +%s)ULL
@@ -29,6 +30,12 @@ CXXFLAGS += -fno-use-cxa-atexit -fno-unwind-tables -fno-asynchronous-unwind-tabl
 LDFLAGS = -nostdlib -T $(REPO_ROOT)/linker.ld
 
 C_SRCS := $(wildcard *.c) $(wildcard arch/x86_64/*.c)
+# axdrivers-core (registry, matching, lifecycle).
+AXDRV_CORE_SRCS := $(wildcard ../axdrivers/kernel/core/*.c)
+C_SRCS += $(AXDRV_CORE_SRCS)
+# axdrivers resource manager (records, MMIO/IRQ/DMA acquire/release).
+AXDRV_RESOURCE_SRCS := $(wildcard ../axdrivers/kernel/resource/*.c)
+C_SRCS += $(AXDRV_RESOURCE_SRCS)
 # Built-in storage drivers: their sources live under modules/ but they link
 # into kernel.elf (not .kxt) and register via driver_init(). The define
 # switches their packaging tail from MODULE_INIT to *_driver_init().

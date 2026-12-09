@@ -40,6 +40,8 @@
 #include "pmm.h"
 #include "slab.h"
 #include "driver.h"
+#include <axdrivers/axdrv.h>
+#include <axdrivers/kernel.h>
 #include "spinlock.h"
 #include "string.h"
 
@@ -890,24 +892,38 @@ static int sata_probe(struct pci_device *pdev)
  * Without it, this builds as sata.kxt: the loader calls module_init().
  * ------------------------------------------------------------------------- */
 
-static struct driver sata_drv = {
-    .name        = "sata",
-    .vendor      = DRV_ANY,
-    .device      = DRV_ANY,
-    .pci_class   = 0x01,
-    .pci_subclass = 0x06,
-    .probe       = sata_probe,
+/* The legacy probe takes a struct pci_device*; the new ops take the
+   axdrv_device (whose bus_device is the PCI function). */
+static int sata_probe_axdrv(struct axdrv_device *dev)
+{
+    if (!dev || !dev->bus_device)
+        return 1;
+    return sata_probe((struct pci_device *)dev->bus_device);
+}
+
+static const struct axdrv_id sata_ids[] = {
+    {
+        .class_code = 0x01,
+        .subclass = 0x06,
+        .match_flags = AXDRV_MATCH_CLASS | AXDRV_MATCH_SUBCLASS,
+    }
 };
+
+static struct axdrv_driver_ops sata_ops = {
+    .probe = sata_probe_axdrv,
+};
+
+AXDRV_KERNEL_DRIVER(sata, sata_ids, 1, &sata_ops);
 
 #ifdef AXIOME_BUILTIN_DRIVER
 void sata_driver_init(void)
 {
-    driver_register(&sata_drv);
+    axdrv_driver_register(&sata);
 }
 #else
 static int sata_mod_init(void)
 {
-    driver_register(&sata_drv);
+    axdrv_driver_register(&sata);
     /* Probe any AHCI controller enumerated before this module loaded.
        Already-owned devices are skipped by the framework. */
     driver_probe_all();
@@ -923,7 +939,7 @@ static void sata_mod_exit(void)
     if (!s->ready)
         return;
 
-    driver_unregister(&sata_drv);
+    axdrv_driver_unregister(&sata);
 
     for (uint32_t n = 0; n < SATA_MAX_PORTS; n++)
     {

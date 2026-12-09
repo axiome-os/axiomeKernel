@@ -43,6 +43,8 @@
 #include "pmm.h"
 #include "slab.h"
 #include "driver.h"
+#include <axdrivers/axdrv.h>
+#include <axdrivers/kernel.h>
 #include "spinlock.h"
 #include "string.h"
 
@@ -850,25 +852,39 @@ cleanup:
  * Without it, this builds as nvme.kxt: the loader calls module_init().
  * ------------------------------------------------------------------------- */
 
-static struct driver nvme_drv = {
-    .name        = "nvme",
-    .vendor      = DRV_ANY,
-    .device      = DRV_ANY,
-    .pci_class   = 0x01,
-    .pci_subclass = 0x08,
-    .probe       = nvme_probe,
+/* The legacy probe takes a struct pci_device*; the new ops take the
+   axdrv_device (whose bus_device is the PCI function). */
+static int nvme_probe_axdrv(struct axdrv_device *dev)
+{
+    if (!dev || !dev->bus_device)
+        return 1;
+    return nvme_probe((struct pci_device *)dev->bus_device);
+}
+
+static const struct axdrv_id nvme_ids[] = {
+    {
+        .class_code = 0x01,
+        .subclass = 0x08,
+        .match_flags = AXDRV_MATCH_CLASS | AXDRV_MATCH_SUBCLASS,
+    }
 };
+
+static struct axdrv_driver_ops nvme_ops = {
+    .probe = nvme_probe_axdrv,
+};
+
+AXDRV_KERNEL_DRIVER(nvme, nvme_ids, 1, &nvme_ops);
 
 #ifdef AXIOME_BUILTIN_DRIVER
 void nvme_driver_init(void)
 {
-    driver_register(&nvme_drv);
+    axdrv_driver_register(&nvme);
 }
 #else
 
 static int nvme_mod_init(void)
 {
-    driver_register(&nvme_drv);
+    axdrv_driver_register(&nvme);
     /* Probe any NVMe controller enumerated before this module loaded. */
     driver_probe_all();
     printk("NVMe: module initialised\n");
@@ -883,7 +899,7 @@ static void nvme_mod_exit(void)
     if (!s->ready)
         return;
 
-    driver_unregister(&nvme_drv);
+    axdrv_driver_unregister(&nvme);
 
     /* Invalidate the /dev node before its backing data vanishes. */
     if (g_nvme_dev)

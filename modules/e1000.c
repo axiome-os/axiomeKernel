@@ -15,6 +15,8 @@
 #include "spinlock.h"
 #include "driver.h"
 #include "module.h"
+#include <axdrivers/axdrv.h>
+#include <axdrivers/kernel.h>
 
 static struct e1000_softc g_e1000_sc;
 static spinlock_t g_e1000_tx_lock = SPINLOCK_INIT;
@@ -393,24 +395,38 @@ int e1000_probe(struct pci_device *pdev)
  * registers itself with the kernel driver framework and probes any PCI
  * device already enumerated at boot.
  * =========================================================================== */
-static struct driver e1000_drv = {
-    .name       = "e1000",
-    .vendor     = 0x8086,
-    .device     = DRV_ANY,
-    .pci_class  = 0x02,
-    .pci_subclass = 0x00,
-    .probe      = e1000_probe,
+/* The legacy probe takes a struct pci_device*; the new ops take the
+   axdrv_device (whose bus_device is the PCI function). */
+static int e1000_probe_axdrv(struct axdrv_device *dev)
+{
+    if (!dev || !dev->bus_device)
+        return 1;
+    return e1000_probe((struct pci_device *)dev->bus_device);
+}
+
+static const struct axdrv_id e1000_ids[] = {
+    {
+        .vendor_id = 0x8086,
+        .class_code = 0x02,
+        .subclass = 0x00,
+        .match_flags = AXDRV_MATCH_VENDOR | AXDRV_MATCH_CLASS | AXDRV_MATCH_SUBCLASS,
+    }
 };
+
+static struct axdrv_driver_ops e1000_ops = {
+    .probe = e1000_probe_axdrv,
+};
+
+AXDRV_KERNEL_DRIVER(e1000, e1000_ids, 1, &e1000_ops);
 
 static int e1000_mod_init(void)
 {
     /* Let the kernel main loop poll our RX ring. */
     netdev_register_poll(e1000_rx_poll);
 
-    /* Register with the driver framework, then probe any matching PCI
-       device that was enumerated before this module loaded. Already-owned
-       devices are skipped by the framework (see pci_device.owner). */
-    driver_register(&e1000_drv);
+    /* Register with the axdrivers core, then probe any matching PCI
+       device that was enumerated before this module loaded. */
+    axdrv_driver_register(&e1000);
     driver_probe_all();
 
     printk("E1000: module initialised\n");
@@ -453,7 +469,7 @@ static void e1000_mod_exit(void)
        and data pages are freed, otherwise netdev_poll_all() dereferences a
        dangling function pointer. */
     netdev_unregister_poll(e1000_rx_poll);
-    driver_unregister(&e1000_drv);
+    axdrv_driver_unregister(&e1000);
     e1000_teardown(&g_e1000_sc);
     g_e1000_sc.bound = 0;
     printk("E1000: module unloaded\n");

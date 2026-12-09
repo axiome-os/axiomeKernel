@@ -35,6 +35,8 @@
 #include "slab.h"
 #include "dhcp.h"
 #include "driver.h"
+#include <axdrivers/axdrv.h>
+#include <axdrivers/kernel.h>
 
 /* ---------------------------------------------------------------- *
  * Configuration constants                                            *
@@ -1686,16 +1688,29 @@ static int virtio_net_probe(struct pci_device *pdev)
     return 0;
 }
 
-static struct driver virtio_net_driver = {
-    .name        = "virtio-net",
-    .vendor      = VIRTIO_VENDOR_ID,
-    .device      = 0xFFFFu,   /* match any 0x1AF4 device; probe validates net */
-    .pci_class   = 0xFFu,
-    .pci_subclass= 0xFFu,
-    .probe       = virtio_net_probe,
+/* The legacy probe takes a struct pci_device*; the new ops take the
+   axdrv_device (whose bus_device is the PCI function). */
+static int virtio_net_probe_axdrv(struct axdrv_device *dev)
+{
+    if (!dev || !dev->bus_device)
+        return 1;
+    return virtio_net_probe((struct pci_device *)dev->bus_device);
+}
+
+static const struct axdrv_id virtio_net_ids[] = {
+    {
+        .vendor_id = VIRTIO_VENDOR_ID,
+        .match_flags = AXDRV_MATCH_VENDOR,
+    }
 };
+
+static struct axdrv_driver_ops virtio_net_ops = {
+    .probe = virtio_net_probe_axdrv,
+};
+
+AXDRV_KERNEL_DRIVER(virtio_net, virtio_net_ids, 1, &virtio_net_ops);
 
 void virtio_net_driver_init(void)
 {
-    driver_register(&virtio_net_driver);
+    axdrv_driver_register(&virtio_net);
 }

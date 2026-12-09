@@ -11,6 +11,13 @@
 #include "driver.h"
 #include "ioapic.h"
 #include "hal/cshim.h"
+#include <axdrivers/axdrv.h>
+#include <axdrivers/resource.h>
+#include <axdrivers/mmio.h>
+#include <axdrivers/irq.h>
+#include <axdrivers/dma.h>
+#include <axdrivers/pci.h>
+#include <axdrivers/usb.h>
 
 /* ===========================================================================
  * Exported kernel symbols available to .kxt modules.
@@ -57,6 +64,44 @@ KSYM(driver_probe_pci);
 KSYM(driver_probe_all);
 KSYM(device_register);
 KSYM(device_find);
+
+/* axdrivers core (registry, matching, lifecycle). */
+KSYM(axdrv_driver_register);
+KSYM(axdrv_driver_unregister);
+KSYM(axdrv_driver_find);
+KSYM(axdrv_driver_match);
+KSYM(axdrv_device_register);
+KSYM(axdrv_device_unregister);
+KSYM(axdrv_device_find_by_id);
+KSYM(axdrv_id_match);
+KSYM(axdrv_id_specificity);
+KSYM(axdrv_device_create);
+KSYM(axdrv_device_destroy);
+KSYM(axdrv_device_set_state);
+KSYM(axdrv_driver_probe);
+KSYM(axdrv_driver_start);
+KSYM(axdrv_driver_stop);
+KSYM(axdrv_driver_remove);
+KSYM(axdrv_driver_suspend);
+KSYM(axdrv_driver_resume);
+KSYM(axdrv_pci_bus_device);
+KSYM(axdrv_pci_dev_id);
+KSYM(axdrv_usb_bus_device);
+KSYM(axdrv_resource_create);
+KSYM(axdrv_resource_register);
+KSYM(axdrv_resource_unregister);
+KSYM(axdrv_resource_find_by_id);
+KSYM(axdrv_resource_find_in_use);
+KSYM(axdrv_resource_destroy);
+KSYM(axdrv_device_add_resource);
+KSYM(axdrv_device_remove_resource);
+KSYM(axdrv_device_release_all_resources);
+KSYM(axdrv_mmio_map);
+KSYM(axdrv_mmio_release);
+KSYM(axdrv_irq_acquire);
+KSYM(axdrv_irq_release);
+KSYM(axdrv_dma_alloc);
+KSYM(axdrv_dma_release);
 
 /* Network stack. */
 KSYM(netdev_register);

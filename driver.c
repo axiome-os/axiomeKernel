@@ -14,6 +14,10 @@
 #include "aluminium.h"
 #include "random.h"
 #include <stddef.h>
+#include <axdrivers/axdrv.h>
+#include <axdrivers/kernel/core/axdrv_core.h>
+#include <axdrivers/pci.h>
+#include <axdrivers/usb.h>
 
 static struct driver *g_drivers;
 static struct device *g_devices;
@@ -28,11 +32,97 @@ static void dname(char *dst, const char *src)
 
 /* ---------------------------------------------------------------- *
  * Registry
+ *
+ * Legacy registrations are mirrored in the axdrivers core
+ * (struct axdrv_driver / struct axdrv_device) so that the new
+ * model, matching and lifecycle are available; the legacy API
+ * stays for compatibility.
  * ---------------------------------------------------------------- */
+
+/* FNV-1a of a string: a stable placeholder device id for legacy devices
+   that have no bus id. */
+static uint64_t name_hash(const char *s)
+{
+    uint64_t h = 1469598103934665603ULL;
+    for (; *s; s++)
+    {
+        h ^= (uint64_t)(uint8_t)*s;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+/* Convert a legacy struct driver into the axdrivers driver model.
+   The legacy match fields become one axdrv_id; match_flags selects
+   which fields must match. */
+static struct axdrv_id legacy_driver_id(const struct driver *d)
+{
+    struct axdrv_id id;
+    memset(&id, 0, sizeof(id));
+    id.match_flags = AXDRV_MATCH_NONE;
+    if (d->vendor != DRV_ANY)
+    {
+        id.vendor_id = d->vendor;
+        id.match_flags |= AXDRV_MATCH_VENDOR;
+    }
+    if (d->device != DRV_ANY)
+    {
+        id.device_id = d->device;
+        id.match_flags |= AXDRV_MATCH_DEVICE;
+    }
+    if (d->pci_class != (uint8_t)(DRV_ANY & 0xFF))
+    {
+        id.class_code = d->pci_class;
+        id.match_flags |= AXDRV_MATCH_CLASS;
+    }
+    if (d->pci_subclass != (uint8_t)(DRV_ANY & 0xFF))
+    {
+        id.subclass = d->pci_subclass;
+        id.match_flags |= AXDRV_MATCH_SUBCLASS;
+    }
+    return id;
+}
+
+static int axdrv_legacy_probe(struct axdrv_device *dev);
+
+static struct axdrv_driver *legacy_driver_to_axdrv(struct driver *d)
+{
+    struct axdrv_driver *a = (struct axdrv_driver *)kmalloc(sizeof(*a));
+    if (!a)
+        return 0;
+    memset(a, 0, sizeof(*a));
+    a->name = d->name;
+    struct axdrv_id *ids = (struct axdrv_id *)kmalloc(sizeof(struct axdrv_id));
+    if (!ids)
+    {
+        kfree(a);
+        return 0;
+    }
+    ids[0] = legacy_driver_id(d);
+    a->ids = ids;
+    a->id_count = 1;
+    /* Legacy drivers only implement the legacy probe for now; the
+       new ops callbacks (start/stop/remove/suspend/resume) stay
+       NULL, which the lifecycle code treats as "nothing to do". */
+    a->ops = (struct axdrv_driver_ops *)kmalloc(sizeof(struct axdrv_driver_ops));
+    if (!a->ops)
+    {
+        kfree(ids);
+        kfree(a);
+        return 0;
+    }
+    memset(a->ops, 0, sizeof(*a->ops));
+    a->ops->probe = axdrv_legacy_probe;
+    return a;
+}
+
 void driver_register(struct driver *d)
 {
     d->next = g_drivers;
     g_drivers = d;
+    struct axdrv_driver *a = legacy_driver_to_axdrv(d);
+    if (a)
+        axdrv_driver_register(a);
 }
 
 void driver_unregister(struct driver *d)
@@ -41,16 +131,26 @@ void driver_unregister(struct driver *d)
     {
         g_drivers = d->next;
         d->next = 0;
-        return;
     }
-    for (struct driver *p = g_drivers; p && p->next; p = p->next)
+    else
     {
-        if (p->next == d)
+        for (struct driver *p = g_drivers; p && p->next; p = p->next)
         {
-            p->next = d->next;
-            d->next = 0;
-            return;
+            if (p->next == d)
+            {
+                p->next = d->next;
+                d->next = 0;
+                break;
+            }
         }
+    }
+    struct axdrv_driver *a = axdrv_driver_find(d->name);
+    if (a)
+    {
+        /* axdrv_driver_unregister() destroys the devices owned by
+           the driver first (remove() runs through
+           axdrv_device_destroy). */
+        axdrv_driver_unregister(a);
     }
 }
 
@@ -58,6 +158,19 @@ void device_register(struct device *d)
 {
     d->next = g_devices;
     g_devices = d;
+    struct axdrv_device *ad = (struct axdrv_device *)kmalloc(sizeof(*ad));
+    if (ad)
+    {
+        memset(ad, 0, sizeof(*ad));
+        ad->id = name_hash(d->name);
+        ad->bus = AXDRV_BUS_NONE;
+        ad->state = AXDRV_STATE_DISCOVERED;
+        ad->driver = 0;
+        ad->bus_device = 0;
+        ad->driver_data = d;
+        ad->parent = 0;
+        axdrv_device_register(ad);
+    }
 }
 
 struct device *device_find(const char *name)
@@ -76,6 +189,101 @@ int device_enumerate(struct device **out, int max)
     return n;
 }
 
+static struct driver *driver_find_by_name(const char *name);
+
+/* Probe adapter for the axdrivers ops of a legacy driver: the legacy
+   probe takes a struct pci_device*, while the new ops take the
+   axdrv_device (whose bus_device is the PCI function). */
+static int axdrv_legacy_probe(struct axdrv_device *dev)
+{
+    if (!dev || !dev->driver || !dev->driver->name)
+        return 1;
+    struct driver *legacy = driver_find_by_name(dev->driver->name);
+    if (!legacy || !legacy->probe)
+        return 1;
+    struct pci_device *pdev = (struct pci_device *)dev->bus_device;
+    if (!pdev)
+        return 1;
+    return legacy->probe(pdev);
+}
+
+/* Find a legacy driver by name (used to run its probe for a matched
+   axdrv_driver). */
+static struct driver *driver_find_by_name(const char *name)
+{
+    for (struct driver *d = g_drivers; d; d = d->next)
+        if (strcmp(d->name, name) == 0)
+            return d;
+    return 0;
+}
+
+/* Ensure a legacy struct driver exists for an axdrv_driver (created
+   from its ids). Used to set pci_device.owner and keep legacy
+   lookups working for drivers that registered through the new
+   API only. */
+static struct driver *driver_legacy_for_axdrv(const struct axdrv_driver *a)
+{
+    struct driver *d = driver_find_by_name(a->name);
+    if (d)
+        return d;
+    struct axdrv_driver *ad = axdrv_driver_find(a->name);
+    if (!ad)
+        return 0;
+    d = (struct driver *)kmalloc(sizeof(*d));
+    if (!d)
+        return 0;
+    memset(d, 0, sizeof(*d));
+    d->name = ad->name;
+    for (size_t i = 0; i < ad->id_count; i++)
+    {
+        if (ad->ids[i].match_flags & AXDRV_MATCH_VENDOR)
+            d->vendor = ad->ids[i].vendor_id;
+        if (ad->ids[i].match_flags & AXDRV_MATCH_DEVICE)
+            d->device = ad->ids[i].device_id;
+        if (ad->ids[i].match_flags & AXDRV_MATCH_CLASS)
+            d->pci_class = ad->ids[i].class_code;
+        if (ad->ids[i].match_flags & AXDRV_MATCH_SUBCLASS)
+            d->pci_subclass = ad->ids[i].subclass;
+    }
+    d->probe = 0;
+    d->next = g_drivers;
+    g_drivers = d;
+    return d;
+}
+
+/* Get (or create) the axdrv_device for a PCI function. */
+static struct axdrv_device *axdrv_device_for_pci(struct pci_device *pdev)
+{
+    uint64_t dev_id = ((uint64_t)pdev->vendor << 32) | (uint64_t)pdev->device;
+    struct axdrv_device *ad = axdrv_device_find_by_id(dev_id);
+    if (!ad)
+        ad = axdrv_device_create(dev_id, AXDRV_BUS_PCI, pdev);
+    return ad;
+}
+
+/* ---- Bus adapter accessors (public axdrivers/pci.h, usb.h) ---- */
+
+void *axdrv_pci_bus_device(struct axdrv_device *dev)
+{
+    if (!dev || dev->bus != AXDRV_BUS_PCI)
+        return 0;
+    return dev->bus_device;
+}
+
+uint64_t axdrv_pci_dev_id(const struct axdrv_device *dev)
+{
+    if (!dev || dev->bus != AXDRV_BUS_PCI)
+        return 0;
+    return dev->id;
+}
+
+void *axdrv_usb_bus_device(struct axdrv_device *dev)
+{
+    if (!dev || dev->bus != AXDRV_BUS_USB)
+        return 0;
+    return dev->bus_device;
+}
+
 /* ---------------------------------------------------------------- *
  * Probe matching
  * ---------------------------------------------------------------- */
@@ -86,31 +294,60 @@ int driver_probe_pci(struct pci_device *pdev)
        rescan walks the whole PCI list, so this must be a silent no-op. */
     if (pdev->owner)
         return 1;
-    for (struct driver *d = g_drivers; d; d = d->next)
+    struct axdrv_id pci_id;
+    memset(&pci_id, 0, sizeof(pci_id));
+    pci_id.vendor_id = pdev->vendor;
+    pci_id.device_id = pdev->device;
+    pci_id.class_code = pdev->class_code;
+    pci_id.subclass = pdev->subclass;
+    pci_id.prog_if = pdev->prog_if;
+    pci_id.match_flags = AXDRV_MATCH_ALL;
+
+    struct axdrv_driver *drv = axdrv_driver_match(&pci_id);
+    if (!drv)
+        return 0;
+
+    /* The axdrv_device for this PCI function (created if needed). */
+    struct axdrv_device *ad = axdrv_device_for_pci(pdev);
+    if (!ad)
+        return 0;
+    ad->driver = drv;
+
+    /* Run the probe: through the driver's new ops->probe adapter when
+       the driver implements the new model, otherwise through the
+       legacy probe. */
+    int result;
+    if (drv->ops && drv->ops->probe)
+        result = drv->ops->probe(ad);
+    else
     {
-        int v_ok = (d->vendor == DRV_ANY) || (d->vendor == pdev->vendor);
-        int d_ok = (d->device == DRV_ANY) || (d->device == pdev->device);
-        int c_ok = (d->pci_class == (uint8_t)(DRV_ANY & 0xFF)) ||
-                   (d->pci_class == pdev->class_code);
-        int s_ok = (d->pci_subclass == (uint8_t)(DRV_ANY & 0xFF)) ||
-                   (d->pci_subclass == pdev->subclass);
-        if (v_ok && d_ok && c_ok && s_ok)
-        {
-            int result = d->probe ? d->probe(pdev) : 0;
-            if (result < 0)
-                continue;
-            pdev->owner = d;
-            printk("DRV: %s bound to %x:%x\n", d->name, (int)pdev->vendor, (int)pdev->device);
-            return 1;
-        }
+        struct driver *legacy = driver_find_by_name(drv->name);
+        if (!legacy || !legacy->probe)
+            result = 0;
+        else
+            result = legacy->probe(pdev);
     }
-    return 0;
+    if (result < 0)
+        return 0;
+
+    struct driver *legacy = driver_legacy_for_axdrv(drv);
+    if (legacy)
+        pdev->owner = legacy;
+    printk("DRV: %s bound to %x:%x\n", drv->name,
+           (int)pdev->vendor, (int)pdev->device);
+    axdrv_device_set_state(ad, AXDRV_STATE_MATCHED);
+    return 1;
 }
 
 void driver_probe_all(void)
 {
     for (struct pci_device *p = pci_first(); p; p = p->next)
+    {
+        /* Every enumerated PCI function gets an axdrv_device, even
+           if no driver claims it (state DISCOVERED). */
+        (void)axdrv_device_for_pci(p);
         driver_probe_pci(p);
+    }
 }
 
 /* 12.9 Hotplug: re-enumerate the PCI bus and probe only what is new.
