@@ -1568,6 +1568,18 @@ static int xhci_block_write(struct block_dev *bd, uint64_t lba, uint32_t count, 
     return 0;
 }
 
+/* USB MSC flush: BOT transfers are synchronous (msc_bot waits for the
+   CSW), and the bounce buffer is clflushed before each bulk transfer,
+   so there is nothing else to drain. The bounce buffer is left
+   coherent for reuse. */
+static int xhci_block_flush(struct block_dev *bd)
+{
+    struct xhci_device *dev = (struct xhci_device *)bd->priv;
+    if (!dev || !dev->active || dev->dev_type != DEV_TYPE_MSC)
+        return -1;
+    return 0;
+}
+
 /* Device ops for /dev access (similar to sata/nvme). */
 static long xhci_dev_read(struct device *d, uint64_t off, void *buf, size_t len)
 {
@@ -1681,6 +1693,7 @@ static int configure_msc(struct xhci_device *dev)
     }
     dev->blk.read_fn = xhci_block_read;
     dev->blk.write_fn = xhci_block_write;
+    dev->blk.flush_fn = xhci_block_flush;
     dev->blk.priv = dev;
 
     if (!device_find("usb0")) {

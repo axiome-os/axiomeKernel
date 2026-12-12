@@ -22,7 +22,8 @@ enum vtype { VFS_FILE = 0, VFS_DIR = 1, VFS_PIPE_R = 2, VFS_PIPE_W = 3,
 
 #define MAX_NAME 255
 
-enum fs_type { FS_RAMFS = 0, FS_FAT32 = 1, FS_AXIOMEFS = 2, FS_PROC = 3, FS_DEV = 4 };
+enum fs_type { FS_RAMFS = 0, FS_FAT32 = 1, FS_AXIOMEFS = 2, FS_PROC = 3, FS_DEV = 4,
+                  FS_AXFS2 = 5 };
 
 /* In-kernel pipe buffer, shared between a pipe's reader/writer ends and by a
    FIFO's vnode + its opened file descriptors. */

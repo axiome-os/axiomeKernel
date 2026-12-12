@@ -26,6 +26,7 @@
 #include "ide.h"
 #include "fat32.h"
 #include "axiomefs.h"
+#include "axfs2.h"
 #include "security.h"
 #include "netdev.h"
 #include "socket.h"
@@ -214,15 +215,19 @@ void kmain(struct axboot_info *info)
 
     fat32_automount();
 
-    /* Mount the axiomefs persistent root from partition 1 of the boot disk
-       (second MBR partition, 0-indexed) and parse /etc/passwd into the
-       in-kernel user database. Try IDE first, then USB MSC (flash drive). */
-    if (axiomefs_mount_part(0, 0, 1, "/") != 0) {
-        for (int i = 0; i < 16; i++) {
-            struct block_dev *bd = xhci_get_block_dev(i);
-            if (!bd) break;
-            if (axiomefs_mount_block(bd, 1, "/") == 0)
-                break;
+    /* Mount the AXFS2 persistent root from partition 1 of the
+       boot disk (second MBR partition, 0-indexed) and parse
+       /etc/passwd from it into the in-kernel user database.
+       Fall back to axiomefs. Try IDE first, then USB MSC
+       (flash drive). */
+    if (axfs2_mount_part(0, 0, 1, "/") != 0) {
+        if (axiomefs_mount_part(0, 0, 1, "/") != 0) {
+            for (int i = 0; i < 16; i++) {
+                struct block_dev *bd = xhci_get_block_dev(i);
+                if (!bd) break;
+                if (axiomefs_mount_block(bd, 1, "/") == 0)
+                    break;
+            }
         }
     }
     security_init();

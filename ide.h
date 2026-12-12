@@ -15,6 +15,10 @@ struct block_dev {
        blk_read/blk_write dispatch through these instead of ATA PIO. */
     int (*read_fn)(struct block_dev *bd, uint64_t lba, uint32_t count, void *buf);
     int (*write_fn)(struct block_dev *bd, uint64_t lba, uint32_t count, const void *buf);
+    /* Optional flush: make all previously issued writes visible.
+       When NULL, blk_flush falls back to waiting for the ATA
+       controller to become ready (PATA path). */
+    int (*flush_fn)(struct block_dev *bd);
     void *priv;
 };
 
@@ -41,6 +45,10 @@ int blk_read(struct block_dev *bd, uint64_t lba, uint32_t count, void *buf);
 
 /* Write `count` 512-byte sectors from buf starting at LBA. 0 on success. */
 int blk_write(struct block_dev *bd, uint64_t lba, uint32_t count, const void *buf);
+
+/* Flush: wait until all previously issued block writes are visible
+   on the device. Returns 0 on success, -1 on failure. */
+int blk_flush(struct block_dev *bd);
 
 /* Parse the MBR of `bd`, returning up to `max` partitions. Returns count. */
 int ide_read_partitions(struct block_dev *bd, struct partition *parts, int max);

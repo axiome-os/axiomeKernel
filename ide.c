@@ -226,6 +226,20 @@ int ide_read_partitions(struct block_dev *bd, struct partition *parts, int max)
     return n;
 }
 
+int blk_flush(struct block_dev *bd)
+{
+    if (!bd || !bd->present)
+        return -1;
+    if (bd->flush_fn)
+        return bd->flush_fn(bd);
+    /* PATA fallback: wait for the ATA controller to become ready,
+       which implies all previously issued sector writes have been
+       processed. */
+    if (wait_ready(base_port(bd->bus), ctrl_port(bd->bus)) != 0)
+        return -1;
+    return 0;
+}
+
 int blk_write(struct block_dev *bd, uint64_t lba, uint32_t count, const void *buf)
 {
     if (!bd || !bd->present || count == 0)

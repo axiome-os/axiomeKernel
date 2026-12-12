@@ -15,7 +15,9 @@ CFLAGS += -fno-PIC -fno-pie
 CFLAGS += -O2 -g -pipe
 CFLAGS += -Wall -Wextra -Wpedantic
 CFLAGS += -I$(REPO_ROOT) -I$(REPO_ROOT)/kernel -I$(REPO_ROOT)/include \
-           -I$(REPO_ROOT)/axdrivers/include
+           -I$(REPO_ROOT)/axdrivers/include \
+           -I$(REPO_ROOT)/fs/axfs2/format -I$(REPO_ROOT)/fs/axfs2/storage \
+           -I$(REPO_ROOT)/fs/axfs2/core
 CFLAGS += -DGIT_COMMIT=\"$(shell git rev-parse --short HEAD)\"
 CFLAGS += -DBUILD_TIME=\"$(shell date +%s)\"
 CFLAGS += -DBUILD_TIME_UNIX=$(shell date +%s)ULL
@@ -30,6 +32,14 @@ CXXFLAGS += -fno-use-cxa-atexit -fno-unwind-tables -fno-asynchronous-unwind-tabl
 LDFLAGS = -nostdlib -T $(REPO_ROOT)/linker.ld
 
 C_SRCS := $(wildcard *.c) $(wildcard arch/x86_64/*.c)
+# AXFS2 format core (volume, dir, file, extent tree) for the
+# AXFS2 root filesystem mount.
+AXFS2_CORE_SRCS := $(REPO_ROOT)/fs/axfs2/core/volume.c \
+                    $(REPO_ROOT)/fs/axfs2/core/dir.c \
+                    $(REPO_ROOT)/fs/axfs2/core/file.c \
+                    $(REPO_ROOT)/fs/axfs2/core/extent_tree.c
+AXFS2_CORE_OBJS := $(patsubst $(REPO_ROOT)/%.c,$(BUILD_DIR)/%.o,$(AXFS2_CORE_SRCS))
+C_SRCS += $(AXFS2_CORE_OBJS)
 # axdrivers-core (registry, matching, lifecycle).
 AXDRV_CORE_SRCS := $(wildcard ../axdrivers/kernel/core/*.c)
 C_SRCS += $(AXDRV_CORE_SRCS)
@@ -83,3 +93,8 @@ clean:
 # above): a header edit rebuilds every object that includes it, so struct
 # layout changes can never again leave stale .o files behind.
 -include $(C_OBJS:.o=.d) $(CXX_OBJS:.o=.d)
+
+# AXFS2 core objects (absolute source paths).
+$(AXFS2_CORE_OBJS): $(BUILD_DIR)/%.o: $(REPO_ROOT)/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -MMD -MP -MF $(@:.o=.d) -c -o $@ $<
