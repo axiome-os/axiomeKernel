@@ -451,8 +451,10 @@ static void dirent_set_name(struct vfs_dirent *e, const uint8_t *name,
                             uint16_t len)
 {
     int i = 0;
-    while (i < MAX_NAME && i < len)
+    while (i < MAX_NAME && i < len) {
         e->name[i] = (char)name[i];
+        i++;
+    }
     e->name[i] = 0;
 }
 
@@ -477,8 +479,7 @@ static int axfs2_list(struct vfs_super *sb, struct vnode *dir,
         kfree(idx_blk);
         return 0;
     }
-    uint32_t n = axfs2_index_entry_count(idx_blk);
-    int count = 0;
+    uint32_t n = axfs2_index_entry_count(idx_blk);    int count = 0;
     if (count < max) {
         ents[count].type = VFS_DIR;
         __builtin_memset(ents[count].name, 0, MAX_NAME + 1);
@@ -503,19 +504,16 @@ static int axfs2_list(struct vfs_super *sb, struct vnode *dir,
             kfree(leaf_blk);
             continue;
         }
-        uint32_t nl = axfs2_dir_leaf_entry_count(leaf_blk);
-        for (uint32_t j = 0; j < nl && count < max; j++) {
+        uint32_t nl = axfs2_dir_leaf_entry_count(leaf_blk);        for (uint32_t j = 0; j < nl && count < max; j++) {
             uint8_t *rec = (uint8_t *)axfs2_dir_entry_at(leaf_blk, j);
-            uint16_t nlen = axfs2_dir_name_len(rec);
-            if (nlen == 0 || nlen > MAX_NAME)
+            uint16_t nlen = axfs2_dir_name_len(rec);            if (nlen == 0 || nlen > MAX_NAME)
                 continue;
             if (count < max) {
                 ents[count].type =
                     (axfs2_dir_entry_type(rec) == AXFS2_INODE_DIR)
                         ? VFS_DIR : VFS_FILE;
                 dirent_set_name(&ents[count], rec + 2, nlen);
-            }
-            count++;
+            }            count++;
         }
         kfree(leaf_blk);
     }
@@ -572,15 +570,22 @@ int axfs2_mount_block(struct block_dev *bd, int part, const char *mp)
     st->io.bd = bd;
     st->io.part_start = start;
 
-    struct axfs2_block_ops vops = { axfs2_io_read, axfs2_io_write,
-                                    axfs2_io_flush };
+    /* volume_open keeps a pointer to this ops table for the life of the
+       volume, so it must not be a stack local: after this function returns
+       the slot is reused and post-mount reads call through garbage. The
+       ops are stateless (per-volume state is the ctx), so one static table
+       serves every mount. */
+    static const struct axfs2_block_ops vops = { axfs2_io_read, axfs2_io_write,
+                                                 axfs2_io_flush };
     if (axfs2_volume_open(&st->vol, &vops, &st->io) != 0)
     {
+        printk("axfs2: volume_open failed\n");
         kfree(st);
         return -1;
     }
     if (axfs2_load_inode_cache(&st->vol) != 0)
     {
+        printk("axfs2: inode cache load failed\n");
         kfree(st);
         return -1;
     }

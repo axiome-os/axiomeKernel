@@ -71,9 +71,12 @@ void isr_handler(struct isr_frame *frame)
             }
         }
 
-        const char *name = exception_names[frame->int_no];
-        if (!name)
-            name = "(unknown)";
+        /* Vectors 22-31 have no names (array holds 0-21): guard the index
+           so the printk below cannot dereference out-of-bounds garbage. */
+        const char *name = "(unknown)";
+        if (frame->int_no < sizeof(exception_names) / sizeof(exception_names[0]) &&
+            exception_names[frame->int_no])
+            name = exception_names[frame->int_no];
 
         printk("\n!!! EXCEPTION: %s (%d)\n", name, frame->int_no);
         printk("    err_code=0x%lx  RIP=0x%lx  CS=0x%lx  RFLAGS=0x%lx\n",
@@ -84,8 +87,10 @@ void isr_handler(struct isr_frame *frame)
         {
             unsigned long cr2 = (unsigned long)hal_cpu_fault_address();
             int user = (frame->cs & 3) != 0;
-            printk("!!! PAGE FAULT @0x%lx ec=0x%lx (user=%d) RIP=0x%lx\n",
-                   cr2, frame->err_code, user, frame->rip);
+            printk("!!! PAGE FAULT @0x%lx ec=0x%lx (user=%d) RIP=0x%lx CR3=0x%lx cur=%s\n",
+                   cr2, frame->err_code, user, frame->rip,
+                   (unsigned long)vmm_current_root(),
+                   sched_current() ? sched_current()->name : "?");
             if (user)
                 sched_exit(139);
         }
@@ -111,8 +116,7 @@ void isr_handler(struct isr_frame *frame)
 
 static void timer_irq_wrapper(void *ctx, void *frame)
 {
-    (void)ctx;
-    apic_timer_tick();
+    (void)ctx;    apic_timer_tick();
     sched_tick();
     /* Deliver pending signals to a user-mode process interrupted by the timer
        (SIGINT/SIGKILL must break a CPU-bound loop that makes no syscalls;

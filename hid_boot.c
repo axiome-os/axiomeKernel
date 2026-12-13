@@ -1,6 +1,7 @@
 #include "keyboard.h"
 #include "tty.h"
 #include "input.h"
+#include "printk.h"
 
 static uint8_t previous[6];
 

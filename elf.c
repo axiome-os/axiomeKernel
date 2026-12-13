@@ -375,8 +375,15 @@ int elf_load(struct mmu_root *mmu, const uint8_t *data, size_t size,
     size_t nimg = 0;
 
     /* The new address space must be active to copy image bytes and to apply
-       relocations into the freshly mapped pages. */
+       relocations into the freshly mapped pages. Record it as the current
+       thread's mmu as well: if the timer preempts us mid-load, sched_yield
+       restores CR3 from current->mmu on resume, and a stale value there
+       would resume the copies on the wrong address space (page fault). */
     struct mmu_root *saved = vmm_current_root();
+    struct thread *cur = sched_current();
+    struct mmu_root *saved_thread_mmu = cur ? cur->mmu : 0;
+    if (cur)
+        cur->mmu = mmu;
     vmm_switch(mmu);
 
     memcpy(imgs[nimg].name, "main", 5);
@@ -459,10 +466,14 @@ int elf_load(struct mmu_root *mmu, const uint8_t *data, size_t size,
     *stack_top = stack_top_ptr;
     *stack_base = stack;   /* lowest mappable user stack page */
 
+    if (cur)
+        cur->mmu = saved_thread_mmu;
     vmm_switch(saved);
     return 0;
 
 fail:
+    if (cur)
+        cur->mmu = saved_thread_mmu;
     vmm_switch(saved);
     elf_free_owned_buffers(imgs, nimg);
     for (size_t o = 0; o < nimg; o++)
@@ -591,12 +602,15 @@ int spawn_process_with_args(const uint8_t *elf, size_t size, const char *name,
     uint64_t entry, stack_top, stack_base;
     if (elf_load(mmu, elf, size, &entry, &stack_top, &stack_base, argc, argv, 0, 0) < 0)
     {
+        printk("SPAWN: elf_load '%s' failed\n", name);
         vmm_free_root(mmu);
         return -1;
     }
     struct thread *t = sched_spawn_user_in(mmu, (void *)entry, (void *)stack_top, 0x202,
                                             name, 0, 0, 0, 0, 0, 0,
                                             stack_base, stack_base + 256 * PAGE_SIZE);
+    if (!t)
+        printk("SPAWN: sched_spawn_user_in '%s' failed\n", name);
     return t ? (int)t->pid : -1;
 }
 

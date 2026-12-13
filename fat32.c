@@ -20,6 +20,8 @@ struct fat32_state {
     uint32_t root_clus;
     uint32_t fat_lba;         /* first FAT sector (relative to partition) */
     uint32_t data_start;      /* first data sector (relative to partition) */
+    uint32_t total_sectors;   /* BPB total sectors (32-bit field) */
+    uint32_t data_clusters;   /* number of clusters in the data region */
     struct vnode *root;       /* cached root inode */
     /* Mount-time ownership/mode defaults (POSIX compatibility shim). */
     uint32_t mount_uid;
@@ -109,6 +111,16 @@ struct fat_dirent {
     int is_dir;
     uint32_t first_cluster;
     uint32_t size;
+    uint32_t dir_cluster;    /* chain containing this dirent */
+    uint32_t dirent_index;   /* 32-byte slot index within that chain */
+};
+
+/* Per-vnode FAT state (vnode->priv). Replaces the raw first-cluster
+   encoding so writes can locate and update the on-disk dirent. */
+struct fat_inode {
+    uint32_t first_cluster;
+    uint32_t dir_cluster;    /* 0 for the volume root itself */
+    uint32_t dirent_index;
 };
 
 /* Find a named entry inside the directory beginning at `dir_first`.
@@ -120,6 +132,7 @@ static int fat_find_in_dir(struct fat32_state *st, uint32_t dir_first,
     uint8_t sec[512];
     char lfn[256];
     int lfn_len = 0;
+    uint32_t slot = 0;
 
     while (clus >= 2 && clus < 0x0FFFFFF8)
     {
@@ -128,7 +141,7 @@ static int fat_find_in_dir(struct fat32_state *st, uint32_t dir_first,
         {
             if (fat_read_sectors(st, (uint32_t)(lba + s), 1, sec) != 0)
                 return -1;
-            for (int e = 0; e < 16; e++)
+            for (int e = 0; e < 16; e++, slot++)
             {
                 uint8_t *de = sec + e * 32;
                 uint8_t attr = de[11];
@@ -146,6 +159,8 @@ static int fat_find_in_dir(struct fat32_state *st, uint32_t dir_first,
 
                 if (f_stricmp(disp, name) == 0)
                 {
+                    out->dir_cluster = dir_first;
+                    out->dirent_index = slot;
                     out->is_dir = (attr & 0x10) != 0;
                     __builtin_memcpy(&out->size, de + 28, 4);
                     uint16_t lo, hi;
@@ -216,7 +231,12 @@ static struct vnode *fat_make_vnode(struct vfs_super *sb, const struct fat_diren
     n->name[n2 > MAX_NAME ? MAX_NAME : n2] = 0;
     n->type = fe->is_dir ? VFS_DIR : VFS_FILE;
     n->size = fe->size;
-    n->priv = (void *)(uintptr_t)fe->first_cluster;
+    struct fat_inode *ino = kmalloc(sizeof(*ino));
+    if (!ino) { kfree(n); return 0; }
+    ino->first_cluster = fe->first_cluster;
+    ino->dir_cluster = fe->dir_cluster;
+    ino->dirent_index = fe->dirent_index;
+    n->priv = ino;
     /* FAT32 has no native POSIX ownership; inherit the mount defaults and
        derive the mode from the umask (dirs get execute, files do not). */
     struct fat32_state *st = sb->priv;
@@ -231,7 +251,8 @@ static struct vnode *fat32_lookup(struct vfs_super *sb, struct vnode *dir,
                                   const char *relpath)
 {
     struct fat32_state *st = sb->priv;
-    uint32_t cur = (uint32_t)(uintptr_t)dir->priv;
+    struct fat_inode *dino = (struct fat_inode *)dir->priv;
+    uint32_t cur = dino ? dino->first_cluster : 0;
     const char *p = relpath;
     if (p[0] == '/') p++;
     char comp[MAX_NAME + 1];
@@ -266,7 +287,8 @@ static size_t fat32_read(struct vfs_super *sb, struct vnode *n, size_t off,
                          void *buf, size_t len)
 {
     struct fat32_state *st = sb->priv;
-    uint32_t first = (uint32_t)(uintptr_t)n->priv;
+    struct fat_inode *ino = (struct fat_inode *)n->priv;
+    uint32_t first = ino ? ino->first_cluster : 0;
     if (first < 2) return 0;
     if (off >= n->size) return 0;
     size_t avail = n->size - off;
@@ -278,7 +300,8 @@ static int fat32_list(struct vfs_super *sb, struct vnode *dir,
                       struct vfs_dirent *ents, int max)
 {
     struct fat32_state *st = sb->priv;
-    uint32_t cur = (uint32_t)(uintptr_t)dir->priv;
+    struct fat_inode *dino = (struct fat_inode *)dir->priv;
+    uint32_t cur = dino ? dino->first_cluster : 0;
     int count = 0;
     if (count < max) { ents[count].type = DT_DIR; for (int k=0;k<=MAX_NAME;k++) ents[count].name[k] = (k==0?'.':'\0'); }
     count++;
@@ -327,11 +350,387 @@ static int fat32_list(struct vfs_super *sb, struct vnode *dir,
     return count;
 }
 
+/* ---- write support ---- */
+static int fat_write_sectors(struct fat32_state *st, uint32_t lba, uint32_t count, const void *buf)
+{
+    return blk_write(st->bd, (uint64_t)st->part_start + lba, count, buf);
+}
+
+static int fat_set_entry(struct fat32_state *st, uint32_t cluster, uint32_t value)
+{
+    uint64_t fat_offset = (uint64_t)cluster * 4;
+    uint32_t fat_sec = st->fat_lba + (uint32_t)(fat_offset / st->byts_per_sec);
+    uint32_t off = (uint32_t)(fat_offset % st->byts_per_sec);
+    for (uint32_t copy = 0; copy < st->num_fats; copy++)
+    {
+        uint8_t sec[512];
+        uint32_t lba = fat_sec + copy * st->fatsz32;
+        if (fat_read_sectors(st, lba, 1, sec) != 0)
+            return -1;
+        uint32_t old;
+        __builtin_memcpy(&old, sec + off, 4);
+        uint32_t nv = (old & 0xF0000000u) | (value & 0x0FFFFFFFu);
+        __builtin_memcpy(sec + off, &nv, 4);
+        if (fat_write_sectors(st, lba, 1, sec) != 0)
+            return -1;
+    }
+    return 0;
+}
+
+/* Allocate one cluster: scan FAT1 for a free entry, mark it EOC in every
+   FAT copy, zero its data sectors. Returns 0 on exhaustion/error. */
+static uint32_t fat_alloc_cluster(struct fat32_state *st)
+{
+    uint32_t per_sec = st->byts_per_sec / 4;
+    uint32_t fat_secs = (uint32_t)(((uint64_t)(st->data_clusters + 2) * 4 + st->byts_per_sec - 1) / st->byts_per_sec);
+    uint8_t sec[512];
+    for (uint32_t s = 0; s < fat_secs; s++)
+    {
+        if (fat_read_sectors(st, st->fat_lba + s, 1, sec) != 0)
+            return 0;
+        for (uint32_t i = 0; i < per_sec; i++)
+        {
+            uint32_t cluster = s * per_sec + i;
+            if (cluster < 2 || cluster >= st->data_clusters + 2)
+                continue;
+            uint32_t val;
+            __builtin_memcpy(&val, sec + i * 4, 4);
+            if ((val & 0x0FFFFFFFu) != 0)
+                continue;
+            if (fat_set_entry(st, cluster, 0x0FFFFFF8u) != 0)
+                return 0;
+            uint8_t zero[512];
+            memset(zero, 0, sizeof(zero));
+            uint64_t lba = (uint64_t)st->data_start + (uint64_t)(cluster - 2) * st->sec_per_clus;
+            for (uint32_t k = 0; k < st->sec_per_clus; k++)
+                if (fat_write_sectors(st, (uint32_t)(lba + k), 1, zero) != 0)
+                    return 0;
+            return cluster;
+        }
+    }
+    return 0;
+}
+
+/* Cluster at logical index `idx` in ino's chain, extending the chain by
+   allocation when `extend` and idx is past the current end. */
+static uint32_t fat_chain_at(struct fat32_state *st, struct fat_inode *ino,
+                             uint64_t idx, int extend)
+{
+    uint32_t clus = ino->first_cluster;
+    if (clus < 2)
+    {
+        if (!extend || idx != 0)
+            return 0;
+        clus = fat_alloc_cluster(st);
+        if (!clus)
+            return 0;
+        ino->first_cluster = clus;
+        return clus;
+    }
+    for (uint64_t i = 0; i < idx; i++)
+    {
+        uint32_t nxt = fat_next(st, clus);
+        if (nxt >= 0x0FFFFFF8)
+        {
+            if (!extend)
+                return 0;
+            uint32_t nc = fat_alloc_cluster(st);
+            if (!nc)
+                return 0;
+            if (fat_set_entry(st, clus, nc) != 0)
+                return 0;
+            clus = nc;
+        }
+        else
+            clus = nxt;
+        if (clus < 2 || clus >= 0x0FFFFFF8)
+            return 0;
+    }
+    return clus;
+}
+
+/* Persist size + first-cluster into the on-disk dirent. */
+static int fat_update_dirent(struct fat32_state *st, struct fat_inode *ino, uint32_t size)
+{
+    if (!ino->dir_cluster)
+        return 0;   /* volume root has no dirent */
+    uint32_t clus = ino->dir_cluster;
+    uint8_t sec[512];
+    uint32_t slot = 0;
+    uint32_t guard = 0;
+    while (clus >= 2 && clus < 0x0FFFFFF8 && guard++ <= st->data_clusters)
+    {
+        uint64_t lba = (uint64_t)st->data_start + (uint64_t)(clus - 2) * st->sec_per_clus;
+        for (uint32_t s = 0; s < st->sec_per_clus; s++)
+        {
+            if (fat_read_sectors(st, (uint32_t)(lba + s), 1, sec) != 0)
+                return -1;
+            for (int e = 0; e < 16; e++, slot++)
+            {
+                if (slot != ino->dirent_index)
+                    continue;
+                uint8_t *de = sec + e * 32;
+                de[28] = (uint8_t)(size & 0xFF);
+                de[29] = (uint8_t)((size >> 8) & 0xFF);
+                de[30] = (uint8_t)((size >> 16) & 0xFF);
+                de[31] = (uint8_t)((size >> 24) & 0xFF);
+                de[26] = (uint8_t)(ino->first_cluster & 0xFF);
+                de[27] = (uint8_t)((ino->first_cluster >> 8) & 0xFF);
+                de[20] = (uint8_t)((ino->first_cluster >> 16) & 0xFF);
+                de[21] = (uint8_t)((ino->first_cluster >> 24) & 0xFF);
+                return fat_write_sectors(st, (uint32_t)(lba + s), 1, sec);
+            }
+        }
+        clus = fat_next(st, clus);
+    }
+    return -1;
+}
+
+/* Write `len` bytes at absolute file position `pos` (src NULL = zero-fill),
+   extending the chain as needed. Sector-at-a-time read-modify-write. */
+static size_t fat_write_at(struct fat32_state *st, struct fat_inode *ino,
+                           size_t pos, const uint8_t *src, size_t len)
+{
+    size_t clus_bytes = (size_t)st->sec_per_clus * st->byts_per_sec;
+    size_t done = 0;
+    while (done < len)
+    {
+        uint32_t clus = fat_chain_at(st, ino, pos / clus_bytes, 1);
+        if (!clus)
+            break;
+        uint32_t in_off = (uint32_t)(pos % clus_bytes);
+        uint32_t sec_idx = in_off / st->byts_per_sec;
+        uint32_t sec_off = in_off % st->byts_per_sec;
+        uint64_t lba = (uint64_t)st->data_start + (uint64_t)(clus - 2) * st->sec_per_clus + sec_idx;
+        size_t chunk = st->byts_per_sec - sec_off;
+        if (chunk > len - done)
+            chunk = len - done;
+        if (src && sec_off == 0 && chunk == st->byts_per_sec)
+        {
+            if (fat_write_sectors(st, (uint32_t)lba, 1, src + done) != 0)
+                break;
+        }
+        else
+        {
+            uint8_t sec[512];
+            if (fat_read_sectors(st, (uint32_t)lba, 1, sec) != 0)
+                break;
+            if (src)
+                __builtin_memcpy(sec + sec_off, src + done, chunk);
+            else
+                memset(sec + sec_off, 0, chunk);
+            if (fat_write_sectors(st, (uint32_t)lba, 1, sec) != 0)
+                break;
+        }
+        done += chunk;
+        pos += chunk;
+    }
+    return done;
+}
+
+static size_t fat32_write(struct vfs_super *sb, struct vnode *n, size_t off,
+                          const void *buf, size_t len)
+{
+    struct fat32_state *st = sb->priv;
+    struct fat_inode *ino = (struct fat_inode *)n->priv;
+    if (!ino || !buf)
+        return 0;
+    if (len == 0)
+        return 0;
+    if (off > n->size)
+    {
+        size_t gap = off - n->size;
+        if (fat_write_at(st, ino, n->size, 0, gap) < gap)
+            return 0;
+        n->size = off;
+    }
+    size_t w = fat_write_at(st, ino, off, (const uint8_t *)buf, len);
+    if (w > 0 && off + w > n->size)
+        n->size = off + w;
+    if (off + w > 0)
+        fat_update_dirent(st, ino, (uint32_t)n->size);
+    return w;
+}
+
+/* Convert a plain file name to an 11-byte 8.3 field. -1 when not short. */
+static int fat_to_83(const char *name, uint8_t out[11])
+{
+    memset(out, ' ', 11);
+    const char *dot = 0;
+    for (const char *p = name; *p; p++)
+    {
+        if (*p == '.')
+        {
+            if (dot) return -1;
+            dot = p;
+        }
+        else if (*p <= ' ' || *p == '"' || *p == '+' || *p == ',' || *p == ';' ||
+                 *p == '=' || *p == '[' || *p == ']' || *p == '/' || *p == '\\' ||
+                 *p == ':' || *p == '<' || *p == '>' || *p == '|' || *p == '?')
+            return -1;
+    }
+    size_t blen = dot ? (size_t)(dot - name) : strlen(name);
+    size_t elen = dot ? strlen(dot + 1) : 0;
+    if (blen == 0 || blen > 8 || elen > 3)
+        return -1;
+    for (size_t i = 0; i < blen; i++)
+    {
+        char c = name[i];
+        out[i] = (uint8_t)(c >= 'a' && c <= 'z' ? c - 32 : c);
+    }
+    for (size_t i = 0; i < elen; i++)
+    {
+        char c = dot[1 + i];
+        out[8 + i] = (uint8_t)(c >= 'a' && c <= 'z' ? c - 32 : c);
+    }
+    return 0;
+}
+
+static int fat32_create(struct vfs_super *sb, const char *relpath, int type)
+{
+    struct fat32_state *st = sb->priv;
+    if (type != VFS_FILE)
+        return -1;   /* files only (no mkdir on FAT32 yet) */
+
+    /* Resolve parent directory cluster + final component. */
+    char parent[256];
+    char namebuf[MAX_NAME + 1];
+    const char *slash = 0;
+    for (const char *p = relpath; *p; p++)
+        if (*p == '/')
+            slash = p;
+    const char *name = relpath;
+    size_t plen = 0;
+    if (slash)
+    {
+        plen = (size_t)(slash - relpath);
+        if (plen >= sizeof(parent))
+            return -1;
+        for (size_t i = 0; i < plen; i++)
+            parent[i] = relpath[i];
+        parent[plen] = 0;
+        name = slash + 1;
+    }
+    if (!*name || strlen(name) > MAX_NAME)
+        return -1;
+    for (size_t i = 0; name[i]; i++)
+        namebuf[i] = name[i];
+    namebuf[strlen(name)] = 0;
+
+    uint32_t dir_first = st->root_clus;
+    if (plen > 0)
+    {
+        char comp[MAX_NAME + 1];
+        const char *p = parent;
+        while (*p)
+        {
+            while (*p == '/') p++;
+            if (!*p) break;
+            const char *seg = p;
+            while (*p && *p != '/') p++;
+            size_t sl = (size_t)(p - seg);
+            if (sl == 0 || sl > MAX_NAME)
+                return -1;
+            for (size_t i = 0; i < sl; i++) comp[i] = seg[i];
+            comp[sl] = 0;
+            struct fat_dirent fe;
+            if (fat_find_in_dir(st, dir_first, comp, &fe) != 1 || !fe.is_dir)
+                return -1;
+            dir_first = fe.first_cluster;
+        }
+    }
+
+    struct fat_dirent existing;
+    if (fat_find_in_dir(st, dir_first, namebuf, &existing) == 1)
+        return 0;   /* already exists: O_CREAT semantics for our callers */
+
+    uint8_t rawname[11];
+    if (fat_to_83(namebuf, rawname) != 0) {        return -1;
+    }
+    /* Find a free slot: prefer a deleted (0xE5) slot; otherwise the 0x00
+       end-of-directory slot, provided a following slot exists in the chain
+       to carry the new terminator. */
+    uint8_t sec[512];
+    uint32_t clus = dir_first;
+    uint32_t guard = 0;
+    int have_del = 0;
+    uint64_t del_lba = 0;
+    int del_slot = 0;
+    while (clus >= 2 && clus < 0x0FFFFFF8 && guard++ <= st->data_clusters)
+    {
+        uint64_t base = (uint64_t)st->data_start + (uint64_t)(clus - 2) * st->sec_per_clus;
+        for (uint32_t s = 0; s < st->sec_per_clus; s++)
+        {
+            if (fat_read_sectors(st, (uint32_t)(base + s), 1, sec) != 0)
+                return -1;
+            for (int e = 0; e < 16; e++)
+            {
+                uint8_t *de = sec + e * 32;
+                if (de[0] == 0xE5 && !have_del)
+                {
+                    have_del = 1;
+                    del_lba = base + s;
+                    del_slot = e;
+                }
+                else if (de[0] == 0x00)
+                {
+                    /* Use a deleted slot if we passed one; else this end
+                       slot when a following slot exists (same sector, next
+                       sector in this cluster, or a next cluster). */
+                    int has_next = (e < 15) || (s + 1 < st->sec_per_clus) ||
+                                   (fat_next(st, clus) >= 2 && fat_next(st, clus) < 0x0FFFFFF8);
+                    uint64_t use_lba = have_del ? del_lba : (base + s);
+                    int use_slot = have_del ? del_slot : e;
+                    if (!have_del && !has_next)
+                        return -1;
+                    uint8_t wsec[512];
+                    if (fat_read_sectors(st, (uint32_t)use_lba, 1, wsec) != 0)
+                        return -1;
+                    uint8_t *wde = wsec + use_slot * 32;
+                    memset(wde, 0, 32);
+                    __builtin_memcpy(wde, rawname, 11);
+                    wde[11] = 0x20;   /* archive */
+                    if (fat_write_sectors(st, (uint32_t)use_lba, 1, wsec) != 0)
+                        return -1;
+                    if (!have_del)
+                    {
+                        /* Keep a terminator in the following slot. */
+                        if (use_slot < 15)
+                        {
+                            memset(wsec + (use_slot + 1) * 32, 0, 32);
+                            if (fat_write_sectors(st, (uint32_t)use_lba, 1, wsec) != 0)
+                                return -1;
+                        }
+                        else
+                        {
+                            uint64_t nlba;
+                            if (s + 1 < st->sec_per_clus)
+                                nlba = base + s + 1;
+                            else
+                                nlba = (uint64_t)st->data_start +
+                                       (uint64_t)(fat_next(st, clus) - 2) * st->sec_per_clus;
+                            uint8_t nsec[512];
+                            if (fat_read_sectors(st, (uint32_t)nlba, 1, nsec) != 0)
+                                return -1;
+                            memset(nsec, 0, 32);
+                            if (fat_write_sectors(st, (uint32_t)nlba, 1, nsec) != 0)
+                                return -1;
+                        }
+                    }
+                    return 0;
+                }
+            }
+        }
+        clus = fat_next(st, clus);
+    }    return -1;   /* no free slot (directory chain growth not supported) */
+}
+
 static void fat32_inode_free(struct vnode *n)
 {
     if (!n) return;
     if (n->sb && n == n->sb->root)
         return; /* keep the cached root inode */
+    kfree(n->priv);
     kfree(n);
 }
 
@@ -339,9 +738,9 @@ static struct vfs_fops g_fat32_ops = {
     .lookup = fat32_lookup,
     .read   = fat32_read,
     .list   = fat32_list,
-    .create = 0,
+    .create = fat32_create,
     .remove = 0,
-    .write  = 0,
+    .write  = fat32_write,
     .mmap   = 0,
     .inode_free = fat32_inode_free,
 };
@@ -357,16 +756,22 @@ static int fat32_parse_bpb(struct fat32_state *st, const uint8_t *bpb)
                   ((uint32_t)bpb[38] << 16) | ((uint32_t)bpb[39] << 24);
     st->root_clus = (uint32_t)bpb[44] | ((uint32_t)bpb[45] << 8) |
                     ((uint32_t)bpb[46] << 16) | ((uint32_t)bpb[47] << 24);
+    st->total_sectors = (uint32_t)bpb[32] | ((uint32_t)bpb[33] << 8) |
+                        ((uint32_t)bpb[34] << 16) | ((uint32_t)bpb[35] << 24);
+    if (st->total_sectors == 0)
+        st->total_sectors = (uint32_t)((uint32_t)bpb[19] | ((uint32_t)bpb[20] << 8));
     st->fat_lba = st->rsvd_sec_cnt;
     st->data_start = st->rsvd_sec_cnt + st->num_fats * st->fatsz32;
+    st->data_clusters = (st->total_sectors > st->data_start && st->sec_per_clus)
+                        ? (st->total_sectors - st->data_start) / st->sec_per_clus : 0;
 
     /* FAT32 sanity checks: no 16-bit FAT, root dir entries == 0. */
     uint16_t fatsz16 = (uint16_t)((uint32_t)bpb[22] | ((uint32_t)bpb[23] << 8));
     uint16_t rootent = (uint16_t)((uint32_t)bpb[17] | ((uint32_t)bpb[18] << 8));
     if (fatsz16 != 0 || rootent != 0)
         return -1;
-    if (st->byts_per_sec == 0 || st->sec_per_clus == 0 || st->fatsz32 == 0)
-        return -1;
+    if (st->byts_per_sec != 512 || st->sec_per_clus == 0 || st->fatsz32 == 0)
+        return -1;   /* sector plumbing below assumes 512-byte sectors */
     if (st->root_clus < 2)
         return -1;
     return 0;
@@ -406,7 +811,12 @@ static int fat32_try_mount(struct block_dev *bd, uint32_t part_start, const char
     root->name[1] = 0;
     root->type = VFS_DIR;
     root->size = 0;
-    root->priv = (void *)(uintptr_t)st->root_clus;
+    struct fat_inode *rino = kmalloc(sizeof(*rino));
+    if (!rino) { kfree(root); kfree(st); return 0; }
+    rino->first_cluster = st->root_clus;
+    rino->dir_cluster = 0;
+    rino->dirent_index = 0;
+    root->priv = rino;
     sb->root = root;
     st->root = root;
     printk("FAT32: mounted at LBA %lu (root cluster %lu) on %s\n",

@@ -36,7 +36,12 @@ pd_table3:
 .align 16
 .global bootstrap_stack_top
 bootstrap_stack:
-    .space 16384
+    /* kmain runs on this stack through early boot, including filesystem
+       mounts whose call chains (large block buffers + reclaim scans) need
+       on the order of 32 KiB. 16 KiB overflowed downward into the page
+       tables right below (pd_table3, pdp_table, pml4_table live just
+       before this space in .bss) and silently corrupted them. */
+    .space 65536
 bootstrap_stack_top:
 
 .section .data

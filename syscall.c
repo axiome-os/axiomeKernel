@@ -378,7 +378,7 @@ static uint64_t sys_ioctl(uint64_t a1, uint64_t a2, uint64_t a3,
     /* Route ioctls on /devices/aluminium0 to the Aluminium dispatcher
        (aluminium_ioctl); every other char device goes to the DRM
        dispatcher (drm_sys_ioctl), which validates the op and dispatches. */
-    if (f->node->priv)
+    if (f->node->priv && f->node->sb && f->node->sb->fs_type == FS_DEV)
     {
         struct dev_node *dn = (struct dev_node *)f->node->priv;
         if (dn && dn->dev && dn->dev == aluminium_dev_node())
@@ -822,8 +822,11 @@ static uint64_t sys_open(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uin
     t->fds[fd].node = n;
     t->fds[fd].off = (flags & O_APPEND) ? n->size : 0;
     t->fds[fd].flags = flags;
-    /* AXW display protocol: create a per-open connection for /devices/axw0 */
-    if (n->priv)
+    /* AXW display protocol: create a per-open connection for /devices/axw0.
+       Only devfs vnodes carry a dev_node* in priv; other filesystems store
+       inode/cluster numbers there (axfs2, axiomefs, fat32) which must never
+       be dereferenced as pointers. */
+    if (n->priv && n->sb && n->sb->fs_type == FS_DEV)
     {
         struct dev_node *dn = (struct dev_node *)n->priv;
         if (dn->dev && dn->dev->type == DEV_CHAR &&
@@ -1015,9 +1018,7 @@ static uint64_t sys_readdir(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, 
     if (cap > 1024) cap = 1024;
     struct vfs_dirent *kbuf = kmalloc(sizeof(struct vfs_dirent) * cap);
     if (!kbuf)
-        return (uint64_t)-ENOMEM;
-    int count = vfs_list(path, t->cwd, kbuf, cap);
-    if (count < 0)
+        return (uint64_t)-ENOMEM;    int count = vfs_list(path, t->cwd, kbuf, cap);    if (count < 0)
     {
         kfree(kbuf);
         return (uint64_t)-EIO;
@@ -1290,8 +1291,10 @@ static int try_exec_path(const char *path, int argc, char **argv)
 {
     uint8_t *buf = 0;
     size_t sz = 0;
-    if (vfs_read_file(path, &buf, &sz) != 0)
+    if (vfs_read_file(path, &buf, &sz) != 0) {
+        printk("SPAWN: read '%s' failed\n", path);
         return -1;
+    }
     int pid = spawn_process_with_args(buf, sz, path, argc, argv);
     kfree(buf);
     return pid;
@@ -2656,8 +2659,7 @@ static int syscall_count = sizeof(syscall_table) / sizeof(syscall_fn);
 
 uint64_t syscall_dispatch(uint64_t n, uint64_t a1, uint64_t a2, uint64_t a3,
                           uint64_t a4, uint64_t a5, uint64_t a6)
-{
-    if (n >= (uint64_t)syscall_count || !syscall_table[n])
+{    if (n >= (uint64_t)syscall_count || !syscall_table[n])
     {
         printk("SYS: unknown syscall %lu\n", n);
         return -1;

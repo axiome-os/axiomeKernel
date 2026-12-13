@@ -91,7 +91,5 @@ void splash_note_log(void)
 }
 
 void splash_hide(void)
-{
-    g_visible = 0;
-    fb_clear();
-}
+{    g_visible = 0;
+    fb_clear();}

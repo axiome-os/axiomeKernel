@@ -26,10 +26,31 @@ static void ring_append(char c)
     klog_prod++;
 }
 
-static void flush_locked(void)
+static char klog_snapshot[KLOG_RING];
+static int klog_flushing;
+
+/* Flush pending ring content to the log file. The lock is held only to
+   snapshot the ring and to commit offsets afterwards - never across the
+   write itself: the write can block for seconds on a wedged USB stick,
+   and holding a spinlock (with IRQs off) across it both stalls the whole
+   kernel and made concurrent transfers on the same stick corrupt each
+   other. A second caller while a flush is in flight returns immediately;
+   the next flush picks up whatever arrived meanwhile. */
+static void flush_to_file(void)
 {
-    if (!klog_ready || !klog_file)
+    unsigned long flags = spin_lock_irq(&klog_lock);
+    if (!klog_ready || !klog_file || klog_flushing)
+    {
+        spin_unlock_irq(&klog_lock, flags);
         return;
+    }
+    /* Read-only filesystems (e.g. axfs2 root) have no write op: never call
+       through it. The log simply stays in the ring buffer. */
+    if (!klog_file->sb || !klog_file->sb->ops || !klog_file->sb->ops->write)
+    {
+        spin_unlock_irq(&klog_lock, flags);
+        return;
+    }
 
     size_t pending = klog_prod - klog_flushed;
     if (pending > KLOG_RING)
@@ -38,23 +59,36 @@ static void flush_locked(void)
         pending = KLOG_RING;
     }
     if (pending == 0)
+    {
+        spin_unlock_irq(&klog_lock, flags);
         return;
+    }
 
     size_t start = klog_flushed & (KLOG_RING - 1);
     size_t first = (start + pending > KLOG_RING) ? (KLOG_RING - start)
                                                    : pending;
+    for (size_t i = 0; i < first; i++)
+        klog_snapshot[i] = klog_ring[start + i];
+    for (size_t i = first; i < pending; i++)
+        klog_snapshot[i] = klog_ring[i - first];
+    klog_flushing = 1;
+    struct vnode *file = klog_file;
+    size_t off = klog_off;
+    spin_unlock_irq(&klog_lock, flags);
 
-    size_t w1 = klog_file->sb->ops->write(klog_file->sb, klog_file,
-                                          klog_off, klog_ring + start, first);
-    klog_off += w1;
-    if (first < pending && w1 == first)
-    {
-        size_t rest = pending - first;
-        size_t w2 = klog_file->sb->ops->write(klog_file->sb, klog_file,
-                                              klog_off, klog_ring, rest);
-        klog_off += w2;
-    }
-    klog_flushed += pending;
+    size_t written = file->sb->ops->write(file->sb, file, off,
+                                          klog_snapshot, pending);
+    if (written > pending)
+        written = pending;
+
+    flags = spin_lock_irq(&klog_lock);
+    /* Advance only past bytes actually written: a failing underlying
+       write must not silently drop ring content - the next flush retries
+       it once the device recovers. */
+    klog_off += written;
+    klog_flushed += written;
+    klog_flushing = 0;
+    spin_unlock_irq(&klog_lock, flags);
 }
 
 /* Write a character to every active console device. */
@@ -255,29 +289,33 @@ static void print_hex(unsigned long val, int upper, void (*putch)(char))
 
 void klog_init_late(void)
 {
-    /* /var/log/kernel.log is pre-created via the root manifest, so at runtime
-       we only need to look it up. Done WITHOUT holding klog_lock because the
-       VFS path may itself call printk, and printk re-enters the ring buffer
-       which takes that same lock (self-deadlock). */
-    struct vnode *n = vfs_lookup("/var/log/kernel.log", "/");
+    /* Prefer /boot/kernel.log on the FAT32 ESP: it persists across reboots
+       and is readable from any PC. Fall back to the manifest-created
+       /var/log/kernel.log on the root fs. Done WITHOUT holding klog_lock
+       because the VFS path may itself call printk, and printk re-enters the
+       ring buffer which takes that same lock (self-deadlock). */
+    struct vnode *n = vfs_lookup("/boot/kernel.log", "/");
+    if (!n) {
+        vfs_create("/boot/kernel.log", VFS_FILE, "/");
+        n = vfs_lookup("/boot/kernel.log", "/");
+    }
+    if (!n)
+        n = vfs_lookup("/var/log/kernel.log", "/");
 
     unsigned long flags = spin_lock_irq(&klog_lock);
     if (!klog_file && n)
     {
         klog_file = n;
-        n->size = 0;            /* fresh log each boot */
-        klog_off = 0;
+        klog_off = n->size;     /* append after any existing log content */
         klog_ready = 1;
-        flush_locked();         /* replay early-boot ring buffer */
     }
     spin_unlock_irq(&klog_lock, flags);
+    flush_to_file();            /* replay early-boot ring buffer */
 }
 
 void klog_flush(void)
 {
-    unsigned long flags = spin_lock_irq(&klog_lock);
-    flush_locked();
-    spin_unlock_irq(&klog_lock, flags);
+    flush_to_file();
 }
 
 void kernel_panic(const char *msg)
@@ -287,6 +325,9 @@ void kernel_panic(const char *msg)
     kernel_debug_force_fb(1);
     printk("\n*** KERNEL PANIC ***\n%s\n", msg ? msg : "(no message)");
     klog("\n*** KERNEL PANIC ***\n%s\n", msg ? msg : "(no message)");
+    /* Best-effort persistence: flush the ring to the log file before
+       halting (may block on a wedged storage device; panic is terminal). */
+    flush_to_file();
     for (;;)
         hal_cpu_halt();
 }

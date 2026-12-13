@@ -442,21 +442,18 @@ void fb_scroll(void)
 }
 
 void fb_clear(void)
-{
-    if (!fb.present)
+{    if (!fb.present)
         return;
     /* Honour bg_color (fast memset when black). The old code always cleared
        to zero bytes, so a non-black bg left "uncleared" coloured streaks
        after scroll vs clear. */
-    fill_lines(0, fb.height, fb.bg_color);
-    fb.cursor_x = 0;
+    fill_lines(0, fb.height, fb.bg_color);    fb.cursor_x = 0;
     fb.cursor_y = 0;
     mark_dirty(0, 0, fb.width, fb.height);
     if (fb.back_buffer)
         fb_flush();
     else
-        fb_sfence();
-}
+        fb_sfence();}
 
 void fb_set_color(uint32_t fg, uint32_t bg)
 {

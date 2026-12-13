@@ -40,7 +40,10 @@ static int wait_ready(uint16_t base, uint16_t ctrl)
 {
     ata_delay_400ns(ctrl);
     uint8_t s;
-    uint64_t timeout = 31000000;
+    /* Count-sized for port reads: on real hardware each inb here can take
+       ~microseconds via the LPC/ISA bridge, so tens of millions of
+       iterations is minutes of apparent freeze when no drive answers. */
+    uint64_t timeout = 1000000;
     do {
         s = inb(base + REG_STATUS);
         if (timeout-- == 0) return -1;
@@ -51,7 +54,7 @@ static int wait_ready(uint16_t base, uint16_t ctrl)
 static int wait_drq(uint16_t base, uint16_t ctrl)
 {
     uint8_t s;
-    uint64_t timeout = 30000000;
+    uint64_t timeout = 1000000;
     do {
         s = inb(base + REG_STATUS);
         if (s & ST_ERR) return -1;
@@ -110,6 +113,12 @@ static int identify_drive(int bus, int drive, uint64_t *total_sectors)
     uint16_t base = base_port(bus);
     uint16_t ctrl = ctrl_port(bus);
 
+    /* Floating bus (no legacy IDE controller/device): reads back 0xFF,
+       whose BSY bit would spin wait_ready for its whole timeout. A real
+       drive can never report 0xFF, so bail out immediately. */
+    if (inb(base + REG_STATUS) == 0xFF)
+        return -1;
+
     if (wait_ready(base, ctrl) != 0)
         return -1;
 
@@ -117,10 +126,10 @@ static int identify_drive(int bus, int drive, uint64_t *total_sectors)
     outb(base + REG_DRIVE, dh);
     outb(base + REG_CMD, CMD_IDENTIFY);
 
-    /* If status stays 0, no device is attached (floating bus). */
+    /* If status stays 0 (or 0xFF), no device is attached (floating bus). */
     ata_delay_400ns(ctrl);
     uint8_t s = inb(base + REG_STATUS);
-    if (s == 0)
+    if (s == 0 || s == 0xFF)
         return -1;
 
     if (wait_drq(base, ctrl) != 0)
@@ -147,9 +156,20 @@ static int identify_drive(int bus, int drive, uint64_t *total_sectors)
    ide_get_dev() to obtain a pointer into this table instead. */
 static struct block_dev g_devs[4];
 static int g_ndevs;
+static int g_probed;
 
 int ide_probe(struct block_dev *devs, int max)
 {
+    /* ATA devices do not appear/disappear on their own: probe once and
+       cache. The axfs2/axiomefs mount paths call this repeatedly, and each
+       re-probe of an absent controller costs port-read timeouts. */
+    if (g_probed) {
+        if (devs) {
+            for (int i = 0; i < g_ndevs && i < max; i++)
+                devs[i] = g_devs[i];
+        }
+        return g_ndevs;
+    }
     int found = 0;
     g_ndevs = 0;
     static const int buses[2] = { 0, 1 };
@@ -157,8 +177,10 @@ int ide_probe(struct block_dev *devs, int max)
     {
         for (int d = 0; d < 2; d++)
         {
-            if (found >= 4)
+            if (found >= 4) {
+                g_probed = 1;
                 return found;
+            }
             struct block_dev *bd = &g_devs[found];
             bd->bus = buses[b];
             bd->drive = d;
@@ -184,6 +206,7 @@ int ide_probe(struct block_dev *devs, int max)
     }
     if (found == 0)
         printk("IDE: no drives detected\n");
+    g_probed = 1;
     return found;
 }
 
@@ -193,6 +216,99 @@ struct block_dev *ide_get_dev(int bus, int drive)
         if (g_devs[i].bus == bus && g_devs[i].drive == drive)
             return &g_devs[i];
     return 0;
+}
+
+static uint32_t gpt_rd32le(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) |
+           ((uint32_t)p[3] << 24);
+}
+
+static uint64_t gpt_rd64le(const uint8_t *p)
+{
+    return (uint64_t)gpt_rd32le(p) | ((uint64_t)gpt_rd32le(p + 4) << 32);
+}
+
+/* Map a GPT partition type GUID (as stored on disk, mixed-endian fields)
+   to the MBR type byte callers expect. Unknown GUIDs become 0x83 (data):
+   FAT probing validates the BPB itself, and axfs2 mounting is by index. */
+static uint8_t gpt_type_to_mbr(const uint8_t *guid)
+{
+    static const uint8_t esp_guid[16] = {
+        0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11,
+        0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B};
+    static const uint8_t msbasic_guid[16] = {
+        0xA2, 0xA0, 0xD0, 0xEB, 0xE5, 0xB9, 0x33, 0x44,
+        0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26, 0x99, 0xC7};
+    static const uint8_t linuxfs_guid[16] = {
+        0xAF, 0x3D, 0xC6, 0x0F, 0x83, 0x84, 0x72, 0x47,
+        0x8E, 0x79, 0x3D, 0x69, 0xD8, 0x47, 0x7D, 0xE4};
+    const uint8_t *known[3] = {esp_guid, msbasic_guid, linuxfs_guid};
+    uint8_t types[3] = {0xEF, 0x0C, 0x83};
+    for (int i = 0; i < 3; i++) {
+        int equal = 1;
+        for (int j = 0; j < 16; j++)
+            if (guid[j] != known[i][j])
+                equal = 0;
+        if (equal)
+            return types[i];
+    }
+    return 0x83;
+}
+
+/* Parse a GPT (protective MBR seen at LBA 0): header at LBA 1, then the
+   partition entry array. Only entry sizes dividing a 512-byte sector are
+   supported (128 in practice). Returns partition count. */
+static int gpt_read_partitions(struct block_dev *bd, struct partition *parts, int max)
+{
+    uint8_t hdr[512];
+    if (blk_read(bd, 1, 1, hdr) != 0)
+        return 0;
+    static const char gpt_sig[8] = {'E', 'F', 'I', ' ', 'P', 'A', 'R', 'T'};
+    for (int i = 0; i < 8; i++)
+        if (hdr[i] != (uint8_t)gpt_sig[i])
+            return 0;
+    uint64_t entry_lba = gpt_rd64le(hdr + 72);
+    uint32_t num_entries = gpt_rd32le(hdr + 80);
+    uint32_t entry_size = gpt_rd32le(hdr + 84);
+    if (entry_size < 128 || entry_size > 512 || (512 % entry_size) != 0)
+        return 0;
+    if (num_entries == 0)
+        return 0;
+    uint32_t per_sector = 512 / entry_size;
+    /* Read several entry sectors per blk_read: one sector per call is one
+       BOT transaction per sector on USB flash (32 transactions for a
+       standard 128-entry array). */
+    uint32_t chunk_sectors = 4;
+    uint8_t sec[512 * 4];
+    int n = 0;
+    uint32_t idx = 0;
+    uint64_t lba = entry_lba;
+    while (idx < num_entries && n < max) {
+        uint32_t remain_sectors = (num_entries - idx + per_sector - 1) / per_sector;
+        uint32_t read_sectors = remain_sectors < chunk_sectors ? remain_sectors : chunk_sectors;
+        if (blk_read(bd, lba, read_sectors, sec) != 0)
+            break;
+        lba += read_sectors;
+        for (uint32_t k = 0; k < per_sector * read_sectors && idx < num_entries && n < max; k++, idx++) {
+            const uint8_t *e = sec + k * entry_size;
+            int zero_guid = 1;
+            for (int j = 0; j < 16; j++)
+                if (e[j] != 0)
+                    zero_guid = 0;
+            if (zero_guid)
+                continue;
+            uint64_t start = gpt_rd64le(e + 32);
+            uint64_t end = gpt_rd64le(e + 40);
+            if (end < start)
+                continue;
+            parts[n].type = gpt_type_to_mbr(e);
+            parts[n].start_lba = (uint32_t)start;
+            parts[n].num_sectors = (uint32_t)(end - start + 1);
+            n++;
+        }
+    }
+    return n;
 }
 
 int ide_read_partitions(struct block_dev *bd, struct partition *parts, int max)
@@ -207,6 +323,11 @@ int ide_read_partitions(struct block_dev *bd, struct partition *parts, int max)
         printk("IDE: MBR signature missing\n");
         return 0;
     }
+    /* GPT protective MBR: a 0xEE entry means the real table is the GPT at
+       LBA 1 (tools/install.sh converts boot media to GPT). */
+    for (int i = 0; i < 4; i++)
+        if (mbr[446 + i * 16 + 4] == 0xEE)
+            return gpt_read_partitions(bd, parts, max);
     int n = 0;
     for (int i = 0; i < 4 && n < max; i++)
     {

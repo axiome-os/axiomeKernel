@@ -15,6 +15,7 @@
 #include "printk.h"
 #include "sched.h"
 #include "slab.h"
+#include "spinlock.h"
 #include "string.h"
 #include "vmm.h"
 
@@ -24,6 +25,11 @@
 #define XHCI_MAX_PORTS 127
 #define XHCI_RING_TRBS 256
 #define XHCI_TIMEOUT 20000000u
+/* Iteration backstop for event waits when no wall-clock deadline applies
+   (and as a safety net if the clock stalls mid-wait). The primary timeout
+   is the clock_mono_ns() deadline: an iteration cap alone expires far
+   sooner than the intended timeout on a fast bare-metal CPU. */
+#define XHCI_GUARD_MAX (100ULL * XHCI_TIMEOUT)
 
 #define PORTSC_CCS (1u<<0)
 #define PORTSC_PED (1u<<1)
@@ -75,6 +81,15 @@ static inline uint32_t portsc_neutral(uint32_t v)
 #define TRB_IOC (1u << 5)
 #define TRB_DIR_IN (1u << 16)
 
+/* Endpoint Type values (xHCI spec Table 6-9, EP Context DW1 bits 5:3). */
+#define XHCI_EP_TYPE_ISOC_OUT  1
+#define XHCI_EP_TYPE_BULK_OUT  2
+#define XHCI_EP_TYPE_INTR_OUT  3
+#define XHCI_EP_TYPE_CONTROL   4
+#define XHCI_EP_TYPE_ISOC_IN   5
+#define XHCI_EP_TYPE_BULK_IN   6
+#define XHCI_EP_TYPE_INTR_IN   7
+
 struct xhci_trb {
     uint64_t parameter;
     uint32_t status;
@@ -92,7 +107,59 @@ struct xhci_ring {
     volatile struct xhci_trb *trb;
     uint16_t enqueue;
     uint8_t cycle;
+    uint32_t recover_logged;   /* recovery summaries printed so far */
 };
+
+/* Sleeping, owner-recursive mutex for serializing synchronous USB
+   transactions. Contenders yield (the holder is always a runnable thread
+   spinning in a wait loop, so yields guarantee progress) instead of
+   busy-spinning with IRQs off. Recursion by owner lets BOT code hold the
+   device lock across bulk/control transfers that lock the controller. */
+struct xhci_mutex {
+    spinlock_t guard;
+    struct thread *owner;
+    int depth;
+};
+
+#define XHCI_BOOT_OWNER ((struct thread *)(uintptr_t)1)
+
+static struct thread *xhci_mutex_me(void)
+{
+    struct thread *me = sched_current();
+    return me ? me : XHCI_BOOT_OWNER;
+}
+
+static void xhci_mutex_lock(struct xhci_mutex *m)
+{
+    struct thread *me = xhci_mutex_me();
+    for (;;) {
+        unsigned long flags = spin_lock_irq(&m->guard);
+        if (!m->owner) {
+            m->owner = me;
+            m->depth = 1;
+            spin_unlock_irq(&m->guard, flags);
+            return;
+        }
+        if (m->owner == me) {
+            m->depth++;
+            spin_unlock_irq(&m->guard, flags);
+            return;
+        }
+        spin_unlock_irq(&m->guard, flags);
+        if (sched_current())
+            sched_yield();
+        else
+            hal_cpu_pause();
+    }
+}
+
+static void xhci_mutex_unlock(struct xhci_mutex *m)
+{
+    unsigned long flags = spin_lock_irq(&m->guard);
+    if (m->owner == xhci_mutex_me() && m->depth > 0 && --m->depth == 0)
+        m->owner = 0;
+    spin_unlock_irq(&m->guard, flags);
+}
 
 #define DEV_TYPE_NONE 0
 #define DEV_TYPE_HID 1
@@ -133,6 +200,26 @@ struct xhci_device {
     uint8_t interval;
     uint16_t max_packet;
     uint16_t report_size;
+    uint32_t hid_reports;   /* successful HID completions (diagnostics) */
+    /* Second boot-HID interface on composite devices (e.g. keyboard with
+       an integrated mouse interface): protocol2 != 0 when configured. */
+    uint8_t protocol2;
+    uint8_t interface2;
+    uint8_t endpoint2;
+    uint8_t interval2;
+    uint16_t max_packet2;
+    uint16_t report_size2;
+    int pending2;
+    uint64_t pending_trb2;
+    uint32_t hid_reports2;
+    /* Deferred endpoint recovery (set from inline/syscall context, executed
+       by xhci_poll): running Stop/Reset/SetDeq commands inside
+       transfer_wait's event loop would let command() consume and discard
+       the very BOT completion being waited on. */
+    int hid_recover_needed[2];
+    uint8_t hid_recover_cc[2];
+    struct xhci_dma report2;
+    struct xhci_ring intr2;
     uint64_t pending_trb;
     struct xhci_dma input_ctx;
     struct xhci_dma device_ctx;
@@ -153,6 +240,7 @@ struct xhci_device {
     uint32_t block_size;
     uint64_t block_count;
     uint32_t msc_tag;
+    struct xhci_mutex bot_mutex;   /* serializes whole BOT transactions */
     struct block_dev blk;
     struct device *blk_dev;
     struct xhci_controller *ctrl;
@@ -185,6 +273,12 @@ struct xhci_controller {
     volatile uint32_t irq_pending;
     int ac64;          /* HCCPARAMS1 AC64 capability */
     int need_dma32;    /* !ac64 => all DMA must be <4GB */
+    uint64_t bar_phys; /* PCI BAR0 physical address (dedup key: two PCI
+                          functions can expose the same HC; comparing mapped
+                          VAs never matches, the second probe then resets
+                          the HC under the first controller's feet) */
+    struct xhci_mutex mutex;       /* serializes event/command ring drains */
+    uint32_t unexpected_events;    /* late transfer completions seen */
 };
 
 #define XHCI_MAX_CONTROLLERS 4
@@ -474,8 +568,7 @@ static void event_advance(struct xhci_controller *c)
     }
     volatile uint8_t *ir = c->runtime + 0x20;
     uint64_t erdp = c->event.phys + (uint64_t)c->event_dequeue * sizeof(struct xhci_trb);
-    if (c->irq_enabled)
-        erdp |= (1u << 3); /* EHB */
+    erdp |= (1u << 3); /* EHB: always set on ERDP update (spec 6.4.2.2) */
     wr64(ir + 0x18, erdp);
 }
 
@@ -620,7 +713,10 @@ static int xhci_setup_irq(struct xhci_controller *c, struct pci_device *pdev)
     return vector;
 }
 
-static int command(struct xhci_controller *c, uint64_t parameter, uint32_t control, uint8_t *slot_out)
+static void handle_hid_event_inline(volatile struct xhci_trb *event);
+
+static int command_unlocked(struct xhci_controller *c, uint64_t parameter,
+                            uint32_t control, uint8_t *slot_out, int quiet)
 {
     uint16_t index = c->cmd_enqueue;
     volatile struct xhci_trb *trb =
@@ -651,11 +747,13 @@ static int command(struct xhci_controller *c, uint64_t parameter, uint32_t contr
     xhci_dma_wmb();
     c->doorbell[0] = 0;
 
-    uint64_t deadline = clock_mono_ns() + 1000ULL * 1000000ULL; /* 1s timeout */
-    for (uint32_t guard = 0; guard < XHCI_TIMEOUT; guard++) {
+    uint64_t start = clock_mono_ns();
+    int clock_live = (start != 0 && apic_get_ticks() != 0);
+    uint64_t deadline = clock_live ? start + 1000ULL * 1000000ULL : 0; /* 1s */
+    for (uint64_t guard = 0; guard < XHCI_GUARD_MAX; guard++) {
         volatile struct xhci_trb *event = event_current(c);
         if (!event) {
-            if (clock_mono_ns() > deadline)
+            if (clock_live && clock_mono_ns() > deadline)
                 break;
             if ((guard & 0xFF) == 0) {
                 hal_cpu_pause();
@@ -675,26 +773,57 @@ static int command(struct xhci_controller *c, uint64_t parameter, uint32_t contr
             xhci_ack_irq(c);
             c->irq_pending = 0;
         }
+        /* Transfer events arriving during a command wait must not be
+           silently discarded: HID completions are dispatched inline
+           (their recovery is deferred to poll context, see hid_complete),
+           everything else is consumed as before. */
+        if (type == 32)
+            handle_hid_event_inline(event);
         event_advance(c);
         if (type == 33 && pointer == command_phys) {
-            if (completion != 1)
-                printk("xHCI: command failed cc=%u (%s) slot=%u param=0x%lx\n",
+            if (completion != 1 && !quiet)
+                printk("xHCI: command failed type=%u cc=%u (%s) slot=%u param=0x%lx\n",
+                       (unsigned)((control >> 10) & 0x3fu),
                        completion, xhci_cc_string(completion), slot, (unsigned long)pointer);
             if (slot_out)
                 *slot_out = slot;
             return completion == 1 ? 0 : -(int)completion;
         }
-        /* Ignore other events (port status, etc.) and continue */
-        deadline = clock_mono_ns() + 1000ULL * 1000000ULL;
+        /* Other events are ignored. The deadline is absolute: unrelated
+           events (e.g. HID completions on the same controller) must not
+           extend it, or a wedged command could wait unboundedly. */
     }
-    printk("xHCI: command timeout phys 0x%lx (%s)\n", (unsigned long)command_phys, "no completion within 1s");
+    if (!quiet)
+        printk("xHCI: command timeout phys 0x%lx (no completion within 1s)\n",
+               (unsigned long)command_phys);
     return -255;
+}
+
+/* Locking wrappers: the controller mutex guarantees a single drainer of
+   the shared event ring and command ring at any time (recursive, so
+   callers already holding it can issue commands). */
+static int command(struct xhci_controller *c, uint64_t parameter,
+                   uint32_t control, uint8_t *slot_out)
+{
+    xhci_mutex_lock(&c->mutex);
+    int rc = command_unlocked(c, parameter, control, slot_out, 0);
+    xhci_mutex_unlock(&c->mutex);
+    return rc;
+}
+
+static int command_quiet(struct xhci_controller *c, uint64_t parameter,
+                         uint32_t control, uint8_t *slot_out)
+{
+    xhci_mutex_lock(&c->mutex);
+    int rc = command_unlocked(c, parameter, control, slot_out, 1);
+    xhci_mutex_unlock(&c->mutex);
+    return rc;
 }
 
 static void handle_hid_event_inline(volatile struct xhci_trb *event);
 
-static int transfer_wait(struct xhci_device *dev, uint64_t wanted,
-                         uint32_t *residual)
+static int transfer_wait_unlocked(struct xhci_device *dev, uint64_t wanted,
+                                  uint32_t *residual)
 {
     struct xhci_controller *c = dev->ctrl;
     if (!c) c = cur_hc;
@@ -703,7 +832,11 @@ static int transfer_wait(struct xhci_device *dev, uint64_t wanted,
     uint64_t deadline = 0;
     if (start != 0 && apic_get_ticks() != 0)
         deadline = start + 5000ULL * 1000000ULL; /* 5s */
-    for (uint32_t guard = 0; guard < XHCI_TIMEOUT; guard++) {
+    /* Loop until the wall-clock deadline, not an iteration count: 20M
+       iterations take well under 5s on bare metal, so the old guard timed
+       out transfers (e.g. MSC TEST UNIT READY while a flash device is
+       still spinning up) that would have completed in time. */
+    for (uint64_t guard = 0; guard < XHCI_GUARD_MAX; guard++) {
         volatile struct xhci_trb *event = event_current(c);
         if (!event) {
             if (deadline != 0 && clock_mono_ns() > deadline)
@@ -733,17 +866,18 @@ static int transfer_wait(struct xhci_device *dev, uint64_t wanted,
             int is_hid = 0;
             for (uint8_t i = 0; i < c->max_ports; i++) {
                 struct xhci_device *hd = &c->devices[i];
-                if (hd->active && hd->dev_type == DEV_TYPE_HID && hd->pending &&
-                    hd->slot == slot && hd->pending_trb == pointer) {
+                if (hd->active && hd->dev_type == DEV_TYPE_HID && hd->slot == slot &&
+                    ((hd->pending && hd->pending_trb == pointer) ||
+                     (hd->protocol2 && hd->pending2 && hd->pending_trb2 == pointer))) {
                     is_hid = 1;
                     break;
                 }
             }
             if (is_hid) {
+                /* Dispatched inline, but does not extend the deadline:
+                   absolute, see command_unlocked. */
                 handle_hid_event_inline(event);
                 event_advance(c);
-                if (deadline != 0)
-                    deadline = clock_mono_ns() + 500ULL * 1000000ULL;
                 continue;
             }
         }
@@ -760,17 +894,29 @@ static int transfer_wait(struct xhci_device *dev, uint64_t wanted,
             }
             return (completion == 1 || completion == 13) ? 0 : -(int)completion;
         }
-        /* Unexpected transfer event - log and ack */
-        if (type == 32) {
+        /* Unexpected/late transfer event (typically the completion of a
+           TD abandoned by endpoint recovery, raced with the Stop). Benign:
+           consume silently after the first few per controller. */
+        if (type == 32 && c->unexpected_events++ < 4) {
             printk("xHCI: unexpected transfer cc=%u (%s) slot %u ptr 0x%lx wanted 0x%lx\n",
                    completion, xhci_cc_string(completion), slot, (unsigned long)pointer, (unsigned long)wanted);
         }
         event_advance(c);
-        if (deadline != 0)
-            deadline = clock_mono_ns() + 500ULL * 1000000ULL;
     }
     printk("xHCI: transfer timeout wanted 0x%lx dev slot %u\n", (unsigned long)wanted, dev->slot);
     return -255;
+}
+
+static int transfer_wait(struct xhci_device *dev, uint64_t wanted,
+                         uint32_t *residual)
+{
+    struct xhci_controller *c = dev->ctrl ? dev->ctrl : cur_hc;
+    if (!c)
+        return transfer_wait_unlocked(dev, wanted, residual);
+    xhci_mutex_lock(&c->mutex);
+    int rc = transfer_wait_unlocked(dev, wanted, residual);
+    xhci_mutex_unlock(&c->mutex);
+    return rc;
 }
 
 static uint64_t setup_value(uint8_t request_type, uint8_t request,
@@ -805,7 +951,12 @@ static int control_transfer(struct xhci_device *dev, uint8_t request_type,
         printk("xHCI: WARN control wLength 0 but TRT %u\n", trt);
         trt = 0;
     }
-    
+    /* Serialize the whole SETUP/DATA/STATUS sequence on this controller:
+       another thread's TRBs must not interleave into the EP0 ring. */
+    struct xhci_controller *c = dev->ctrl ? dev->ctrl : cur_hc;
+    if (c)
+        xhci_mutex_lock(&c->mutex);
+
     ring_push(&dev->ep0, setup_value(request_type, request, value, index, length),
               8, TRB_TYPE(2) | (1u << 6) | (trt << 16));
     if (length) {
@@ -823,18 +974,22 @@ static int control_transfer(struct xhci_device *dev, uint8_t request_type,
     /* Status Stage - IOC | DIR, no CHAIN/ENT. */
     uint64_t status = ring_push(&dev->ep0, 0, 0, TRB_TYPE(4) | TRB_IOC |
                                 ((!length || !input) ? TRB_DIR_IN : 0));
-    struct xhci_controller *c = dev->ctrl ? dev->ctrl : cur_hc;
     xhci_dma_wmb();
     c->doorbell[dev->slot] = 1;
     int result = transfer_wait(dev, status, 0);
     if (result == 0 && length && input && data)
         memcpy(data, dev->ep0_data.virt, length);
+    if (c)
+        xhci_mutex_unlock(&c->mutex);
     return result;
 }
 
 static uint32_t *input_context(struct xhci_device *dev, unsigned index)
 {
     struct xhci_controller *c = dev->ctrl ? dev->ctrl : cur_hc;
+    /* Every Input Context entry, including the Input Control Context at
+       index 0, consumes context_size bytes: with CSZ=1 the ICC is 64 bytes
+       (32..63 RsvdZ) and the Slot Context starts at 0x40 (spec 6.2.5). */
     return (uint32_t *)((uint8_t *)dev->input_ctx.virt + (size_t)index * c->context_size);
 }
 
@@ -852,10 +1007,15 @@ static void fill_endpoint_context(uint32_t *ep, struct xhci_ring *ring,
 {
     ep[0] = (uint32_t)interval << 16;
 
-    ep[1] = ((uint32_t)type << 4) |
+    /* DW1: CErr bits 2:1 (3 = three retries; 0 for isoch, spec 4.8.2),
+       EP Type bits 5:3 (Table 6-9). Shifting type by 4 instead puts
+       Control (4) on the reserved bit 6 and decodes as Not Valid. */
+    uint32_t cerr = (type == XHCI_EP_TYPE_ISOC_OUT || type == XHCI_EP_TYPE_ISOC_IN) ? 0u : 3u;
+    ep[1] = (cerr << 1) |
+            (((uint32_t)type & 0x7u) << 3) |
             ((uint32_t)max_burst << 8) |
             ((uint32_t)max_packet << 16);
-    uint64_t dequeue = ring->dma.phys | 1u;
+    uint64_t dequeue = ring->dma.phys | ((uint64_t)ring->cycle & 1u);
     ep[2] = (uint32_t)dequeue;
     ep[3] = (uint32_t)(dequeue >> 32);
     ep[4] = average;
@@ -1023,10 +1183,9 @@ static int stop_endpoint(struct xhci_device *dev, uint8_t ep_num, int is_in)
     uint8_t dci = (uint8_t)(ep_num * 2 + (is_in ? 1 : 0));
     /* Spec encodes EP ID in bits 16-20 for Stop/Reset, slot in 24-31 */
     uint32_t ctrl = TRB_TYPE(15) | ((uint32_t)dev->slot << 24) | ((uint32_t)dci << 16);
-    int rc = command(c, 0, ctrl, 0);
-    if (rc == -4 || rc == -19) /* Context State / Parameter - already stopped */
-        return 0;
-    return rc;
+    /* Raw result: cc=19 here just means the endpoint was already Halted
+       (stall path) rather than Running; callers proceed regardless. */
+    return command_quiet(c, 0, ctrl, 0);
 }
 
 static int reset_endpoint(struct xhci_device *dev, uint8_t ep_num, int is_in)
@@ -1034,7 +1193,7 @@ static int reset_endpoint(struct xhci_device *dev, uint8_t ep_num, int is_in)
     struct xhci_controller *c = dev->ctrl ? dev->ctrl : cur_hc;
     uint8_t dci = (uint8_t)(ep_num * 2 + (is_in ? 1 : 0));
     uint32_t ctrl = TRB_TYPE(14) | ((uint32_t)dev->slot << 24) | ((uint32_t)dci << 16);
-    return command(c, 0, ctrl, 0);
+    return command_quiet(c, 0, ctrl, 0);
 }
 
 /* Set TR Dequeue Pointer (cmd type 16): tells the HC where to restart after
@@ -1045,7 +1204,10 @@ static int set_tr_dequeue_ptr(struct xhci_device *dev, uint8_t ep_num, int is_in
     struct xhci_controller *c = dev->ctrl ? dev->ctrl : cur_hc;
     uint8_t dci = (uint8_t)(ep_num * 2 + (is_in ? 1 : 0));
     uint32_t ctrl = TRB_TYPE(16) | ((uint32_t)dev->slot << 24) | ((uint32_t)dci << 16);
-    return command(c, dequeue_ptr | 1u, ctrl, 0);
+    /* dequeue_ptr bit0 is the ring cycle at that position, set by the
+       caller from ring->cycle. Forcing it to 1 programs the wrong phase
+       once the ring has wrapped (cycle==0) and wedges the endpoint. */
+    return command_quiet(c, dequeue_ptr, ctrl, 0);
 }
 
 /* CLEAR_FEATURE(ENDPOINT_HALT) to the device for a specific endpoint address. */
@@ -1111,7 +1273,7 @@ static int address_device(struct xhci_device *dev)
     uint32_t *control = input_context(dev, 0);
     control[1] = 3;
     fill_slot_context(dev, 1);
-    fill_endpoint_context(input_context(dev, 2), &dev->ep0, 4, mps, 0, 8, 0);
+    fill_endpoint_context(input_context(dev, 2), &dev->ep0, XHCI_EP_TYPE_CONTROL, mps, 0, 8, 0);
     xhci_clflush_range(dev->input_ctx.virt, PAGE_SIZE);
     barrier();
     printk("xHCI: ADDR port %u slot %u mps %u\n", dev->port, slot, mps);
@@ -1151,7 +1313,8 @@ static int address_device(struct xhci_device *dev)
             ctrl[0] = 0;
             ctrl[1] = (1u << 1); /* Add EP0 context (DCI=1) */
             fill_slot_context(dev, 1);
-            fill_endpoint_context(input_context(dev, 2), &dev->ep0, 4, actual, 0, 8, 0);
+            fill_endpoint_context(input_context(dev, 2), &dev->ep0, XHCI_EP_TYPE_CONTROL,
+                                  actual, 0, 8, 0);
             xhci_clflush_range(dev->input_ctx.virt, PAGE_SIZE);
             barrier();
             int erc = evaluate_context(dev, dev->slot);
@@ -1170,11 +1333,15 @@ static int address_device(struct xhci_device *dev)
     return 0;
 }
 
-static int find_boot_interface(struct xhci_device *dev, const uint8_t *cfg,
-                               uint16_t length)
+/* Collect up to two boot-protocol HID interfaces (keyboard and/or mouse on
+   composite devices): first into the primary fields, second into the *_2
+   fields. Returns the count found (0 = none). */
+static int find_boot_interfaces(struct xhci_device *dev, const uint8_t *cfg,
+                                uint16_t length)
 {
     uint8_t interface = 0xff;
     uint8_t protocol = 0;
+    int found = 0;
     for (uint16_t off = 0; off + 2 <= length && cfg[off] >= 2;
          off += cfg[off]) {
         if (off + cfg[off] > length)
@@ -1188,16 +1355,29 @@ static int find_boot_interface(struct xhci_device *dev, const uint8_t *cfg,
             }
         } else if (cfg[off + 1] == 5 && cfg[off] >= 7 && interface != 0xff &&
                    (cfg[off + 2] & 0x80) && (cfg[off + 3] & 3) == 3) {
-            dev->interface = interface;
-            dev->protocol = protocol;
-            dev->endpoint = cfg[off + 2] & 0xf;
-            dev->max_packet = (uint16_t)(cfg[off + 4] |
-                                         ((uint16_t)cfg[off + 5] << 8)) & 0x7ff;
-            dev->interval = cfg[off + 6];
-            return dev->endpoint && dev->max_packet ? 0 : -1;
+            uint8_t ep = cfg[off + 2] & 0xf;
+            uint16_t mps = (uint16_t)(cfg[off + 4] |
+                                      ((uint16_t)cfg[off + 5] << 8)) & 0x7ff;
+            if (!ep || !mps)
+                continue;
+            if (found == 0) {
+                dev->interface = interface;
+                dev->protocol = protocol;
+                dev->endpoint = ep;
+                dev->max_packet = mps;
+                dev->interval = cfg[off + 6];
+            } else if (found == 1) {
+                dev->interface2 = interface;
+                dev->protocol2 = protocol;
+                dev->endpoint2 = ep;
+                dev->max_packet2 = mps;
+                dev->interval2 = cfg[off + 6];
+            }
+            found++;
+            interface = 0xff;   /* one IN endpoint per interface */
         }
     }
-    return -1;
+    return found;
 }
 
 static int find_mass_storage_interface(struct xhci_device *dev, const uint8_t *cfg,
@@ -1249,6 +1429,59 @@ static int find_mass_storage_interface(struct xhci_device *dev, const uint8_t *c
 }
 
 /* ---- Bulk helpers ---- */
+/* Halt and re-arm a bulk endpoint after a stall or a wait timeout. On
+   timeout the TRB may still be pending on the ring; without this the next
+   retry queues behind it and its late completion event is discarded as
+   "unexpected", so every retry times out the same way.
+   Sequence (xHCI spec 4.11/4.12, mirroring Linux): Stop Endpoint, then
+   Reset Endpoint only has an effect on a Halted endpoint (on a merely
+   Stopped one it returns Context State Error cc=19 — expected on the
+   timeout path, not a reason to skip the rest), then Set TR Dequeue
+   Pointer past the abandoned TD. The previous order gated Set-Dequeue on
+   Reset succeeding, which wedged timeout recovery permanently: endpoint
+   stuck Stopped, every following transfer timed out as well. */
+static void bulk_endpoint_recover(struct xhci_device *dev, struct xhci_ring *ring,
+                                  uint8_t ep_num, int is_in, int was_stall)
+{
+    /* Some HCs (ASMedia/AMD/NEC errata, see Linux stop-ep handling) fail
+       Stop/SetDeq with Context State Error when the endpoint state changes
+       underneath the command (late restart races). Retry the whole
+       Stop→Reset→SetDeq sequence a few times before giving up. */
+    int s = -999, r = 0, sr = -999;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        s = stop_endpoint(dev, ep_num, is_in);
+        /* Reset Endpoint only has an effect on a Halted endpoint; on a
+           merely Stopped one (plain timeout) it returns Context State
+           Error cc=19 by spec. Issuing it there only spams the log. */
+        r = was_stall ? reset_endpoint(dev, ep_num, is_in) : 0;
+        /* Set TR dequeue pointer to current enqueue, skipping the
+           stalled/timed-out TRB. Cycle bit = ring->cycle. Valid once the
+           endpoint is Stopped (stop succeeded or reset cleared a halt). */
+        uint64_t dq = ring->dma.phys +
+                      (uint64_t)ring->enqueue * sizeof(struct xhci_trb);
+        dq |= (uint64_t)ring->cycle & 1u;
+        sr = set_tr_dequeue_ptr(dev, ep_num, is_in, dq);
+        if (sr == 0)
+            break;
+        xhci_mdelay(10);
+    }
+    /* One summary per recovery, rate-limited: successes stop being news
+       after the first couple, persistent failures stay capped too. */
+    if (ring->recover_logged < 2 || (sr != 0 && ring->recover_logged < 6)) {
+        ring->recover_logged++;
+        printk("xHCI: endpoint recover ep %u in=%d stop=%d reset=%d setdeq=%d\n",
+               ep_num, is_in, s, r, sr);
+    }
+
+    if (was_stall) {
+        /* Clear endpoint halt on the device (BOT requires this after a
+           stall; on timeout the device never halted its endpoint). */
+        int cr = clear_feature_endpoint_halt(dev, ep_num, is_in);
+        if (cr != 0)
+            printk("xHCI: clear feature endpoint halt failed %d\n", cr);
+    }
+}
+
 static int xhci_bulk_transfer(struct xhci_device *dev, struct xhci_ring *ring,
                               uint8_t ep_num, int is_in, uint64_t phys,
                               uint32_t len, uint32_t *resid)
@@ -1272,43 +1505,29 @@ static int xhci_bulk_transfer(struct xhci_device *dev, struct xhci_ring *ring,
         /* Caller already copies data into DMA buffer; ensure flushed. */
         // generic flush: we flush the DMA region via its virt if known
     }
+    /* Lock across push + doorbell + wait: otherwise a preemption between
+       the doorbell and transfer_wait lets the idle poller claim the
+       completion, and this transfer "times out" spuriously. */
+    struct xhci_controller *c = dev->ctrl ? dev->ctrl : cur_hc;
+    if (c)
+        xhci_mutex_lock(&c->mutex);
     uint64_t trb = ring_push(ring, phys, len, TRB_TYPE(1) | TRB_IOC | (is_in ? TRB_DIR_IN : 0));
     uint32_t dci = (uint32_t)ep_num * 2 + (is_in ? 1u : 0u);
-    printk("xHCI: bulk trb phys 0x%lx dci %u len %u is_in %d slot %u ep %u\n", (unsigned long)trb, dci, len, is_in, dev->slot, ep_num);
     xhci_dma_wmb();
-    struct xhci_controller *c = dev->ctrl ? dev->ctrl : cur_hc;
     c->doorbell[dev->slot] = dci;
     int rc = transfer_wait(dev, trb, resid);
     if (rc < 0) {
-        printk("xHCI: bulk transfer failed rc=%d (%s) dci %u len %u\n",
-               rc, xhci_cc_string((uint8_t)-rc), dci, len);
-        if (rc == -6) {
-            printk("xHCI: bulk stall on ep %u is_in %d, resetting endpoint\n", ep_num, is_in);
-            int s = stop_endpoint(dev, ep_num, is_in);
-            if (s != 0) {
-                printk("xHCI: stop endpoint failed %d, retry\n", s);
-                s = stop_endpoint(dev, ep_num, is_in);
-            }
-            int r = reset_endpoint(dev, ep_num, is_in);
-            if (r != 0)
-                printk("xHCI: reset endpoint failed %d\n", r);
-            else {
-                printk("xHCI: endpoint reset done\n");
-                /* Set TR dequeue pointer to current enqueue, skipping the
-                   stalled TRB. Cycle bit = ring->cycle. */
-                uint64_t dq = ring->dma.phys +
-                              (uint64_t)ring->enqueue * sizeof(struct xhci_trb);
-                dq |= (uint64_t)ring->cycle & 1u;
-                int sr = set_tr_dequeue_ptr(dev, ep_num, is_in, dq);
-                if (sr != 0)
-                    printk("xHCI: set tr dequeue ptr failed %d\n", sr);
-                /* Clear endpoint halt on the device (BOT requires this). */
-                int cr = clear_feature_endpoint_halt(dev, ep_num, is_in);
-                if (cr != 0)
-                    printk("xHCI: clear feature endpoint halt failed %d\n", cr);
-            }
+        if (rc == -6 || rc == -255) {
+            printk("xHCI: bulk %s ep %u is_in %d len %u, resetting endpoint\n",
+                   rc == -255 ? "timeout" : "stall", ep_num, is_in, len);
+            bulk_endpoint_recover(dev, ring, ep_num, is_in, rc == -6);
+        } else {
+            printk("xHCI: bulk transfer failed rc=%d (%s) dci %u len %u\n",
+                   rc, xhci_cc_string((uint8_t)-rc), dci, len);
         }
     }
+    if (c)
+        xhci_mutex_unlock(&c->mutex);
     return rc;
 }
 
@@ -1317,11 +1536,32 @@ static void msc_delay(void)
     xhci_mdelay(20);
 }
 
-static int msc_bot(struct xhci_device *dev, const uint8_t *cdb, uint8_t cdb_len,
-                   uint32_t xfer_len, int dir_in, void *data)
+/* BOT Reset Recovery (BOT spec 5.3.4): Bulk-Only Mass Storage Reset,
+   then Clear Feature HALT on both bulk endpoints. The reset request
+   resyncs a device whose BOT state machine still expects the data/status
+   phase of a CBW we abandoned via Set TR Dequeue (it will NAK new CBWs
+   until then). Clear-halt is only for the stall case: it resets the
+   device data toggle to DATA0, which would desync against our preserved
+   HC toggle after a plain timeout (spec 3.1: BOT reset preserves toggles
+   and stall conditions). Best-effort. */
+static void msc_bot_reset(struct xhci_device *dev, int do_clear)
+{
+    int rc = control_transfer(dev, 0x21, 0xFF, 0, dev->interface, 0, 0);
+    if (rc != 0)
+        printk("xHCI: BOT reset req rc=%d clear=%d\n", rc, do_clear);
+    xhci_mdelay(60);   /* device completes its internal BOT reset here */
+    if (!do_clear)
+        return;
+    clear_feature_endpoint_halt(dev, dev->bulk_in_ep, 1);
+    clear_feature_endpoint_halt(dev, dev->bulk_out_ep, 0);
+}
+
+static int msc_bot_once(struct xhci_device *dev, const uint8_t *cdb, uint8_t cdb_len,
+                        uint32_t xfer_len, int dir_in, void *data)
 {
     struct cbw *cbw = (struct cbw *)dev->msc_cbw.virt;
     struct csw *csw = (struct csw *)dev->msc_csw.virt;
+    int rc = 0;
     memset(cbw, 0, sizeof(*cbw));
     cbw->signature = CBW_SIG;
     cbw->tag = ++dev->msc_tag;
@@ -1333,9 +1573,12 @@ static int msc_bot(struct xhci_device *dev, const uint8_t *cdb, uint8_t cdb_len,
     barrier();
     xhci_clflush_range(cbw, sizeof(*cbw));
 
-    if (xhci_bulk_transfer(dev, &dev->bulk_out, dev->bulk_out_ep, 0,
-                           dev->msc_cbw.phys, 31, 0) < 0)
+    rc = xhci_bulk_transfer(dev, &dev->bulk_out, dev->bulk_out_ep, 0,
+                            dev->msc_cbw.phys, 31, 0);
+    if (rc < 0) {
+        msc_bot_reset(dev, rc == -6);
         return -1;
+    }
 
     if (xfer_len > 0 && data) {
         if (dir_in) {
@@ -1344,8 +1587,10 @@ static int msc_bot(struct xhci_device *dev, const uint8_t *cdb, uint8_t cdb_len,
             uint32_t resid = 0;
             int r = xhci_bulk_transfer(dev, &dev->bulk_in, dev->bulk_in_ep, 1,
                                        dev->msc_data.phys, xfer_len, &resid);
-            if (r < 0)
+            if (r < 0) {
+                msc_bot_reset(dev, r == -6);
                 return -1;
+            }
             /* Handle short packet: if device sent less than we asked, the
                residual tells us how many bytes were not received. We still
                succeed as long as we got the CSW; short-packet data may be
@@ -1359,9 +1604,12 @@ static int msc_bot(struct xhci_device *dev, const uint8_t *cdb, uint8_t cdb_len,
             memcpy(dev->msc_data.virt, data, xfer_len);
             xhci_clflush_range(dev->msc_data.virt, xfer_len);
             barrier();
-            if (xhci_bulk_transfer(dev, &dev->bulk_out, dev->bulk_out_ep, 0,
-                                   dev->msc_data.phys, xfer_len, 0) < 0)
+            rc = xhci_bulk_transfer(dev, &dev->bulk_out, dev->bulk_out_ep, 0,
+                                    dev->msc_data.phys, xfer_len, 0);
+            if (rc < 0) {
+                msc_bot_reset(dev, rc == -6);
                 return -1;
+            }
         }
     }
 
@@ -1369,14 +1617,45 @@ static int msc_bot(struct xhci_device *dev, const uint8_t *cdb, uint8_t cdb_len,
     xhci_clflush_range(csw, sizeof(*csw));
     barrier();
     uint32_t resid = 0;
-    if (xhci_bulk_transfer(dev, &dev->bulk_in, dev->bulk_in_ep, 1,
-                           dev->msc_csw.phys, 13, &resid) < 0)
+    rc = xhci_bulk_transfer(dev, &dev->bulk_in, dev->bulk_in_ep, 1,
+                            dev->msc_csw.phys, 13, &resid);
+    if (rc < 0) {
+        msc_bot_reset(dev, rc == -6);
         return -1;
-    if (csw->signature != CSW_SIG || csw->tag != cbw->tag)
+    }
+    if (csw->signature != CSW_SIG || csw->tag != cbw->tag) {
+        msc_bot_reset(dev, 1);
         return -1;
-    if (csw->status != 0)
+    }
+    if (csw->status != 0) {
+        if (csw->status == 2)   /* Phase Error: BOT Reset Recovery (spec 5.3.1) */
+            msc_bot_reset(dev, 1);
         return -(int)csw->status - 100;
+    }
     return 0;
+}
+
+/* One BOT transaction, serialized per device (shared CBW/CSW/bounce
+   buffers and rings make concurrent transactions meaningless) and
+   retried on transport errors: after a timeout the endpoint/BOT reset
+   recovery has resynced the device, and a fresh CBW normally succeeds -
+   failing the whole block read instead (e.g. a service spawn) is what
+   turned transient timeouts into user-visible failures. SCSI status
+   errors (returns <= -100 except Phase Error) are not retried. */
+static int msc_bot(struct xhci_device *dev, const uint8_t *cdb, uint8_t cdb_len,
+                   uint32_t xfer_len, int dir_in, void *data)
+{
+    xhci_mutex_lock(&dev->bot_mutex);
+    int rc = -1;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        rc = msc_bot_once(dev, cdb, cdb_len, xfer_len, dir_in, data);
+        if (rc == 0 || (rc != -1 && rc != -102))
+            break;
+        if (attempt < 2)
+            xhci_mdelay(100);
+    }
+    xhci_mutex_unlock(&dev->bot_mutex);
+    return rc;
 }
 
 static int msc_inquiry(struct xhci_device *dev)
@@ -1654,10 +1933,9 @@ static int configure_msc(struct xhci_device *dev)
     uint32_t *ctrl = input_context(dev, 0);
     ctrl[1] = 1u | (1u << dci_in) | (1u << dci_out);
     fill_slot_context(dev, max_dci);
-    /* xHCI EP types: 2 = Bulk OUT, 6 = Bulk IN */
-    fill_endpoint_context(input_context(dev, dci_in + 1), &dev->bulk_in, 6,
+    fill_endpoint_context(input_context(dev, dci_in + 1), &dev->bulk_in, XHCI_EP_TYPE_BULK_IN,
                           dev->bulk_in_mps, 0, dev->bulk_in_mps, 0);
-    fill_endpoint_context(input_context(dev, dci_out + 1), &dev->bulk_out, 2,
+    fill_endpoint_context(input_context(dev, dci_out + 1), &dev->bulk_out, XHCI_EP_TYPE_BULK_OUT,
                           dev->bulk_out_mps, 0, dev->bulk_out_mps, 0);
     xhci_clflush_range(dev->input_ctx.virt, PAGE_SIZE);
     xhci_clflush_range(dev->device_ctx.virt, PAGE_SIZE);
@@ -1757,8 +2035,10 @@ static int configure_hid(struct xhci_device *dev)
     if (total < 9 || total > 512)
         return -1;
     uint8_t config[512];
-    if (control_transfer(dev, 0x80, 6, 0x0200, 0, config, total) < 0 ||
-        find_boot_interface(dev, config, total) < 0)
+    if (control_transfer(dev, 0x80, 6, 0x0200, 0, config, total) < 0)
+        return -1;
+    int n_hid = find_boot_interfaces(dev, config, total);
+    if (n_hid < 1)
         return -1;
     dev->configuration = config[5];
     {
@@ -1768,13 +2048,17 @@ static int configure_hid(struct xhci_device *dev)
         if ((dev->report.phys & 0x3f) != 0)
             printk("xHCI: WARN HID report misalignment phys 0x%lx\n",
                    (unsigned long)dev->report.phys);
+        if (n_hid >= 2 &&
+            (ring_alloc_for(cc, &dev->intr2) < 0 || dma_alloc_for(cc, &dev->report2, 1) < 0))
+            return -1;
     }
 
     memset(dev->input_ctx.virt, 0, PAGE_SIZE);
     uint8_t dci = (uint8_t)(dev->endpoint * 2 + 1);
+    uint8_t dci2 = (n_hid >= 2) ? (uint8_t)(dev->endpoint2 * 2 + 1) : 0;
     uint32_t *control = input_context(dev, 0);
-    control[1] = 1u | (1u << dci);
-    fill_slot_context(dev, dci);
+    control[1] = 1u | (1u << dci) | (dci2 ? (1u << dci2) : 0);
+    fill_slot_context(dev, dci2 > dci ? dci2 : dci);
     /* Interval: hardware-validated polling period. Too small => HC thinks we
        spam and returns Transaction Error. */
     unsigned int interval = xhci_get_interrupt_interval(dev->interval, dev->speed);
@@ -1787,8 +2071,16 @@ static int configure_hid(struct xhci_device *dev)
     if (interval > 15) interval = 15;
     printk("xHCI: HID interval bInterval %u speed %u -> xHCI interval %u (period %u us)\n",
            dev->interval, dev->speed, interval, (1u << interval) * 125);
-    fill_endpoint_context(input_context(dev, dci + 1), &dev->intr, 7,
+    fill_endpoint_context(input_context(dev, dci + 1), &dev->intr, XHCI_EP_TYPE_INTR_IN,
                           dev->max_packet, (uint8_t)interval, dev->max_packet, 0);
+    if (dci2) {
+        unsigned int interval2 = xhci_get_interrupt_interval(dev->interval2, dev->speed);
+        if (interval2 == 0)
+            interval2 = (dev->speed <= 2) ? 6 : 3;
+        if (interval2 > 15) interval2 = 15;
+        fill_endpoint_context(input_context(dev, dci2 + 1), &dev->intr2, XHCI_EP_TYPE_INTR_IN,
+                              dev->max_packet2, (uint8_t)interval2, dev->max_packet2, 0);
+    }
     xhci_clflush_range(dev->input_ctx.virt, PAGE_SIZE);
     xhci_clflush_range(dev->device_ctx.virt, PAGE_SIZE);
     barrier();
@@ -1797,39 +2089,132 @@ static int configure_hid(struct xhci_device *dev)
         return -1;
     if (control_transfer(dev, 0x00, 9, dev->configuration, 0, 0, 0) < 0)
         return -1;
+    /* SET_PROTOCOL with wValue=0 selects boot protocol, per interface. */
     if (control_transfer(dev, 0x21, 11, 0, dev->interface, 0, 0) < 0)
         return -1;
+    if (dci2 && control_transfer(dev, 0x21, 11, 0, dev->interface2, 0, 0) < 0)
+        return -1;
     dev->report_size = dev->protocol == 1 ? 8 : 3;
+    dev->report_size2 = dev->protocol2 == 1 ? 8 : 3;
     dev->dev_type = DEV_TYPE_HID;
     dev->active = 1;
     printk("xHCI: port %u slot %u HID boot %s ep %u mps %u\n",
            dev->port, dev->slot, dev->protocol == 1 ? "keyboard" : "mouse",
            dev->endpoint, dev->max_packet);
+    if (dci2)
+        printk("xHCI: port %u slot %u HID boot %s ep %u mps %u (iface2)\n",
+               dev->port, dev->slot, dev->protocol2 == 1 ? "keyboard" : "mouse",
+               dev->endpoint2, dev->max_packet2);
     return 0;
+}
+
+static void queue_interrupt_ep(struct xhci_device *dev, int second)
+{
+    struct xhci_ring *ring = second ? &dev->intr2 : &dev->intr;
+    struct xhci_dma *report = second ? &dev->report2 : &dev->report;
+    uint16_t report_size = second ? dev->report_size2 : dev->report_size;
+    uint16_t max_packet = second ? dev->max_packet2 : dev->max_packet;
+    uint8_t endpoint = second ? dev->endpoint2 : dev->endpoint;
+    if (dev->dev_type != DEV_TYPE_HID) return;
+    if (second && !dev->protocol2) return;
+    if (report->phys + report_size > 0xFFFFFFFFULL) {
+        printk("xHCI: HID report DMA beyond 32-bit\n");
+        return;
+    }
+    if (report->phys & 0x3) {
+        printk("xHCI: HID report DMA misalignment phys 0x%lx\n",
+               (unsigned long)report->phys);
+        return;
+    }
+    struct xhci_controller *c = dev->ctrl ? dev->ctrl : cur_hc;
+    if (c)
+        xhci_mutex_lock(&c->mutex);
+    memset(report->virt, 0, report_size);
+    /* WB is coherent on x86: no clflush needed. Use max_packet for the TRB
+       length (many mice send 4 bytes even in boot protocol, report_size=3
+       would cause Babble/Data Buffer errors). */
+    /* DIR_IN: interrupt endpoint is IN; QEMU derives direction from the
+       endpoint context, strict HCs use the TRB DIR bit. */
+    uint64_t trb = ring_push(ring, report->phys,
+                             max_packet, TRB_TYPE(1) | TRB_IOC | TRB_DIR_IN);
+    if (second) {
+        dev->pending_trb2 = trb;
+        dev->pending2 = 1;
+    } else {
+        dev->pending_trb = trb;
+        dev->pending = 1;
+    }
+    xhci_dma_wmb();
+    c->doorbell[dev->slot] = (uint32_t)(endpoint * 2 + 1);
+    if (c)
+        xhci_mutex_unlock(&c->mutex);
 }
 
 static void queue_interrupt(struct xhci_device *dev)
 {
-    if (dev->dev_type != DEV_TYPE_HID) return;
-    if (dev->report.phys + dev->report_size > 0xFFFFFFFFULL) {
-        printk("xHCI: HID report DMA beyond 32-bit\n");
-        return;
+    queue_interrupt_ep(dev, 0);
+}
+
+/* Rate-limited HID completion trace (first 5 per device, then every
+   1000th): distinguishes "no completions ever" from "reports arriving but
+   dropped downstream" when debugging input on hardware without serial. */
+static void hid_report_log(struct xhci_device *dev, int second, uint8_t completion, uint32_t residual)
+{
+    uint32_t n = second ? ++dev->hid_reports2 : ++dev->hid_reports;
+    if (n <= 5 || (n % 1000) == 0) {
+        uint8_t *r = (uint8_t *)(second ? dev->report2.virt : dev->report.virt);
     }
-    if (dev->report.phys & 0x3) {
-        printk("xHCI: HID report DMA misalignment phys 0x%lx\n",
-               (unsigned long)dev->report.phys);
-        return;
+}
+
+/* Dispatch one completed HID transfer for endpoint `second` (0=primary,
+   1=secondary composite interface) and re-prime that endpoint. With
+   `defer`, endpoint recovery on error is postponed to xhci_poll: issuing
+   Stop/Reset/SetDeq commands from inside transfer_wait's event loop lets
+   command() consume and discard the BOT completion being waited on. */
+static void hid_complete(struct xhci_device *dev, int second, uint8_t completion,
+                         uint32_t residual, uint8_t slot, int defer)
+{
+    uint8_t proto = second ? dev->protocol2 : dev->protocol;
+    uint16_t rsize = second ? dev->report_size2 : dev->report_size;
+    if (completion == 1 || completion == 13) {
+        /* Residual is relative to the TRB length (max_packet), not
+           report_size: a short mouse report (4 of 17 bytes, resid=13)
+           must still dispatch. cc==1 residual is forced 0 by caller. */
+        uint32_t trb_len = second ? dev->max_packet2 : dev->max_packet;
+        uint32_t length = (completion == 1)
+            ? rsize
+            : (trb_len > residual ? trb_len - residual : 0);
+        uint8_t *report = (uint8_t *)(second ? dev->report2.virt : dev->report.virt);
+        hid_report_log(dev, second, completion, residual);
+        if (proto == 1 && length >= 8)
+            keyboard_hid_boot_report(report[0], &report[2]);
+        else if (proto == 2 && length >= 3)
+            mouse_submit_event((int)(int8_t)report[1],
+                               (int)(int8_t)report[2], report[0] & 7);
+    } else {
+        /* Endpoint may be halted (e.g. Transaction Error exhausting
+           CErr); re-queueing alone would never complete. */
+        printk("xHCI: HID transfer cc=%u (%s) slot %u, resetting endpoint\n",
+               completion, xhci_cc_string(completion), slot);
+        if (defer) {
+            dev->hid_recover_needed[second] = 1;
+            dev->hid_recover_cc[second] = completion;
+            return;
+        }
+        bulk_endpoint_recover(dev, second ? &dev->intr2 : &dev->intr,
+                              second ? dev->endpoint2 : dev->endpoint, 1,
+                              completion == 6);
     }
-    memset(dev->report.virt, 0, dev->report_size);
-    /* WB is coherent on x86: no clflush needed. Use max_packet for the TRB
-       length (many mice send 4 bytes even in boot protocol, report_size=3
-       would cause Babble/Data Buffer errors). */
-    dev->pending_trb = ring_push(&dev->intr, dev->report.phys,
-                                 dev->max_packet, TRB_TYPE(1) | TRB_IOC);
-    dev->pending = 1;
-    xhci_dma_wmb();
-    struct xhci_controller *c = dev->ctrl ? dev->ctrl : cur_hc;
-    c->doorbell[dev->slot] = (uint32_t)(dev->endpoint * 2 + 1);
+    queue_interrupt_ep(dev, second);
+}
+
+static int hid_match_second(struct xhci_device *dev, uint64_t pointer)
+{
+    if (dev->pending && dev->pending_trb == pointer)
+        return 0;
+    if (dev->protocol2 && dev->pending2 && dev->pending_trb2 == pointer)
+        return 1;
+    return -1;
 }
 
 static void handle_transfer_event(struct xhci_controller *c, volatile struct xhci_trb *event)
@@ -1843,21 +2228,13 @@ static void handle_transfer_event(struct xhci_controller *c, volatile struct xhc
                         0 : (event->status & 0xffffffu);
     for (uint8_t i = 0; i < c->max_ports; i++) {
         struct xhci_device *dev = &c->devices[i];
-        if (!dev->active || dev->dev_type != DEV_TYPE_HID || !dev->pending || dev->slot != slot ||
-            dev->pending_trb != pointer)
+        if (!dev->active || dev->dev_type != DEV_TYPE_HID || dev->slot != slot)
             continue;
-        dev->pending = 0;
-        if (completion == 1 || completion == 13) {
-            uint32_t length = residual < dev->report_size ?
-                              dev->report_size - residual : 0;
-            uint8_t *report = (uint8_t *)dev->report.virt;
-            if (dev->protocol == 1 && length >= 8)
-                keyboard_hid_boot_report(report[0], &report[2]);
-            else if (dev->protocol == 2 && length >= 3)
-                mouse_submit_event((int)(int8_t)report[1],
-                                   (int)(int8_t)report[2], report[0] & 7);
-        }
-        queue_interrupt(dev);
+        int second = hid_match_second(dev, pointer);
+        if (second < 0)
+            continue;
+        if (second) dev->pending2 = 0; else dev->pending = 0;
+        hid_complete(dev, second, completion, residual, slot, 0);
         return;
     }
 }
@@ -1874,21 +2251,13 @@ static void handle_hid_event_inline(volatile struct xhci_trb *event)
         struct xhci_controller *c = &hcs[ci];
         for (uint8_t i = 0; i < c->max_ports; i++) {
             struct xhci_device *dev = &c->devices[i];
-            if (!dev->active || dev->dev_type != DEV_TYPE_HID || !dev->pending ||
-                dev->slot != slot || dev->pending_trb != pointer)
+            if (!dev->active || dev->dev_type != DEV_TYPE_HID || dev->slot != slot)
                 continue;
-            dev->pending = 0;
-            if (completion == 1 || completion == 13) {
-                uint32_t length = residual < dev->report_size ?
-                                  dev->report_size - residual : 0;
-                uint8_t *report = (uint8_t *)dev->report.virt;
-                if (dev->protocol == 1 && length >= 8)
-                    keyboard_hid_boot_report(report[0], &report[2]);
-                else if (dev->protocol == 2 && length >= 3)
-                    mouse_submit_event((int)(int8_t)report[1],
-                                       (int)(int8_t)report[2], report[0] & 7);
-            }
-            queue_interrupt(dev);
+            int second = hid_match_second(dev, pointer);
+            if (second < 0)
+                continue;
+            if (second) dev->pending2 = 0; else dev->pending = 0;
+            hid_complete(dev, second, completion, residual, slot, 1);
             return;
         }
     }
@@ -1902,6 +2271,12 @@ void xhci_poll(void)
         struct xhci_controller *c = &hcs[ci];
         if (!c->ready) continue;
         cur_hc = c;
+        /* Hold the controller mutex for the whole drain pass so the poller
+           can never claim a completion a transfer_wait is waiting for
+           (lock order is BOT device -> controller everywhere; enumeration
+           below is done unlocked for exactly that reason). */
+        xhci_mutex_lock(&c->mutex);
+        uint8_t enum_port = 0;
         int had_event = 0;
         for (;;) {
             volatile struct xhci_trb *event = event_current(c);
@@ -1911,15 +2286,13 @@ void xhci_poll(void)
             uint32_t type = (event->control >> 10) & 0x3f;
             if (type == 32)
                 handle_transfer_event(c, event);
-            else if (type == 34) {
-                /* Port Status Change - the slot field holds the port number.
-                   Try to enumerate a newly connected device (hotplug). */
+            else if (type == 34 && !enum_port) {
+                /* Port Status Change - the slot field holds the port
+                   number. Enumerated after unlocking, below. */
                 uint8_t port = (uint8_t)(event->control >> 24);
                 if (port >= 1 && port <= c->max_ports &&
-                    !c->devices[port - 1].active) {
-                    printk("xHCI: port status change on port %u, enumerating\n", port);
-                    xhci_enumerate_port(c, port);
-                }
+                    !c->devices[port - 1].active)
+                    enum_port = port;
             }
             event_advance(c);
         }
@@ -1927,9 +2300,35 @@ void xhci_poll(void)
             xhci_ack_irq(c);
             c->irq_pending = 0;
         }
-        for (uint8_t i = 0; i < c->max_ports; i++)
-            if (c->devices[i].active && c->devices[i].dev_type == DEV_TYPE_HID && !c->devices[i].pending)
-                queue_interrupt(&c->devices[i]);
+        /* Deferred HID endpoint recovery (flagged from inline contexts). */
+        for (uint8_t i = 0; i < c->max_ports; i++) {
+            struct xhci_device *d = &c->devices[i];
+            if (!d->active || d->dev_type != DEV_TYPE_HID)
+                continue;
+            for (int ep = 0; ep < 2; ep++) {
+                if (!d->hid_recover_needed[ep])
+                    continue;
+                d->hid_recover_needed[ep] = 0;
+                bulk_endpoint_recover(d, ep ? &d->intr2 : &d->intr,
+                                      ep ? d->endpoint2 : d->endpoint, 1,
+                                      d->hid_recover_cc[ep] == 6);
+                queue_interrupt_ep(d, ep);
+            }
+        }
+        for (uint8_t i = 0; i < c->max_ports; i++) {
+            struct xhci_device *d = &c->devices[i];
+            if (!d->active || d->dev_type != DEV_TYPE_HID)
+                continue;
+            if (!d->pending)
+                queue_interrupt_ep(d, 0);
+            if (d->protocol2 && !d->pending2)
+                queue_interrupt_ep(d, 1);
+        }
+        xhci_mutex_unlock(&c->mutex);
+        if (enum_port) {
+            printk("xHCI: port status change on port %u, enumerating\n", enum_port);
+            xhci_enumerate_port(c, enum_port);
+        }
     }
     cur_hc = NULL;
 }
@@ -2121,6 +2520,11 @@ static int xhci_enumerate_port(struct xhci_controller *c, uint8_t port)
     int is_hid = 0, is_msc = 0, is_hub = 0;
     if (control_transfer(dev, 0x80, 6, 0x0100, 0, dev_desc_try, 18) == 0 &&
         control_transfer(dev, 0x80, 6, 0x0200, 0, cfg_head_try, 9) == 0) {
+        printk("xHCI: port %u dev vid=%04x pid=%04x cls=%u sub=%u proto=%u\n",
+               port,
+               (unsigned)(dev_desc_try[8] | (dev_desc_try[9] << 8)),
+               (unsigned)(dev_desc_try[10] | (dev_desc_try[11] << 8)),
+               dev_desc_try[4], dev_desc_try[5], dev_desc_try[6]);
         uint16_t tot = cfg_head_try[2] | ((uint16_t)cfg_head_try[3] << 8);
         if (tot >= 9 && tot <= 512) {
             uint8_t cfg_try[512];
@@ -2128,6 +2532,8 @@ static int xhci_enumerate_port(struct xhci_controller *c, uint8_t port)
                 for (uint16_t off = 0; off + 9 <= tot && cfg_try[off] >= 2; off += cfg_try[off]) {
                     if (cfg_try[off+1] != 4 || cfg_try[off] < 9) continue;
                     uint8_t cls = cfg_try[off+5], sub = cfg_try[off+6], proto = cfg_try[off+7];
+                    printk("xHCI: port %u iface %u cls=%u sub=%u proto=%u eps=%u\n",
+                           port, cfg_try[off+2], cls, sub, proto, cfg_try[off+4]);
                     if (cls == 3 && sub == 1 && (proto == 1 || proto == 2)) is_hid = 1;
                     if (cls == 8 && sub == 6 && proto == 0x50) is_msc = 1;
                     if (cls == 9) is_hub = 1;
@@ -2136,7 +2542,7 @@ static int xhci_enumerate_port(struct xhci_controller *c, uint8_t port)
         }
     }
     if (is_hid && !is_msc) {
-        if (configure_hid(dev) == 0) { queue_interrupt(dev); return 0; }
+        if (configure_hid(dev) == 0) { queue_interrupt(dev); queue_interrupt_ep(dev, 1); return 0; }
         printk("xHCI: controller port %u HID configure failed\n", port);
     } else if (is_msc) {
         if (configure_msc(dev) == 0) return 0;
@@ -2160,9 +2566,17 @@ int xhci_probe(struct pci_device *pdev)
     uint64_t bar = pci_bar_addr(pdev, 0);
     if (!bar || (pdev->bar[0] & 1))
         return -1;
+    /* Dedup by physical BAR: two PCI functions may expose the same HC
+       (e.g. AMD 1022:1639 funcs 3+4 at one BAR). Comparing mapped VAs
+       never matches; the duplicate probe then resets the HC under the
+       first controller's device contexts. bar_phys is recorded only
+       after a successful start, so a failed probe may be retried. */
     for (int i = 0; i < n_hcs; i++) {
-        if (hcs[i].mmio && hcs[i].mmio == (volatile uint8_t *)(uintptr_t)bar)
+        if (hcs[i].bar_phys && hcs[i].bar_phys == bar) {
+            printk("xHCI: skipping duplicate function for BAR 0x%lx (same HC)\n",
+                   (unsigned long)bar);
             return -1;
+        }
     }
     cur_hc = &hcs[n_hcs];
     memset(cur_hc, 0, sizeof(*cur_hc));
@@ -2180,6 +2594,7 @@ int xhci_probe(struct pci_device *pdev)
         return -1;
     }
     cur_hc->ready = 1;
+    cur_hc->bar_phys = bar;
     /* Try to enable interrupt mode (polling remains fallback). */
     (void)xhci_setup_irq(cur_hc, pdev);
     printk("xHCI: controller %d at bar 0x%lx slots=%u ports=%u irq %s (vector 0x%x gsi %u)\n",

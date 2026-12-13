@@ -89,7 +89,6 @@ static long input_write(struct device *d, uint64_t off, const void *buf,
     uint32_t v = *(const volatile uint32_t *)buf;
     int was = g_grabbed;
     g_grabbed = (v != 0);
-    printk("INPUT: gui %s\n", g_grabbed ? "grab" : "release");
     if (was && !g_grabbed)
     {
         /* Hand a clean text console back: the desktop's pixels are still in

@@ -396,8 +396,7 @@ struct thread *sched_spawn_user_in(struct mmu_root *mmu, void *rip, void *user_r
         ready_head = t;
     }
 
-    klog("Sched: spawned user thread '%s' pid=%d rsp=0x%lx\n", t->name, t->pid, t->rsp);
-    return t;
+    klog("Sched: spawned user thread '%s' pid=%d rsp=0x%lx\n", t->name, t->pid, t->rsp);    return t;
 }
 
 int sched_set_current_image(struct mmu_root *mmu, void *rip, void *user_rsp,
@@ -474,10 +473,23 @@ void sched_yield(void)
     if (next->state != THREAD_READY)
         next = &idle_thread;
 
+    /* Self-switch: no other ready thread. Switching to ourselves would load
+       rsp from current->rsp, which for the idle thread is still the initial
+       0 until its first switch-out saves it — crashing into a double fault
+       (observed when the timer first preempts during early boot). */
+    if (next == old || next->rsp == 0) {
+        old->quantum = THREAD_QUANTUM;
+        return;
+    }
+
     current = next;
     current->state = THREAD_RUNNING;
     current->quantum = THREAD_QUANTUM;
 
+    /* CR3 must follow the thread switch even on the yield path (timer
+       preemption lands here): without this, a user thread first scheduled
+       via yield runs on the previous thread's address space and faults on
+       its first instruction fetch. suspend/exit paths already switch. */
     vmm_switch(current->mmu);
     /* Save the outgoing thread's FPU/SSE state, then make the new
        context start from the new thread's saved state. */
@@ -673,6 +685,22 @@ void sched_suspend(void)
 
     if (next->state != THREAD_READY)
         next = &idle_thread;
+
+    /* No other runnable thread: next is ourselves or the never-started idle
+       thread (its saved rsp is still 0 — switching to it loads RSP=0 and
+       double-faults, as seen from xhci_mdelay during BIOS handoff before
+       any other thread was ready). Stay runnable and idle in place until
+       our sleep deadline passes; halting still wakes on every IRQ. */
+    if (next == old || next->rsp == 0) {
+        while (old->sleep_deadline_ns != 0 &&
+               clock_mono_ns() < old->sleep_deadline_ns)
+            hal_cpu_halt();
+        if (old->sleep_deadline_ns != 0 &&
+            clock_mono_ns() >= old->sleep_deadline_ns)
+            old->sleep_deadline_ns = 0;
+        old->state = THREAD_RUNNING;
+        return;
+    }
 
     old->state = THREAD_BLOCKED;
 

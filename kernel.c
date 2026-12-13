@@ -57,9 +57,7 @@ static void exec_init_from_disk(void)
         return;
     }
     printk("Init: loaded %lu bytes from /bin/init\n", size);
-    exec_user_program(buf, size, "init");
-    kfree(buf);
-}
+    exec_user_program(buf, size, "init");    kfree(buf);}
 
 /* Respawn the userspace init process after it has exited. */
 void kernel_respawn_init(void)
@@ -184,6 +182,16 @@ void kmain(struct axboot_info *info)
     mouse_init();
     splash_set_progress(430);
 
+    /* Enable IRQs and calibrate the APIC tick rate here, before sched_init
+       spawns threads: the calibration busy-waits on PIT windows and must
+       run unpreempted (with threads live it can starve and hang boot right
+       after the "APIC: tick" marker). The timer handler is NULL-safe before
+       sched_init (sched_tick and signal delivery guard current==NULL), and
+       no user thread exists yet to be interrupted. */
+    printk("APIC: tick");
+    hal_cpu_irq_enable();
+    apic_calibrate_post_irq();
+
     sched_init();
 
     syscall_init();
@@ -225,6 +233,8 @@ void kmain(struct axboot_info *info)
             for (int i = 0; i < 16; i++) {
                 struct block_dev *bd = xhci_get_block_dev(i);
                 if (!bd) break;
+                if (axfs2_mount_block(bd, 1, "/") == 0)
+                    break;
                 if (axiomefs_mount_block(bd, 1, "/") == 0)
                     break;
             }
@@ -239,20 +249,13 @@ void kmain(struct axboot_info *info)
     uint64_t sys_ret = syscall_dispatch(SYS_PRINT, (uint64_t)"hello from syscall dispatch", 0, 0, 0, 0, 0);
     printk("Syscall dispatch returned: %lu\n", sys_ret);
 
-    exec_init_from_disk();
-    splash_set_progress(950);
-
-    /* Hand over a clean screen before IRQs are enabled, so the shell cannot
+    exec_init_from_disk();    splash_set_progress(950);
+    /* Hand over a clean screen before the main loop, so the shell cannot
        paint its first output on top of a splash that is about to be cleared. */
     splash_hide();
-
     uint64_t yield_count = 0;
-    printk("APIC: tick");
-    hal_cpu_irq_enable();
-
-    /* Post-IRQ calibration: count timer ISR firings over a PIT busy-wait.
-       This must run after IRQs are enabled and the periodic timer is firing. */
-    apic_calibrate_post_irq();
+    /* IRQs were enabled and the APIC tick rate calibrated much earlier
+       (before sched_init); see the call site after mouse_init(). */
 
     /* Determine boot epoch:
        1. Try EFI runtime services GetTime() — precise UTC from firmware RTC.
@@ -296,12 +299,8 @@ void kmain(struct axboot_info *info)
         }
     }
     clock_init(boot_unix, tz_offset);
-
     klog_flush();
-
-    sched_yield();
-
-    while (1)
+    sched_yield();    while (1)
     {
         softirq_poll();
         netdev_poll_all();

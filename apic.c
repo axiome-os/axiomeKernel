@@ -99,13 +99,27 @@ void apic_calibrate_post_irq(void)
     uint64_t t0 = timer_ticks;
 
     for (int i = 0; i < CAL_WINDOWS; i++) {
-        /* Mode 0 (one-shot), lsb+msb: writing the count starts the gate.
-           Reloading after a window restarts it (OUT drops then retriggers). */
+        /* Mode 0 (one-shot), lsb+msb. Toggle the gate low, program the
+           count, then raise the gate to start counting — same pattern as
+           the early calibration and clock.c. Programming a fresh count
+           while the gate simply stays high does not reliably restart the
+           channel (OUT never falls/rises again), which hung boot right
+           after "APIC: tick" on both QEMU and real hardware. */
+        uint8_t ctl = inb(PIT_CTL);
+        outb(PIT_CTL, (uint8_t)(ctl & 0xFC));        /* gate low, speaker off */
         outb(PIT_CMD, 0xB0);
         outb(PIT_CH2_DATA, (uint8_t)(cal_count & 0xFF));
         outb(PIT_CH2_DATA, (uint8_t)(cal_count >> 8));
-        while (!(inb(PIT_CTL) & 0x20))
+        outb(PIT_CTL, (uint8_t)((ctl & 0xFC) | 0x01)); /* gate high: counting starts */
+        /* Bounded poll: PIT ch2 OUT not rising (firmware/hardware state)
+           must not hang boot here; fall through with whatever ticks were
+           counted (the ticks==0 guard below handles the degenerate case). */
+        uint32_t guard = 0;
+        while (!(inb(PIT_CTL) & 0x20) && ++guard < 5000000u)
             hal_cpu_pause();
+        outb(PIT_CTL, ctl);
+        if (guard >= 5000000u)
+            break;
     }
 
     uint64_t t1 = timer_ticks;
@@ -149,8 +163,11 @@ static void apic_calibrate(void)
     apic_write(APIC_OFFSET_LVT_TIMER, 0x20 | APIC_LVT_MASKED | APIC_LVT_ONESHOT);
     apic_write(APIC_OFFSET_TIMER_INIT, 0xFFFFFFFFU);
 
-    /* Wait for PIT OUT to go high (bit 5 of port 0x61). */
-    while ((inb(PIT_CTL) & 0x20) == 0)
+    /* Wait for PIT OUT to go high (bit 5 of port 0x61), bounded so a
+       silent PIT cannot hang early boot; elapsed reads as a short window
+       and the zero-check below applies the fallback rate. */
+    uint32_t pit_guard = 0;
+    while ((inb(PIT_CTL) & 0x20) == 0 && ++pit_guard < 5000000u)
         ;
 
     uint32_t remain  = apic_read(APIC_OFFSET_TIMER_CUR);

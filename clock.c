@@ -37,8 +37,16 @@ static uint64_t pit_window_tsc(uint16_t count)
     hal_port_out8(0x42, (uint8_t)(count >> 8));
     uint64_t t0 = rdtsc();
     hal_port_out8(0x61, (uint8_t)((ctl & 0xFC) | 1));    /* gate high: counting starts */
-    while (!(hal_port_in8(0x61) & 0x20))
+    /* Bounded: if PIT ch2 OUT never rises on this hardware, return 0 so
+       calibration fails cleanly and the APIC-tick clock fallback is used
+       instead of hanging boot. */
+    uint32_t guard = 0;
+    while (!(hal_port_in8(0x61) & 0x20) && ++guard < 5000000u)
         hal_cpu_pause();
+    if (guard >= 5000000u) {
+        hal_port_out8(0x61, ctl);
+        return 0;
+    }
     uint64_t t1 = rdtsc();
     hal_port_out8(0x61, ctl);
     return t1 - t0;
