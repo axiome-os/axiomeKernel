@@ -1,6 +1,7 @@
 #ifndef AXIOME_ACPI_H
 #define AXIOME_ACPI_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 struct acpi_rsdp {
@@ -43,9 +44,24 @@ struct acpi_generic_address {
     uint64_t address;
 } __attribute__((packed));
 
+/* Generic Address Structure space IDs. PM1_CNT blocks are normally
+   SystemIO, but modern firmware may describe them (and RESET_REG) in
+   SystemMemory instead: the space_id selects the accessor, a bare
+   port-number cast would be wrong there. */
+#define ACPI_GAS_SYSTEM_MEMORY  0
+#define ACPI_GAS_SYSTEM_IO      1
+#define ACPI_GAS_PCI_CONFIG     2
+
+/* FADT flags (offset 112) bits that gate the optional fields below. */
+#define ACPI_FADT_RESET_REG_SUP    (1u << 10)
+#define ACPI_FADT_HW_REDUCED_ACPI  (1u << 20)
+
 /* FACP fields used for power control. Packed so the pm1_* and reset_reg
-   members land on the offsets ACPI mandates (pm1a_cnt_blk = 64,
-   pm1b_cnt_blk = 68, reset_reg = 116). */
+   members land on the offsets ACPI mandates (dsdt = 40, pm1a_cnt_blk = 64,
+   pm1b_cnt_blk = 68, reset_reg = 116, x_dsdt = 140, x_pm1a_cnt_blk = 172).
+   The x_* GAS fields only exist in ACPI 2.0+ tables (FADT length >= 148);
+   callers must bounds-check offsetof(field) + sizeof(field) against
+   header.length before touching them, exactly like the legacy fields. */
 struct acpi_fadt {
     struct acpi_sdt_header header;
     uint32_t firmware_ctrl;
@@ -88,7 +104,37 @@ struct acpi_fadt {
     uint32_t flags;
     struct acpi_generic_address reset_reg;
     uint8_t  reset_value;
+    /* Offset 129: ACPI 2.0+ calls these arm_boot_arch (2 bytes) +
+       fadt_minor_version (1 byte); older revisions reserved the same
+       3 bytes, so the x_* offsets below are identical either way. */
+    uint16_t arm_boot_arch;
+    uint8_t  fadt_minor_version;
+    uint64_t x_firmware_ctrl;                          /* offset 132 */
+    uint64_t x_dsdt;                                   /* offset 140 */
+    struct acpi_generic_address x_pm1a_evt_blk;        /* offset 148 */
+    struct acpi_generic_address x_pm1b_evt_blk;        /* offset 160 */
+    struct acpi_generic_address x_pm1a_cnt_blk;        /* offset 172 */
+    struct acpi_generic_address x_pm1b_cnt_blk;        /* offset 184 */
+    struct acpi_generic_address x_pm2_cnt_blk;         /* offset 196 */
+    struct acpi_generic_address x_pm_tmr_blk;          /* offset 208 */
+    struct acpi_generic_address x_gpe0_blk;            /* offset 220 */
+    struct acpi_generic_address x_gpe1_blk;            /* offset 232 */
+    struct acpi_generic_address sleep_control_reg;     /* offset 244 */
+    struct acpi_generic_address sleep_status_reg;      /* offset 256 */
+    uint64_t hypervisor_vendor_identity;               /* offset 268 */
 } __attribute__((packed));
+
+/* Spec-mandated FADT offsets the power-off path depends on. */
+_Static_assert(offsetof(struct acpi_fadt, dsdt) == 40, "FADT dsdt offset");
+_Static_assert(offsetof(struct acpi_fadt, pm1a_cnt_blk) == 64, "FADT pm1a_cnt_blk offset");
+_Static_assert(offsetof(struct acpi_fadt, pm1b_cnt_blk) == 68, "FADT pm1b_cnt_blk offset");
+_Static_assert(offsetof(struct acpi_fadt, flags) == 112, "FADT flags offset");
+_Static_assert(offsetof(struct acpi_fadt, reset_reg) == 116, "FADT reset_reg offset");
+_Static_assert(offsetof(struct acpi_fadt, x_dsdt) == 140, "FADT x_dsdt offset");
+_Static_assert(offsetof(struct acpi_fadt, x_pm1a_cnt_blk) == 172, "FADT x_pm1a_cnt_blk offset");
+_Static_assert(offsetof(struct acpi_fadt, x_pm1b_cnt_blk) == 184, "FADT x_pm1b_cnt_blk offset");
+_Static_assert(offsetof(struct acpi_fadt, sleep_control_reg) == 244,
+               "FADT sleep_control_reg offset");
 
 #define MADT_TYPE_LOCAL_APIC      0
 #define MADT_TYPE_IO_APIC         1
