@@ -219,6 +219,7 @@ void kmain(struct axboot_info *info)
        forwards dirty rects with TRANSFER+FLUSH. */
     gfx_init();
     printk("gfx: active='%s'\n", gfx_active_name());
+    fb_start_flush_thread();
     splash_set_progress(580);
 
     /* Network stack init: mbuf pool, loopback, protocol handlers.

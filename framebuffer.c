@@ -7,6 +7,8 @@
 #include <string.h>
 
 #include "gfx/manager.h"
+#include "sched.h"
+#include "spinlock.h"
 
 static struct {
     volatile uint8_t *addr;
@@ -278,7 +280,7 @@ static void shift_rows_up(void)
     mark_dirty(0, 0, fb.width, fb.height);
 }
 
-void fb_flush(void)
+static void fb_flush_body(void)
 {
     if (!fb.present || !fb.back_buffer || !fb.dirty)
         return;
@@ -367,6 +369,81 @@ void fb_flush(void)
 
     fb.dirty = 0;
     fb.dirty_w = 0;
+}
+
+/* Serializes the actual copies/submits (trylock: a re-entrant call
+   from printk on the same CPU simply returns - the outer flush covers
+   the dirty state). */
+static spinlock_t s_fb_lock = SPINLOCK_INIT;
+
+static void fb_flush_locked(void)
+{
+    if (!spin_trylock(&s_fb_lock))
+        return;
+    fb_flush_body();
+    spin_unlock(&s_fb_lock);
+}
+
+/* ---- flush thread ----
+   fb_flush() from arbitrary contexts (main loop, printk, syscalls)
+   just signals the dedicated thread, which performs the potentially
+   slow GOP copy + VirGL present without stalling the caller (the main
+   loop's netdev polling used to wait behind fence waits). Before the
+   thread is spawned (early boot splash) flushes stay synchronous. */
+static spinlock_t s_fb_state_lock = SPINLOCK_INIT;
+static struct thread *s_flush_thread;
+static volatile int s_flush_wanted;
+
+void fb_flush(void)
+{
+    struct thread *ft;
+    int signal = 0;
+    unsigned long flags = spin_lock_irq(&s_fb_state_lock);
+    ft = s_flush_thread;
+    if (ft && ft != sched_current() && !s_flush_wanted)
+    {
+        s_flush_wanted = 1;
+        signal = 1;
+    }
+    spin_unlock_irq(&s_fb_state_lock, flags);
+    if (!ft || ft == sched_current())
+    {
+        fb_flush_locked();
+        return;
+    }
+    if (signal)
+        sched_wake(ft);
+}
+
+static void fb_flush_main(void *arg)
+{
+    (void)arg;
+    for (;;)
+    {
+        unsigned long flags = spin_lock_irq(&s_fb_state_lock);
+        if (!s_flush_wanted)
+        {
+            sched_prepare_block();
+            spin_unlock_irq(&s_fb_state_lock, flags);
+            sched_suspend_preblocked();
+            continue;
+        }
+        s_flush_wanted = 0;
+        spin_unlock_irq(&s_fb_state_lock, flags);
+        fb_flush_locked();
+    }
+}
+
+void fb_start_flush_thread(void)
+{
+    if (s_flush_thread)
+        return;
+    struct thread *t = sched_spawn(fb_flush_main, 0, "fbflush");
+    if (!t)
+        return;
+    unsigned long flags = spin_lock_irq(&s_fb_state_lock);
+    s_flush_thread = t;
+    spin_unlock_irq(&s_fb_state_lock, flags);
 }
 
 void fb_putchar(char c)

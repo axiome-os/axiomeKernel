@@ -5,6 +5,7 @@
 #include "printk.h"
 #include "string.h"
 #include <stddef.h>
+#include "cpu.h"
 
 static void pcpy(char *dst, const char *src, size_t max)
 {
@@ -35,7 +36,8 @@ enum {
     PROC_PID,
     PROC_STATUS,
     PROC_CMDLINE,
-    PROC_MEMINFO
+    PROC_MEMINFO,
+    PROC_SMP
 };
 
 struct proc_node {
@@ -83,6 +85,8 @@ static size_t proc_render(struct proc_node *pn, char *buf, size_t cap)
         pnum(buf, &pos, t->pid);
         pmem(buf, &pos, "\nPPid:\t");
         pnum(buf, &pos, t->parent_pid);
+        pmem(buf, &pos, "\nCpu:\t");
+        pnum(buf, &pos, t->cpu_id);
         pmem(buf, &pos, "\nState:\t");
         buf[pos++] = proc_state_char(t->state);
         pmem(buf, &pos, " (");
@@ -99,6 +103,60 @@ static size_t proc_render(struct proc_node *pn, char *buf, size_t cap)
         for (int i = 0; t->name[i] && pos < cap - 1; i++)
             buf[pos++] = t->name[i];
         buf[pos++] = 0;
+    }
+    else if (pn->kind == PROC_SMP)
+    {
+        static const char *state_names[] = {
+            "offline", "starting", "online", "stopping", "failed"
+        };
+        pmem(buf, &pos, "cpus: ");
+        pnum(buf, &pos, cpu_online_count());
+        pmem(buf, &pos, " online of ");
+        pnum(buf, &pos, cpu_count());
+        pmem(buf, &pos, "\n");
+        for (uint32_t i = 0; i < cpu_count(); i++)
+        {
+            if (pos + 160 > cap)
+                break;
+            struct cpu *c = &g_cpus[i];
+            struct thread *cur = c->current;
+            pmem(buf, &pos, "cpu");
+            pnum(buf, &pos, (long)i);
+            pmem(buf, &pos, " apic=");
+            pnum(buf, &pos, c->apic_id);
+            pmem(buf, &pos, " core=");
+            pnum(buf, &pos, c->phys_core_id);
+            pmem(buf, &pos, " pkg=");
+            pnum(buf, &pos, c->package_id);
+            pmem(buf, &pos, " state=");
+            pmem(buf, &pos, (c->state < 5) ? state_names[c->state] : "?");
+            pmem(buf, &pos, " cur=");
+            if (cur)
+            {
+                for (int k = 0; cur->name[k] && pos < cap - 1; k++)
+                    buf[pos++] = cur->name[k];
+                pmem(buf, &pos, "(");
+                pnum(buf, &pos, cur->pid);
+                pmem(buf, &pos, ")");
+            }
+            else
+            {
+                pmem(buf, &pos, "-");
+            }
+            pmem(buf, &pos, " run=");
+            pnum(buf, &pos, sched_runnable_on(i));
+            pmem(buf, &pos, " ticks=");
+            pnum(buf, &pos, (long)c->ticks);
+            pmem(buf, &pos, " ctxsw=");
+            pnum(buf, &pos, (long)c->context_switches);
+            pmem(buf, &pos, " migr=");
+            pnum(buf, &pos, (long)c->migrations);
+            pmem(buf, &pos, " ipi_r=");
+            pnum(buf, &pos, (long)c->stats_ipi_resched);
+            pmem(buf, &pos, " ipi_c=");
+            pnum(buf, &pos, (long)c->stats_ipi_call);
+            pmem(buf, &pos, "\n");
+        }
     }
     else if (pn->kind == PROC_MEMINFO)
     {
@@ -169,6 +227,13 @@ static struct vnode *proc_lookup(struct vfs_super *sb, struct vnode *dir,
                 dir = n;
                 base = (struct proc_node *)n->priv;
             }
+            else if (strcmp(comp, "smp") == 0)
+            {
+                struct vnode *n = proc_new(PROC_SMP, 0, comp);
+                if (!n) return 0;
+                n->sb = sb;
+                return n;
+            }
             else if (strcmp(comp, "meminfo") == 0)
             {
                 struct vnode *n = proc_new(PROC_MEMINFO, 0, comp);
@@ -228,7 +293,7 @@ static size_t proc_read(struct vfs_super *sb, struct vnode *n, size_t off,
     if (!n || n->type != VFS_FILE || !n->priv)
         return 0;
     struct proc_node *pn = (struct proc_node *)n->priv;
-    char tmp[512];
+    char tmp[4096];
     size_t total = proc_render(pn, tmp, sizeof(tmp));
     n->size = total;
     if (off >= total)
@@ -292,6 +357,12 @@ static int proc_list(struct vfs_super *sb, struct vnode *dir,
         {
             ents[count].type = DT_FILE;
             pcpy(ents[count].name, "meminfo", MAX_NAME);
+        }
+        count++;
+        if (count < max)
+        {
+            ents[count].type = DT_FILE;
+            pcpy(ents[count].name, "smp", MAX_NAME);
         }
         count++;
     }

@@ -50,6 +50,10 @@ void mmu_free_root(struct mmu_root *root);
 /* Return a frame to the PMM only after every online CPU has acked a TLB
    shootdown generation at or past the unmap (quarantine, see mmu.c). */
 void mmu_free_frame_deferred(uint64_t phys);
+/* Batched deferred free of arbitrary frames with one shootdown whose
+   ack mask covers the CPUs running `root` (NULL = kernel root). */
+void mmu_free_frames_deferred_list(struct mmu_root *root, const uint64_t *phys,
+                                   size_t count);
 
 /* Reclaim quarantined frames whose shootdown generation every online
    CPU has acked (retry path for large contiguous allocations). */
@@ -58,6 +62,8 @@ void mmu_tlb_reap(void);
 /* Map/unmap one page. root == NULL means the kernel root. */
 int mmu_map(struct mmu_root *root, uint64_t virt, uint64_t phys, uint32_t flags);
 int mmu_unmap(struct mmu_root *root, uint64_t virt);
+/* Unmap a page range with a single batched shootdown. */
+int mmu_unmap_range(struct mmu_root *root, uint64_t virt, uint64_t npages);
 
 /* Translate a mapped virtual address (page offset preserved). */
 uint64_t mmu_virt_to_phys(struct mmu_root *root, uint64_t virt);

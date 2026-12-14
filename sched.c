@@ -272,6 +272,14 @@ static int rq_runnable_count(struct cpu *cpu)
     return n;
 }
 
+int sched_runnable_on(uint32_t cpu_id)
+{
+    struct cpu *cpu = cpu_by_id(cpu_id);
+    if (!cpu)
+        return 0;
+    return rq_runnable_count(cpu);
+}
+
 /* Pick: highest priority class first; within the class, lowest
    vruntime; rotation order (scan from just after the outgoing thread)
    breaks vruntime ties. Priority 0 is reserved for idle-class work
@@ -549,6 +557,60 @@ static void sched_charge(struct cpu *cpu, struct thread *t)
     t->last_tick = cpu->ticks;
 }
 
+/* ---- Lazy FPU ----
+   CR0.TS is set on every switch to a thread that does not own the
+   live FPU state; the first FPU/SSE instruction then raises #NM,
+   whose handler (isr_handler vector 7) restores that thread's saved
+   area and clears TS. FXSAVE/FXRSTOR themselves are exempt from TS,
+   so the save/restore machinery below works regardless. Invariant:
+   when cpu->fpu_owner == T, live registers hold T's state and
+   T->fpu_area is stale; otherwise T->fpu_area holds T's state. */
+static void fpu_set_ts(int on)
+{
+    uint64_t cr0;
+    __asm__ volatile("mov %%cr0, %0" : "=r"(cr0));
+    if (on)
+        cr0 |= (1ULL << 3);
+    else
+        cr0 &= ~(1ULL << 3);
+    __asm__ volatile("mov %0, %%cr0" : : "r"(cr0) : "memory");
+}
+
+void sched_fpu_ensure(void)
+{
+    struct cpu *cpu = cpu_current();
+    struct thread *cur = cpu->current;
+    if (!cur)
+        return;
+    if (cpu->fpu_owner == cur)
+    {
+        fpu_set_ts(0);
+        return;
+    }
+    fpu_set_ts(0); /* FXSAVE/FXRSTOR may themselves check TS on some CPUs */
+    if (cpu->fpu_owner)
+        save_fpu_state((void *)cpu->fpu_owner->fpu_area);
+    restore_fpu_state((void *)cur->fpu_area);
+    cpu->fpu_owner = cur;
+    fpu_set_ts(0);
+}
+
+void sched_fpu_save_to(void *area)
+{
+    sched_fpu_ensure();
+    save_fpu_state(area);
+}
+
+void sched_fpu_restore_from(const void *area)
+{
+    struct cpu *cpu = cpu_current();
+    struct thread *cur = cpu->current;
+    fpu_set_ts(0);
+    restore_fpu_state(area);
+    cpu->fpu_owner = cur;
+    fpu_set_ts(0);
+}
+
 /* Common switch tail: local IRQs are off, next is already installed as
    cpu->current and marked RUNNING under its runqueue lock. Never
    returns to `old`. */
@@ -564,8 +626,17 @@ static void sched_switch_tail(struct cpu *cpu, struct thread *old,
     }
     cpu->context_switches++;
     vmm_switch(next->mmu);
-    save_fpu_state((void *)old->fpu_area);
-    restore_fpu_state((void *)next->fpu_area);
+    /* Lazy FPU hand-off: retire the previous owner's live state to its
+       area only when the next thread is a different thread, then arm
+       TS so the next thread pays the restore cost only if it actually
+       touches the FPU. */
+    if (cpu->fpu_owner && cpu->fpu_owner != next)
+    {
+        fpu_set_ts(0);
+        save_fpu_state((void *)cpu->fpu_owner->fpu_area);
+        cpu->fpu_owner = 0;
+    }
+    fpu_set_ts(cpu->fpu_owner != next);
     context_switch(&old->rsp, next->rsp, next->kstack_top);
 }
 
@@ -1568,8 +1639,11 @@ void sched_ap_start(struct cpu *cpu)
 
     /* Switch from the AP-entry (boot stack) context into the idle
        thread. The boot context slot is parked forever: once the idle
-       thread yields away, normal switching takes over. */
-    restore_fpu_state((void *)idle->fpu_area);
+       thread yields away, normal switching takes over. Lazy FPU: no
+       owner yet, TS armed - idle's first FPU use (if any) #NM-restores
+       its fresh area. */
+    cpu->fpu_owner = 0;
+    fpu_set_ts(1);
     context_switch(&cpu->boot_rsp, idle->rsp, idle->kstack_top);
 
     for (;;)

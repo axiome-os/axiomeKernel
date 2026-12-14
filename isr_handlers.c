@@ -41,6 +41,13 @@ static const char *exception_names[] = {
 
 void isr_handler(struct isr_frame *frame)
 {
+    if (frame->int_no == 7)
+    {
+        /* #NM: lazy FPU - load current thread's saved state, clear TS,
+           and let iretq re-execute the faulting FPU instruction. */
+        sched_fpu_ensure();
+        return;
+    }
     if (frame->int_no < 32)
     {
         /* Demand-paged user stack growth: handle page faults within the

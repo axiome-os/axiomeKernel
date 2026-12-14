@@ -129,6 +129,13 @@ void sched_reschedule_check(void);
 int sched_set_affinity(struct thread *t, uint64_t mask);
 uint64_t sched_get_affinity(struct thread *t);
 int sched_set_priority(struct thread *t, int priority);
+int sched_runnable_on(uint32_t cpu_id);
+/* Lazy FPU: ensure the current thread's FPU state is loaded in the
+   hardware registers (used by the #NM handler and signal delivery),
+   save live state to an area, restore live state from an area. */
+void sched_fpu_ensure(void);
+void sched_fpu_save_to(void *area);
+void sched_fpu_restore_from(const void *area);
 int sched_get_priority(struct thread *t);
 
 struct thread *sched_child_zombie(int parent_pid, int pid_filter);

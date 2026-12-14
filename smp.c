@@ -8,7 +8,11 @@
 #include "syscall.h"
 #include "sched.h"
 #include "arch/x86_64/mmu.h"
+#include "arch_mmu.h"
 #include "hal/cshim.h"
+#ifndef PAGE_SIZE
+#define PAGE_SIZE 4096
+#endif
 
 extern char trampoline_start;
 extern char trampoline_end;
@@ -22,11 +26,26 @@ extern char tramp_idtr;
 extern char tramp_stack;
 extern char tramp_cpu;
 extern char tramp_entry;
+extern char tramp_lm64;
+extern char tramp_lm64_off;
 extern struct idt_entry idt_table[256];
 
 
-#define TRAMPOLINE_PHYS 0x8000ULL
-#define TRAMPOLINE_VECTOR 0x08
+/* Per-AP trampoline pages: logical CPU i uses page
+   TRAMPOLINE_BASE + i * PAGE_SIZE (SIPI vector = page >> 12), all
+   inside the PMM-reserved low 1 MiB. */
+#define TRAMPOLINE_BASE 0x8000ULL
+
+static uint64_t smp_trampoline_phys(struct cpu *cpu)
+{
+    return TRAMPOLINE_BASE + (uint64_t)cpu->id * PAGE_SIZE;
+}
+
+static uint64_t desc_with_base(uint64_t templ, uint64_t base)
+{
+    return (templ & ~(0xFFULL << 56 | 0xFFFFFFULL << 16)) |
+           ((base & 0xFFFFFFULL) << 16) | ((base >> 24) << 56);
+}
 
 struct gdtr_rec {
     uint16_t limit;
@@ -34,6 +53,7 @@ struct gdtr_rec {
 } __attribute__((packed));
 
 static uint64_t s_tlb_generation;
+static spinlock_t s_tlb_lock = SPINLOCK_INIT; /* serializes publishing */
 static volatile uint64_t s_call_generation;
 static spinlock_t s_call_lock = SPINLOCK_INIT;
 
@@ -78,7 +98,8 @@ static uintptr_t tramp_off(char *sym)
 
 static void smp_prepare_trampoline(struct cpu *cpu)
 {
-    uint8_t *page = (uint8_t *)(uintptr_t)TRAMPOLINE_PHYS;
+    uint64_t page_phys = smp_trampoline_phys(cpu);
+    uint8_t *page = (uint8_t *)(uintptr_t)page_phys;
     size_t blob = (size_t)(&trampoline_end - &trampoline_start);
     struct gdtr_rec *gdtr_temp = (struct gdtr_rec *)(page + tramp_off(&tramp_gdtr_temp));
     struct gdtr_rec *gdtr = (struct gdtr_rec *)(page + tramp_off(&tramp_gdtr));
@@ -94,9 +115,19 @@ static void smp_prepare_trampoline(struct cpu *cpu)
 
     __builtin_memcpy(page, &trampoline_start, blob);
 
-    /* Temp GDT (null + 4 entries) used until the per-CPU GDT loads. */
+    /* Temp GDT (null + 4 entries) used until the per-CPU GDT loads.
+       code32/data32 bases are this AP's page (the 16/32-bit stages are
+       page-relative); code64/data64 keep base 0. */
     gdtr_temp->limit = 5 * 8 - 1;
-    gdtr_temp->base = TRAMPOLINE_PHYS + tramp_off(&tramp_gdt_temp);
+    gdtr_temp->base = page_phys + tramp_off(&tramp_gdt_temp);
+    {
+        uint64_t *gdt = (uint64_t *)(page + tramp_off(&tramp_gdt_temp));
+        gdt[1] = desc_with_base(0x00CF9A000000FFFFULL, page_phys);
+        gdt[2] = desc_with_base(0x00CF92000000FFFFULL, page_phys);
+    }
+    /* Long-mode far-jump offset is a linear address (code64 base 0). */
+    *(uint32_t *)(page + tramp_off(&tramp_lm64_off)) =
+        (uint32_t)(page_phys + tramp_off(&tramp_lm64));
 
     /* CR3 takes the physical root: the kernel tables are shared, so the
        AP runs on identical mappings (identity + higher-half alias). */
@@ -147,16 +178,19 @@ static void smp_test_call(void *arg)
     cpu->stats_ipi_call++;
 }
 
-static void smp_start_ap(struct cpu *cpu)
+/* Prepare one AP (stack, GDT, trampoline page). Returns 0 on success;
+   the INIT/SIPI sends happen for all APs together in smp_init so the
+   per-AP settle delays overlap instead of serializing. */
+static int smp_prepare_ap(struct cpu *cpu)
 {
-    uint64_t stack_frames = 8; /* 32 KiB boot stack, also the idle stack */
+    uint64_t stack_frames = 8; /* 32 KiB boot stack */
     void *stack = pmm_alloc_frames(stack_frames);
 
     if (!stack)
     {
         printk("SMP: cpu%u: no boot stack, skipping\n", cpu->id);
         cpu_update_state(cpu, CPU_FAILED);
-        return;
+        return -1;
     }
     cpu->boot_stack_top = (uint64_t)(uintptr_t)stack + stack_frames * PAGE_SIZE;
     cpu->kstack_top = cpu->boot_stack_top;
@@ -164,22 +198,7 @@ static void smp_start_ap(struct cpu *cpu)
     cpu_gdt_init(cpu);
     cpu_update_state(cpu, CPU_STARTING);
     smp_prepare_trampoline(cpu);
-
-    printk("SMP: cpu%u (apic %u) sending INIT/SIPI\n", cpu->id, cpu->apic_id);
-    apic_send_init(cpu->apic_id);
-    smp_delay_ms(10);
-    apic_send_sipi(cpu->apic_id, TRAMPOLINE_VECTOR);
-    smp_delay_us(200);
-    apic_send_sipi(cpu->apic_id, TRAMPOLINE_VECTOR);
-
-    if (smp_wait_online(cpu, 2000) != 0)
-    {
-        printk("SMP: cpu%u (apic %u) did not come online, continuing without it\n",
-               cpu->id, cpu->apic_id);
-        cpu_update_state(cpu, CPU_FAILED);
-        return;
-    }
-    printk("SMP: cpu%u (apic %u) online\n", cpu->id, cpu->apic_id);
+    return 0;
 }
 
 void smp_init(void)
@@ -192,8 +211,51 @@ void smp_init(void)
         return;
     }
 
+    uint64_t prepared_mask = 0;
     for (uint32_t i = 1; i < n; i++)
-        smp_start_ap(&g_cpus[i]);
+    {
+        if (smp_prepare_ap(&g_cpus[i]) == 0)
+            prepared_mask |= (1ULL << i);
+    }
+
+    /* Parallel bring-up: INIT all, one settle delay, SIPI all (twice,
+       200 us apart), then collect acknowledgements (already-online APs
+       return instantly; a dead AP costs one 2 s wait total, not per AP
+       in sequence). */
+    printk("SMP: starting %u AP(s) in parallel\n", cpu_online_count());
+    for (uint32_t i = 1; i < n; i++)
+    {
+        if (prepared_mask & (1ULL << i))
+            apic_send_init(g_cpus[i].apic_id);
+    }
+    smp_delay_ms(10);
+    for (uint32_t i = 1; i < n; i++)
+    {
+        if (prepared_mask & (1ULL << i))
+            apic_send_sipi(g_cpus[i].apic_id,
+                           (uint8_t)(smp_trampoline_phys(&g_cpus[i]) >> 12));
+    }
+    smp_delay_us(200);
+    for (uint32_t i = 1; i < n; i++)
+    {
+        if (prepared_mask & (1ULL << i))
+            apic_send_sipi(g_cpus[i].apic_id,
+                           (uint8_t)(smp_trampoline_phys(&g_cpus[i]) >> 12));
+    }
+    for (uint32_t i = 1; i < n; i++)
+    {
+        struct cpu *cpu = &g_cpus[i];
+        if (!(prepared_mask & (1ULL << i)))
+            continue;
+        if (smp_wait_online(cpu, 2000) != 0)
+        {
+            printk("SMP: cpu%u (apic %u) did not come online, continuing without it\n",
+                   cpu->id, cpu->apic_id);
+            cpu_update_state(cpu, CPU_FAILED);
+            continue;
+        }
+        printk("SMP: cpu%u (apic %u) online\n", cpu->id, cpu->apic_id);
+    }
 
     /* Phase-2 acceptance check: a synchronous call-function IPI to every
        AP that came online must execute exactly once per AP. */
@@ -282,24 +344,82 @@ void smp_tlb_flush_local(void)
     __asm__ volatile("mov %0, %%cr3" : : "r"(cr3) : "memory");
 }
 
-uint64_t smp_tlb_shootdown(void)
+uint64_t smp_cpus_with_root(void *root)
 {
-    uint64_t gen = __atomic_add_fetch(&s_tlb_generation, 1, __ATOMIC_ACQ_REL);
-    uint32_t count = cpu_count();
-    int others = 0;
-
-    __atomic_store_n(&cpu_current()->tlb_seen_gen, gen, __ATOMIC_RELEASE);
-    for (uint32_t i = 0; i < count; i++)
+    uint64_t online = cpu_online_mask();
+    if (!root || root == (void *)mmu_kernel_root())
+        return online;
+    uint64_t mask = 0;
+    uint32_t n = cpu_count();
+    for (uint32_t i = 0; i < n; i++)
     {
-        struct cpu *c = &g_cpus[i];
-        if (c == cpu_current() || !cpu_is_online(i))
-            continue;
-        __atomic_store_n(&c->tlb_pending_gen, gen, __ATOMIC_RELEASE);
-        others = 1;
+        if (cpu_is_online(i) && (void *)g_cpus[i].loaded_root == root)
+            mask |= (1ULL << i);
+    }
+    return mask;
+}
+
+uint64_t smp_tlb_seen(uint32_t cpu_id)
+{
+    if (cpu_id >= AX_MAX_CPUS || !cpu_is_online(cpu_id))
+        return UINT64_MAX;
+    return __atomic_load_n(&g_cpus[cpu_id].tlb_seen_gen, __ATOMIC_ACQUIRE);
+}
+
+/* Publish one shootdown tuple to a target CPU under its seqlock:
+   odd seq = write in progress, addr/len/gen store in between, even =
+   ready. The handler retries on odd/torn reads. */
+static void tlb_publish(struct cpu *c, uint64_t gen, uint64_t virt, uint64_t npages)
+{
+    __atomic_add_fetch(&c->tlb_seq, 1, __ATOMIC_ACQ_REL); /* -> odd */
+    __atomic_store_n(&c->tlb_pending_addr, virt, __ATOMIC_RELAXED);
+    __atomic_store_n(&c->tlb_pending_len, npages, __ATOMIC_RELAXED);
+    __atomic_store_n(&c->tlb_pending_gen, gen, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&c->tlb_seq, 1, __ATOMIC_RELEASE); /* -> even */
+}
+
+uint64_t smp_tlb_shootdown_for(void *root, uint64_t virt, uint64_t npages,
+                               uint64_t *ack_mask_out)
+{
+    uint64_t online = cpu_online_mask();
+    uint64_t targets = smp_cpus_with_root(root);
+    struct cpu *me = cpu_current();
+
+    spin_lock(&s_tlb_lock);
+    uint64_t gen = __atomic_add_fetch(&s_tlb_generation, 1, __ATOMIC_ACQ_REL);
+    __atomic_store_n(&me->tlb_seen_gen, gen, __ATOMIC_RELEASE);
+
+    uint64_t others = targets & online & ~(1ULL << me->id);
+    uint32_t n = cpu_count();
+    for (uint32_t i = 0; i < n; i++)
+    {
+        if (others & (1ULL << i))
+            tlb_publish(&g_cpus[i], gen, virt, npages);
     }
     if (others)
-        apic_send_ipi_all_but_self(IPI_VECTOR_TLB);
+    {
+        if (others == (online & ~(1ULL << me->id)))
+            apic_send_ipi_all_but_self(IPI_VECTOR_TLB);
+        else
+        {
+            for (uint32_t i = 0; i < n; i++)
+            {
+                if (others & (1ULL << i))
+                    apic_send_ipi(g_cpus[i].apic_id, IPI_VECTOR_TLB);
+            }
+        }
+    }
+    spin_unlock(&s_tlb_lock);
+
+    if (ack_mask_out)
+        *ack_mask_out = targets;
     return gen;
+}
+
+uint64_t smp_tlb_shootdown(void)
+{
+    uint64_t mask;
+    return smp_tlb_shootdown_for((void *)mmu_kernel_root(), ~0ULL, ~0ULL, &mask);
 }
 
 uint64_t smp_tlb_min_seen_gen(void)
@@ -338,8 +458,35 @@ void smp_ipi_tlb_handler(void *ctx, void *frame)
     (void)ctx;
     (void)frame;
     struct cpu *c = cpu_current();
-    uint64_t gen = __atomic_load_n(&c->tlb_pending_gen, __ATOMIC_ACQUIRE);
-    smp_tlb_flush_local();
+    uint64_t gen, addr, len;
+    for (;;)
+    {
+        uint64_t s1 = __atomic_load_n(&c->tlb_seq, __ATOMIC_ACQUIRE);
+        if (s1 & 1)
+        {
+            hal_cpu_pause();
+            continue;
+        }
+        gen = __atomic_load_n(&c->tlb_pending_gen, __ATOMIC_RELAXED);
+        addr = __atomic_load_n(&c->tlb_pending_addr, __ATOMIC_RELAXED);
+        len = __atomic_load_n(&c->tlb_pending_len, __ATOMIC_RELAXED);
+        uint64_t s2 = __atomic_load_n(&c->tlb_seq, __ATOMIC_ACQUIRE);
+        if (s1 == s2)
+            break;
+    }
+    if (len == ~0ULL || len > 64)
+    {
+        smp_tlb_flush_local();
+    }
+    else
+    {
+        uint64_t base = addr & ~0xFFFULL;
+        for (uint64_t i = 0; i < len; i++)
+        {
+            uint64_t va = base + i * PAGE_SIZE;
+            __asm__ volatile("invlpg (%0)" : : "r"(va) : "memory");
+        }
+    }
     __atomic_store_n(&c->tlb_seen_gen, gen, __ATOMIC_RELEASE);
     apic_eoi();
 }

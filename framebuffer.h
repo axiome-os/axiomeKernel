@@ -15,6 +15,9 @@ void fb_write(const char *s);
 void fb_scroll(void);
 void fb_clear(void);
 void fb_flush(void);
+/* Spawn the dedicated flush thread (after sched_init; flushes stay
+   synchronous until it exists). */
+void fb_start_flush_thread(void);
 int fb_active(void);
 
 void fb_set_color(uint32_t fg, uint32_t bg);

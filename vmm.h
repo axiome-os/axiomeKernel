@@ -35,6 +35,8 @@ int vmm_map_page_in(struct mmu_root *root, uint64_t virt, uint64_t phys,
                     uint32_t flags);
 int vmm_unmap_page(uint64_t virt);
 int vmm_unmap_page_in(struct mmu_root *root, uint64_t virt);
+int vmm_unmap_range(uint64_t virt, uint64_t npages);
+int vmm_unmap_range_in(struct mmu_root *root, uint64_t virt, uint64_t npages);
 uint64_t vmm_virt_to_phys(uint64_t virt);
 uint64_t vmm_virt_to_phys_in(struct mmu_root *root, uint64_t virt);
 int vmm_map_range(uint64_t virt, uint64_t phys, size_t pages, uint32_t flags);
@@ -50,6 +52,8 @@ int vmm_check_user_range(struct mmu_root *root, uint64_t virt, size_t len,
 /* Deferred frame return: quarantined until all CPUs ack the shootdown
    generation for its unmap (SMP TLB safety). */
 void vmm_free_frame_deferred(uint64_t phys);
+void vmm_free_frames_deferred_list(struct mmu_root *root, const uint64_t *phys,
+                                   size_t count);
 void vmm_tlb_reap(void);
 
 struct mmu_root *vmm_kernel_root(void);

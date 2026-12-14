@@ -175,12 +175,32 @@ static void kfree_impl(void *ptr)
         struct big_hdr *h = (struct big_hdr *)page_base;
         uint64_t npages = h->npages;
         uint64_t phys_base = h->phys_base;
-        for (uint64_t i = 0; i < npages; i++)
-            vmm_unmap_page(page_base + i * PAGE_SIZE);
-        /* Frames must not be reused until every CPU has processed the
-           TLB shootdowns above; the MMU quarantine enforces that. */
-        for (uint64_t i = 0; i < npages; i++)
-            vmm_free_frame_deferred(phys_base + i * PAGE_SIZE);
+        /* One batched shootdown for the whole range (was one full-CR3
+           IPI per page). Frames are quarantined until every CPU acks. */
+        vmm_unmap_range(page_base, npages);
+        if (npages <= 64)
+        {
+            uint64_t phys_list[64];
+            for (uint64_t i = 0; i < npages; i++)
+                phys_list[i] = phys_base + i * PAGE_SIZE;
+            vmm_free_frames_deferred_list(0, phys_list, (size_t)npages);
+        }
+        else
+        {
+            uint64_t *phys_list = kmalloc(npages * sizeof(uint64_t));
+            if (phys_list)
+            {
+                for (uint64_t i = 0; i < npages; i++)
+                    phys_list[i] = phys_base + i * PAGE_SIZE;
+                vmm_free_frames_deferred_list(0, phys_list, (size_t)npages);
+                kfree(phys_list);
+            }
+            else
+            {
+                for (uint64_t i = 0; i < npages; i++)
+                    vmm_free_frame_deferred(phys_base + i * PAGE_SIZE);
+            }
+        }
         return;
     }
 

@@ -36,6 +36,16 @@ int vmm_unmap_page_in(struct mmu_root *root, uint64_t virt)
     return mmu_unmap(root, virt);
 }
 
+int vmm_unmap_range(uint64_t virt, uint64_t npages)
+{
+    return mmu_unmap_range(0, virt, npages);
+}
+
+int vmm_unmap_range_in(struct mmu_root *root, uint64_t virt, uint64_t npages)
+{
+    return mmu_unmap_range(root, virt, npages);
+}
+
 int vmm_protect_page(struct mmu_root *root, uint64_t virt, uint32_t flags)
 {
     return mmu_protect(root, virt, flags);
@@ -72,6 +82,12 @@ static uint64_t s_mmap_next_offset;
 void vmm_free_frame_deferred(uint64_t phys)
 {
     mmu_free_frame_deferred(phys);
+}
+
+void vmm_free_frames_deferred_list(struct mmu_root *root, const uint64_t *phys,
+                                   size_t count)
+{
+    mmu_free_frames_deferred_list(root, phys, count);
 }
 
 void vmm_tlb_reap(void)

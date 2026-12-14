@@ -1752,7 +1752,7 @@ static uint64_t sys_sigreturn(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4
     frame[3] = sf->rsp;
     frame[4] = sf->ss;
     t->sig_mask = sf->oldmask;
-    restore_fpu_state((const void *)&sf->fpu_area);
+    sched_fpu_restore_from(&sf->fpu_area);
     return 0;
 }
 
@@ -1991,7 +1991,7 @@ static int deliver_signal_ctx(struct thread *t, struct sigframe *ctx)
         return 1;
 
     /* Capture the current x87/SSE/MXCSR state for the signal frame. */
-    save_fpu_state((void *)&ctx->fpu_area);
+    sched_fpu_save_to(&ctx->fpu_area);
 
     uint64_t u_rsp = ctx->rsp;
     size_t fsz = sizeof(struct sigframe);
@@ -2260,8 +2260,8 @@ static uint64_t sys_shm_attach(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a
                                  MMU_USER | MMU_WRITE | MMU_SHARED) < 0)
             {
                 /* Roll back the pages mapped by this call. */
-                for (uint64_t q = 0; q < new_pages; q++)
-                    vmm_unmap_page_in(t->mmu, va + q * PAGE_SIZE);
+                if (new_pages)
+                    vmm_unmap_range_in(t->mmu, va, new_pages);
                 return (uint64_t)-ENOMEM;
             }
             new_pages++;
@@ -2488,13 +2488,34 @@ static uint64_t sys_munmap(uint64_t a1, uint64_t a2, uint64_t a3,
     uint64_t start = addr & ~(uint64_t)(PAGE_SIZE - 1);
     uint64_t end = (addr + len + (uint64_t)(PAGE_SIZE - 1))
                    & ~(uint64_t)(PAGE_SIZE - 1);
-    for (uint64_t va = start; va < end; va += PAGE_SIZE)
+    uint64_t npages = (end - start) / PAGE_SIZE;
+    if (npages == 0)
+        return 0;
+    /* Collect frames first (unmap clears the PTEs), then one batched
+       shootdown for the range and one for the deferred frees. Frames
+       are quarantined until the owner CPU acks - never reused under a
+       stale TLB entry on another CPU that ran this root. */
+    uint64_t stack_list[64];
+    uint64_t *phys_list = stack_list;
+    if (npages > 64)
+        phys_list = kmalloc((size_t)npages * sizeof(uint64_t));
+    if (phys_list)
     {
-        uint64_t phys = vmm_virt_to_phys_in(root, va);
-        if (phys)
+        uint64_t n = 0;
+        for (uint64_t va = start; va < end; va += PAGE_SIZE)
+            phys_list[n++] = vmm_virt_to_phys_in(root, va);
+        vmm_unmap_range_in(root, start, npages);
+        vmm_free_frames_deferred_list(root, phys_list, (size_t)n);
+        if (phys_list != stack_list)
+            kfree(phys_list);
+    }
+    else
+    {
+        for (uint64_t va = start; va < end; va += PAGE_SIZE)
         {
-            if (vmm_unmap_page_in(root, va) == 0)
-                pmm_free_frame((void *)phys);
+            uint64_t phys = vmm_virt_to_phys_in(root, va);
+            if (phys && vmm_unmap_page_in(root, va) == 0)
+                vmm_free_frame_deferred(phys);
         }
     }
     return 0;

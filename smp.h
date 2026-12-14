@@ -28,11 +28,21 @@ void smp_send_reschedule(uint32_t cpu_id);
 typedef void (*smp_call_fn_t)(void *arg);
 void smp_call_function(uint32_t cpu_id, smp_call_fn_t fn, void *arg);
 
-/* Asynchronous TLB shootdown: bump the shared generation, publish it to
-   every online CPU, and broadcast the TLB IPI. Returns the new
-   generation; callers that free frames stamp them with it and reclaim
-   once smp_tlb_min_seen_gen() reaches it (see mmu.c quarantine). */
+/* Asynchronous TLB shootdown: bump the shared generation, publish it
+   to the CPUs that must ack (all online CPUs for the kernel root;
+   only CPUs currently running the root for user roots), and IPI them.
+   Returns the new generation and the ack mask via ack_mask_out;
+   callers that free frames stamp them with both and reclaim once
+   every masked CPU has acked (see mmu.c quarantine). The caller must
+   have flushed/invalidated its own TLB first (self acks immediately).
+   npages==~0ULL means full flush on targets; small ranges use invlpg. */
+uint64_t smp_tlb_shootdown_for(void *root, uint64_t virt, uint64_t npages,
+                               uint64_t *ack_mask_out);
 uint64_t smp_tlb_shootdown(void);
+/* Mask of online CPUs whose loaded CR3 root is `root`
+   (all online CPUs for the kernel root / NULL). */
+uint64_t smp_cpus_with_root(void *root);
+uint64_t smp_tlb_seen(uint32_t cpu_id);
 void smp_tlb_flush_local(void);
 uint64_t smp_tlb_min_seen_gen(void);
 

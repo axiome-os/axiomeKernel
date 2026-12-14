@@ -7,6 +7,7 @@
 #include "tss.h"
 
 struct thread;
+struct mmu_root;
 
 /* Logical CPUs are indexed 0..cpu_count()-1; index 0 is always the BSP.
    64 entries match the width of the online mask (see the AXMP plan). */
@@ -97,6 +98,11 @@ struct cpu {
     int32_t numa_node;
     uint64_t tsc_hz;
     struct thread *idle;
+    struct mmu_root *loaded_root;   /* address space currently in CR3 */
+    volatile uint64_t tlb_pending_addr;
+    volatile uint64_t tlb_pending_len; /* pages; ~0 = full flush */
+    volatile uint64_t tlb_seq;      /* seqlock for the pending tuple */
+    struct thread *fpu_owner;       /* thread whose FPU state is live */
 } __attribute__((aligned(64)));
 
 /* Make the GDT/TSS load path in tss.c and the trampoline agree: the TSS

@@ -11,6 +11,7 @@
 #include "printk.h"
 #include "smp.h"
 #include "spinlock.h"
+#include "cpu.h"
 
 extern uint64_t mmap_max_addr;
 extern uint64_t pd_table[];
@@ -167,14 +168,25 @@ static spinlock_t s_mmu_lock = SPINLOCK_INIT;
 struct tlb_quarantine_entry {
     uint64_t frame;
     uint64_t gen;
+    uint64_t ack_mask;  /* CPUs that must ack gen before reuse */
 };
 static struct tlb_quarantine_entry s_quarantine[TLB_QUARANTINE_SIZE];
 static uint32_t s_q_head, s_q_tail, s_q_count;
 
+static int quarantine_entry_acked(const struct tlb_quarantine_entry *e)
+{
+    uint64_t mask = e->ack_mask;
+    for (uint32_t i = 0; i < AX_MAX_CPUS; i++)
+    {
+        if ((mask & (1ULL << i)) && smp_tlb_seen(i) < e->gen)
+            return 0;
+    }
+    return 1;
+}
+
 static void quarantine_reap_locked(void)
 {
-    uint64_t min_seen = smp_tlb_min_seen_gen();
-    while (s_q_count > 0 && s_quarantine[s_q_head].gen <= min_seen)
+    while (s_q_count > 0 && quarantine_entry_acked(&s_quarantine[s_q_head]))
     {
         pmm_free_frame((void *)(uintptr_t)s_quarantine[s_q_head].frame);
         s_q_head = (s_q_head + 1) % TLB_QUARANTINE_SIZE;
@@ -182,7 +194,7 @@ static void quarantine_reap_locked(void)
     }
 }
 
-static void quarantine_add_locked(uint64_t frame, uint64_t gen)
+static void quarantine_add_locked(uint64_t frame, uint64_t gen, uint64_t ack_mask)
 {
     if (s_q_count >= TLB_QUARANTINE_SIZE)
     {
@@ -193,6 +205,7 @@ static void quarantine_add_locked(uint64_t frame, uint64_t gen)
     }
     s_quarantine[s_q_tail].frame = frame;
     s_quarantine[s_q_tail].gen = gen;
+    s_quarantine[s_q_tail].ack_mask = ack_mask;
     s_q_tail = (s_q_tail + 1) % TLB_QUARANTINE_SIZE;
     s_q_count++;
 }
@@ -235,9 +248,8 @@ static uint64_t to_x86_flags(uint32_t flags)
     return x;
 }
 
-static int split_huge(uint64_t *entry, uint64_t base)
+static int split_huge(struct mmu_root *root, uint64_t *entry, uint64_t virt)
 {
-    (void)base;
     uint64_t old = *entry;
     if (!(old & X86_PTE_PRESENT))
         return -1;
@@ -267,7 +279,10 @@ static int split_huge(uint64_t *entry, uint64_t base)
 
     *entry = page | (old & 0x1FF & ~X86_PTE_HUGE);
     flush_tlb();
-    smp_tlb_shootdown();
+    {
+        uint64_t m;
+        smp_tlb_shootdown_for(root, virt, 512, &m);
+    }
     return 0;
 }
 
@@ -300,7 +315,7 @@ static uint64_t *walk_page(struct mmu_root *root, uint64_t virt, int alloc)
     if (*entry & X86_PTE_HUGE)
     {
         uint64_t base = virt & ~((1ULL << 30) - 1);
-        if (split_huge(entry, base) < 0)
+        if (split_huge(root, entry, virt) < 0)
             return 0;
     }
 
@@ -322,7 +337,7 @@ static uint64_t *walk_page(struct mmu_root *root, uint64_t virt, int alloc)
     if (*entry & X86_PTE_HUGE)
     {
         uint64_t base = virt & ~((1ULL << 21) - 1);
-        if (split_huge(entry, base) < 0)
+        if (split_huge(root, entry, virt) < 0)
             return 0;
     }
 
@@ -448,7 +463,44 @@ int mmu_unmap(struct mmu_root *root, uint64_t virt)
     }
     *pte = 0;
     tlb_invalidate_local(virt);
-    smp_tlb_shootdown();
+    {
+        uint64_t m;
+        smp_tlb_shootdown_for(root, virt, 1, &m);
+    }
+    spin_unlock_irq(&s_mmu_lock, s_mmu_flags);
+    return 0;
+}
+
+int mmu_unmap_range(struct mmu_root *root, uint64_t virt, uint64_t npages)
+{
+    if (!root)
+        root = kernel_root;
+    if (npages == 0)
+        return -1;
+    unsigned long s_mmu_flags = spin_lock_irq(&s_mmu_lock);
+    quarantine_reap_locked();
+    uint64_t cleared = 0;
+    for (uint64_t i = 0; i < npages; i++)
+    {
+        uint64_t *pte = walk_page(root, virt + i * PAGE_SIZE, 0);
+        if (!pte || !(*pte & X86_PTE_PRESENT))
+            continue;
+        *pte = 0;
+        cleared++;
+    }
+    if (cleared == 0)
+    {
+        spin_unlock_irq(&s_mmu_lock, s_mmu_flags);
+        return -1;
+    }
+    if (npages == 1)
+        tlb_invalidate_local(virt);
+    else
+        flush_tlb();
+    {
+        uint64_t m;
+        smp_tlb_shootdown_for(root, virt, npages, &m);
+    }
     spin_unlock_irq(&s_mmu_lock, s_mmu_flags);
     return 0;
 }
@@ -551,7 +603,10 @@ int mmu_protect(struct mmu_root *root, uint64_t virt, uint32_t flags)
        loader hardening .text while the new address space is live), stale TLB
        entries must not keep granting the old permission bits. */
     flush_tlb();
-    smp_tlb_shootdown();
+    {
+        uint64_t m;
+        smp_tlb_shootdown_for(root, virt, 1, &m);
+    }
     spin_unlock_irq(&s_mmu_lock, s_mmu_flags);
     return 0;
 }
@@ -627,7 +682,7 @@ struct mmu_root *mmu_clone_root(struct mmu_root *src)
     return root;
 }
 
-static void free_level(uint64_t *tbl, int level, uint64_t gen)
+static void free_level(uint64_t *tbl, int level, uint64_t gen, uint64_t ack_mask)
 {
     for (int i = 0; i < 512; i++)
     {
@@ -641,8 +696,8 @@ static void free_level(uint64_t *tbl, int level, uint64_t gen)
             if ((level == 2) && (e & X86_PTE_HUGE))
                 continue;
             uint64_t *next = (uint64_t *)(uintptr_t)(e & X86_PTE_ADDR_MASK);
-            free_level(next, level - 1, gen);
-            quarantine_add_locked((uint64_t)(uintptr_t)next, gen);
+            free_level(next, level - 1, gen, ack_mask);
+            quarantine_add_locked((uint64_t)(uintptr_t)next, gen, ack_mask);
         }
         else
         {
@@ -651,7 +706,7 @@ static void free_level(uint64_t *tbl, int level, uint64_t gen)
                              owns it, so the exit path must never free it.
                              There is no shm_destroy; segments are immortal,
                              and fork copies already dropped this bit. */
-            quarantine_add_locked(e & X86_PTE_ADDR_MASK, gen);
+            quarantine_add_locked(e & X86_PTE_ADDR_MASK, gen, ack_mask);
         }
     }
 }
@@ -662,13 +717,14 @@ void mmu_free_root(struct mmu_root *root)
         return;
     unsigned long s_mmu_flags = spin_lock_irq(&s_mmu_lock);
     quarantine_reap_locked();
-    /* One generation stamp for the whole teardown: every frame below is
-       recycled only after all CPUs ack it, even though the dead root is
-       no longer loaded anywhere (its TLB entries were flushed by the
-       CR3 switches that replaced it - belt and braces per invariant 7). */
-    uint64_t gen = smp_tlb_shootdown();
-    free_level((uint64_t *)root->entry, 4, gen);
-    quarantine_add_locked((uint64_t)(uintptr_t)root, gen);
+    /* One generation stamp for the whole teardown. The ack mask is
+       the set of CPUs still running this root (usually empty: dead
+       threads' CR3 switches already flushed their TLBs). Frames are
+       recycled only after every masked CPU acks (invariant 7). */
+    uint64_t ack_mask;
+    uint64_t gen = smp_tlb_shootdown_for(root, ~0ULL, ~0ULL, &ack_mask);
+    free_level((uint64_t *)root->entry, 4, gen, ack_mask);
+    quarantine_add_locked((uint64_t)(uintptr_t)root, gen, ack_mask);
     spin_unlock_irq(&s_mmu_lock, s_mmu_flags);
 }
 
@@ -682,8 +738,28 @@ void mmu_tlb_reap(void)
 void mmu_free_frame_deferred(uint64_t phys)
 {
     unsigned long s_mmu_flags = spin_lock_irq(&s_mmu_lock);
-    uint64_t gen = smp_tlb_shootdown();
-    quarantine_add_locked(phys, gen);
+    uint64_t ack_mask;
+    uint64_t gen = smp_tlb_shootdown_for(kernel_root, ~0ULL, ~0ULL, &ack_mask);
+    quarantine_add_locked(phys, gen, ack_mask);
+    quarantine_reap_locked();
+    spin_unlock_irq(&s_mmu_lock, s_mmu_flags);
+}
+
+void mmu_free_frames_deferred_list(struct mmu_root *root, const uint64_t *phys,
+                                   size_t count)
+{
+    if (count == 0)
+        return;
+    if (!root)
+        root = kernel_root;
+    unsigned long s_mmu_flags = spin_lock_irq(&s_mmu_lock);
+    uint64_t ack_mask;
+    uint64_t gen = smp_tlb_shootdown_for(root, ~0ULL, ~0ULL, &ack_mask);
+    for (size_t i = 0; i < count; i++)
+    {
+        if (phys[i])
+            quarantine_add_locked(phys[i], gen, ack_mask);
+    }
     quarantine_reap_locked();
     spin_unlock_irq(&s_mmu_lock, s_mmu_flags);
 }
@@ -693,6 +769,7 @@ void mmu_switch(struct mmu_root *root)
     if (!root)
         root = kernel_root;
     write_cr3((uint64_t)(uintptr_t)root);
+    cpu_current()->loaded_root = root;
 }
 
 void *mmu_map_framebuffer(uintptr_t phys, size_t size)
