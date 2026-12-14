@@ -159,6 +159,11 @@ struct madt_iso {
     uint16_t flags;
 } __attribute__((packed));
 
+/* Local APIC entries from the MADT (type 0) and x2APIC entries (type 9),
+   in table order. flags bit 0 is the MADT "enabled" bit. */
+int acpi_cpu_count(void);
+int acpi_cpu_info(int idx, uint32_t *apic_id, uint32_t *flags, int *is_x2apic);
+
 void acpi_init(void *rsdp_addr);
 int  acpi_ioapic_count(void);
 int  acpi_ioapic_info(int idx, uint64_t *addr, uint32_t *gsi_base);

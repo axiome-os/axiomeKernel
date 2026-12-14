@@ -9,6 +9,8 @@
 #include "pmm.h"
 #include "mmap.h"
 #include "printk.h"
+#include "smp.h"
+#include "spinlock.h"
 
 extern uint64_t mmap_max_addr;
 extern uint64_t pd_table[];
@@ -71,6 +73,10 @@ static inline void pat_cpuid(uint32_t leaf, uint32_t *eax, uint32_t *ebx,
 static int pat_wc_index = PAT_WC_INDEX;
 static int pat_initialized = 0;
 static int pat_available = 0;
+/* IA32_PAT is a per-CPU MSR: once the BSP has settled the value, every
+   other CPU programs the same cached value from mmu_pat_init(). */
+static uint64_t s_pat_cached;
+static int s_pat_cached_valid;
 
 int mmu_pat_wc_index(void)
 {
@@ -89,6 +95,11 @@ int mmu_pat_has_wc(void)
    ahead of vmm_init) and again from mmu_arch_init(). */
 void mmu_pat_init(void)
 {
+    if (s_pat_cached_valid)
+    {
+        pat_wrmsr(IA32_PAT_MSR, s_pat_cached);
+        return;
+    }
     if (pat_initialized)
         return;
     pat_initialized = 1;
@@ -111,6 +122,8 @@ void mmu_pat_init(void)
         {
             pat_wc_index = i;
             pat_available = 1;
+            s_pat_cached = pat;
+            s_pat_cached_valid = 1;
             klog("PAT: WC already at PA%d\n", i);
             return;
         }
@@ -124,8 +137,69 @@ void mmu_pat_init(void)
     flush_tlb();
     pat_wc_index = PAT_WC_INDEX;
     pat_available = 1;
+    s_pat_cached = pat_rdmsr(IA32_PAT_MSR);
+    s_pat_cached_valid = 1;
     klog("PAT: programmed WC at PA%d pat=0x%lx\n",
            PAT_WC_INDEX, (unsigned long)pat_rdmsr(IA32_PAT_MSR));
+}
+
+
+/* ---- SMP page-table synchronization ----
+   One IRQ-safe spinlock serializes every page-table walk/mutation (the
+   walk allocates intermediate tables, which two CPUs must never race).
+   IRQ-off sections cannot be timer-preempted mid-hold - a plain lock
+   here deadlocked in practice when the timer switched out a kernel
+   thread holding it while a syscall thread spun IF-off. Shootdowns
+   are asynchronous, so holders never wait on remote CPUs while holding
+   it. Lock order here is mmu -> pmm (inside the walk allocator); the
+   slab sits above: slab -> mmu -> pmm. See docs/smp.md.
+   Frames whose mappings were removed go to a quarantine pool stamped
+   with the shootdown generation; they return to the PMM only once
+   every online CPU has acknowledged that generation, so no CPU can
+   reach a reused frame through a stale TLB entry. */
+static spinlock_t s_mmu_lock = SPINLOCK_INIT;
+
+/* FIFO ring: generations are issued monotonically under the lock, so
+   entries are queued in gen order and reaping only ever pops from the
+   head while acked - O(reaped) amortized instead of an O(8192) scan on
+   every MMU op (that scan made elf_load's per-page maps quadratic). */
+#define TLB_QUARANTINE_SIZE 8192
+struct tlb_quarantine_entry {
+    uint64_t frame;
+    uint64_t gen;
+};
+static struct tlb_quarantine_entry s_quarantine[TLB_QUARANTINE_SIZE];
+static uint32_t s_q_head, s_q_tail, s_q_count;
+
+static void quarantine_reap_locked(void)
+{
+    uint64_t min_seen = smp_tlb_min_seen_gen();
+    while (s_q_count > 0 && s_quarantine[s_q_head].gen <= min_seen)
+    {
+        pmm_free_frame((void *)(uintptr_t)s_quarantine[s_q_head].frame);
+        s_q_head = (s_q_head + 1) % TLB_QUARANTINE_SIZE;
+        s_q_count--;
+    }
+}
+
+static void quarantine_add_locked(uint64_t frame, uint64_t gen)
+{
+    if (s_q_count >= TLB_QUARANTINE_SIZE)
+    {
+        quarantine_reap_locked();
+        if (s_q_count >= TLB_QUARANTINE_SIZE)
+            return; /* pool full: leak the frame rather than reuse it
+                       under a stale TLB. Bounded by shootdown backlog. */
+    }
+    s_quarantine[s_q_tail].frame = frame;
+    s_quarantine[s_q_tail].gen = gen;
+    s_q_tail = (s_q_tail + 1) % TLB_QUARANTINE_SIZE;
+    s_q_count++;
+}
+
+static void tlb_invalidate_local(uint64_t virt)
+{
+    invlpg(virt);
 }
 
 static uint64_t to_x86_flags(uint32_t flags)
@@ -193,6 +267,7 @@ static int split_huge(uint64_t *entry, uint64_t base)
 
     *entry = page | (old & 0x1FF & ~X86_PTE_HUGE);
     flush_tlb();
+    smp_tlb_shootdown();
     return 0;
 }
 
@@ -335,13 +410,27 @@ int mmu_map(struct mmu_root *root, uint64_t virt, uint64_t phys, uint32_t flags)
 {
     if (!root)
         root = kernel_root;
+    unsigned long s_mmu_flags = spin_lock_irq(&s_mmu_lock);
+    quarantine_reap_locked();
     uint64_t *pte = walk_page(root, virt, 1);
-    if (!pte) return -1;
-    if (*pte & X86_PTE_PRESENT)
+    if (!pte)
+    {
+        spin_unlock_irq(&s_mmu_lock, s_mmu_flags);
         return -1;
+    }
+    if (*pte & X86_PTE_PRESENT)
+    {
+        spin_unlock_irq(&s_mmu_lock, s_mmu_flags);
+        return -1;
+    }
     *pte = (phys & X86_PTE_ADDR_MASK) | to_x86_flags(flags);
     if (root == kernel_root)
         flush_tlb();
+    /* No broadcast: a fresh PTE cannot be present in any remote TLB
+       (remote entries for this VA were already shot down when the old
+       mapping was removed, and new user mappings are only reachable
+       on the owning CPU). */
+    spin_unlock_irq(&s_mmu_lock, s_mmu_flags);
     return 0;
 }
 
@@ -349,12 +438,18 @@ int mmu_unmap(struct mmu_root *root, uint64_t virt)
 {
     if (!root)
         root = kernel_root;
+    unsigned long s_mmu_flags = spin_lock_irq(&s_mmu_lock);
+    quarantine_reap_locked();
     uint64_t *pte = walk_page(root, virt, 0);
     if (!pte || !(*pte & X86_PTE_PRESENT))
+    {
+        spin_unlock_irq(&s_mmu_lock, s_mmu_flags);
         return -1;
+    }
     *pte = 0;
-    if (root == kernel_root)
-        flush_tlb();
+    tlb_invalidate_local(virt);
+    smp_tlb_shootdown();
+    spin_unlock_irq(&s_mmu_lock, s_mmu_flags);
     return 0;
 }
 
@@ -362,10 +457,13 @@ uint64_t mmu_virt_to_phys(struct mmu_root *root, uint64_t virt)
 {
     if (!root)
         root = kernel_root;
+    unsigned long s_mmu_flags = spin_lock_irq(&s_mmu_lock);
     uint64_t *pte = walk_page(root, virt, 0);
-    if (!pte || !(*pte & X86_PTE_PRESENT))
-        return 0;
-    return (*pte & X86_PTE_ADDR_MASK) | (virt & 0xFFF);
+    uint64_t phys = 0;
+    if (pte && (*pte & X86_PTE_PRESENT))
+        phys = (*pte & X86_PTE_ADDR_MASK) | (virt & 0xFFF);
+    spin_unlock_irq(&s_mmu_lock, s_mmu_flags);
+    return phys;
 }
 
 /* Non-allocating page-table walk: returns the PTE flags covering `virt`, or 0
@@ -409,21 +507,29 @@ int mmu_check_user_range(struct mmu_root *root, uint64_t virt, size_t len,
         return 1;
     if (virt > UINT64_MAX - len)
         return 0;
+    unsigned long s_mmu_flags = spin_lock_irq(&s_mmu_lock);
 
     uint64_t end = virt + len;
     while (virt < end)
     {
         uint64_t flags = range_pte(root, virt);
         if (!(flags & X86_PTE_PRESENT) || !(flags & X86_PTE_USER))
+        {
+            spin_unlock_irq(&s_mmu_lock, s_mmu_flags);
             return 0;
+        }
         if (write && !(flags & X86_PTE_WRITE))
+        {
+            spin_unlock_irq(&s_mmu_lock, s_mmu_flags);
             return 0;
+        }
         uint64_t step = PAGE_SIZE - (virt & (PAGE_SIZE - 1));
         uint64_t remain = end - virt;
         if (step > remain)
             step = remain;
         virt += step;
     }
+    spin_unlock_irq(&s_mmu_lock, s_mmu_flags);
     return 1;
 }
 
@@ -431,15 +537,22 @@ int mmu_protect(struct mmu_root *root, uint64_t virt, uint32_t flags)
 {
     if (!root)
         root = kernel_root;
+    unsigned long s_mmu_flags = spin_lock_irq(&s_mmu_lock);
+    quarantine_reap_locked();
     uint64_t *pte = walk_page(root, virt, 0);
     if (!pte || !(*pte & X86_PTE_PRESENT))
+    {
+        spin_unlock_irq(&s_mmu_lock, s_mmu_flags);
         return -1;
+    }
     uint64_t phys = *pte & X86_PTE_ADDR_MASK;
     *pte = phys | to_x86_flags(flags);
     /* Always invalidate: when the target root is the active one (e.g. the ELF
        loader hardening .text while the new address space is live), stale TLB
        entries must not keep granting the old permission bits. */
     flush_tlb();
+    smp_tlb_shootdown();
+    spin_unlock_irq(&s_mmu_lock, s_mmu_flags);
     return 0;
 }
 
@@ -500,15 +613,21 @@ static struct mmu_root *clone_level(struct mmu_root *src, int level, int deep_us
 
 struct mmu_root *mmu_new_user_root(void)
 {
-    return clone_level(kernel_root, 4, 0);
+    unsigned long s_mmu_flags = spin_lock_irq(&s_mmu_lock);
+    struct mmu_root *root = clone_level(kernel_root, 4, 0);
+    spin_unlock_irq(&s_mmu_lock, s_mmu_flags);
+    return root;
 }
 
 struct mmu_root *mmu_clone_root(struct mmu_root *src)
 {
-    return clone_level(src, 4, 1);
+    unsigned long s_mmu_flags = spin_lock_irq(&s_mmu_lock);
+    struct mmu_root *root = clone_level(src, 4, 1);
+    spin_unlock_irq(&s_mmu_lock, s_mmu_flags);
+    return root;
 }
 
-static void free_level(uint64_t *tbl, int level)
+static void free_level(uint64_t *tbl, int level, uint64_t gen)
 {
     for (int i = 0; i < 512; i++)
     {
@@ -522,8 +641,8 @@ static void free_level(uint64_t *tbl, int level)
             if ((level == 2) && (e & X86_PTE_HUGE))
                 continue;
             uint64_t *next = (uint64_t *)(uintptr_t)(e & X86_PTE_ADDR_MASK);
-            free_level(next, level - 1);
-            pmm_free_frame(next);
+            free_level(next, level - 1, gen);
+            quarantine_add_locked((uint64_t)(uintptr_t)next, gen);
         }
         else
         {
@@ -532,7 +651,7 @@ static void free_level(uint64_t *tbl, int level)
                              owns it, so the exit path must never free it.
                              There is no shm_destroy; segments are immortal,
                              and fork copies already dropped this bit. */
-            pmm_free_frame((void *)(uintptr_t)(e & X86_PTE_ADDR_MASK));
+            quarantine_add_locked(e & X86_PTE_ADDR_MASK, gen);
         }
     }
 }
@@ -541,8 +660,32 @@ void mmu_free_root(struct mmu_root *root)
 {
     if (!root || root == kernel_root)
         return;
-    free_level((uint64_t *)root->entry, 4);
-    pmm_free_frame(root);
+    unsigned long s_mmu_flags = spin_lock_irq(&s_mmu_lock);
+    quarantine_reap_locked();
+    /* One generation stamp for the whole teardown: every frame below is
+       recycled only after all CPUs ack it, even though the dead root is
+       no longer loaded anywhere (its TLB entries were flushed by the
+       CR3 switches that replaced it - belt and braces per invariant 7). */
+    uint64_t gen = smp_tlb_shootdown();
+    free_level((uint64_t *)root->entry, 4, gen);
+    quarantine_add_locked((uint64_t)(uintptr_t)root, gen);
+    spin_unlock_irq(&s_mmu_lock, s_mmu_flags);
+}
+
+void mmu_tlb_reap(void)
+{
+    unsigned long flags = spin_lock_irq(&s_mmu_lock);
+    quarantine_reap_locked();
+    spin_unlock_irq(&s_mmu_lock, flags);
+}
+
+void mmu_free_frame_deferred(uint64_t phys)
+{
+    unsigned long s_mmu_flags = spin_lock_irq(&s_mmu_lock);
+    uint64_t gen = smp_tlb_shootdown();
+    quarantine_add_locked(phys, gen);
+    quarantine_reap_locked();
+    spin_unlock_irq(&s_mmu_lock, s_mmu_flags);
 }
 
 void mmu_switch(struct mmu_root *root)
@@ -582,5 +725,6 @@ void *mmu_map_framebuffer(uintptr_t phys, size_t size)
     }
 
     flush_tlb();
+    smp_tlb_shootdown();
     return (void *)(first_virt + (phys & 0x1FFFFF));
 }

@@ -6,12 +6,17 @@
 #include "sched.h"
 #include "slab.h"
 #include "clock.h"
+#include "spinlock.h"
 
 #define TCP_EPHEMERAL_START 49152
 #define TCP_EPHEMERAL_END   65535
 
 static struct tcp_sock g_tcp_socks[TCP_SOCK_MAX];
 static uint32_t g_tcp_isn;  /* initial sequence number */
+/* Slot-table lock (alloc/bind/close/port assignment only). The TCP
+   state machine itself (tcp_rx/timer processing) remains racy across
+   CPUs - see docs/smp.md. */
+static spinlock_t s_tcp_lock = SPINLOCK_INIT;
 
 /* ---- helpers ---- */
 static uint32_t tcp_seq_add(uint32_t seq, uint32_t n) { return seq + n; }
@@ -77,6 +82,8 @@ static int pred_tcp_recv(void *arg)
 
 static struct tcp_sock *tcp_alloc_sock(void)
 {
+    unsigned long flags = spin_lock_irq(&s_tcp_lock);
+    struct tcp_sock *found = 0;
     for (int i = 0; i < TCP_SOCK_MAX; i++)
     {
         if (!g_tcp_socks[i].in_use)
@@ -86,13 +93,16 @@ static struct tcp_sock *tcp_alloc_sock(void)
             g_tcp_socks[i].state = TCP_STATE_CLOSED;
             g_tcp_socks[i].rcv_wnd = TCP_WND_SIZE;
             g_tcp_socks[i].snd_wnd = TCP_WND_SIZE;
-            return &g_tcp_socks[i];
+            found = &g_tcp_socks[i];
+            break;
         }
     }
-    return 0;
+    spin_unlock_irq(&s_tcp_lock, flags);
+    return found;
 }
 
-static uint16_t tcp_ephemeral_port(void)
+/* Caller holds s_tcp_lock. */
+static uint16_t tcp_ephemeral_port_locked(void)
 {
     static uint16_t next = TCP_EPHEMERAL_START;
     for (int tries = 0; tries < TCP_EPHEMERAL_END - TCP_EPHEMERAL_START; tries++)
@@ -218,9 +228,15 @@ int tcp_socket(void)
 int tcp_bind(int sock, uint16_t port)
 {
     if (sock < 0 || sock >= TCP_SOCK_MAX) return -1;
+    unsigned long flags = spin_lock_irq(&s_tcp_lock);
     struct tcp_sock *ts = &g_tcp_socks[sock];
-    if (!ts->in_use) return -1;
+    if (!ts->in_use)
+    {
+        spin_unlock_irq(&s_tcp_lock, flags);
+        return -1;
+    }
     ts->local_port = port;
+    spin_unlock_irq(&s_tcp_lock, flags);
     return 0;
 }
 
@@ -237,7 +253,12 @@ int tcp_connect(int sock, ip4_addr_t dst_ip, uint16_t dst_port)
     ts->dev = dev;
 
     if (ts->local_port == 0)
-        ts->local_port = tcp_ephemeral_port();
+    {
+        unsigned long pf = spin_lock_irq(&s_tcp_lock);
+        if (ts->local_port == 0)
+            ts->local_port = tcp_ephemeral_port_locked();
+        spin_unlock_irq(&s_tcp_lock, pf);
+    }
     if (ts->local_port == 0) return -1;
 
     ts->remote_ip = dst_ip;
@@ -401,36 +422,42 @@ int tcp_recv(int sock, void *buf, size_t max)
 int tcp_close(int sock)
 {
     if (sock < 0 || sock >= TCP_SOCK_MAX) return -1;
-    struct tcp_sock *ts = &g_tcp_socks[sock];
-    if (!ts->in_use) return -1;
-
-    if (ts->state == TCP_STATE_ESTABLISHED)
+    struct tcp_sock *slot = &g_tcp_socks[sock];
+    struct tcp_sock snap;
+    unsigned long flags = spin_lock_irq(&s_tcp_lock);
+    if (!slot->in_use)
     {
-        /* Send FIN. */
-        tcp_send_seg(ts, TCP_ACK | TCP_FIN, ts->snd_nxt, ts->rcv_nxt,
+        spin_unlock_irq(&s_tcp_lock, flags);
+        return -1;
+    }
+    snap = *slot;
+    slot->in_use = 0;
+    slot->rx_buf = 0;
+    slot->rx_len = 0;
+    slot->wait_recv = 0;
+    spin_unlock_irq(&s_tcp_lock, flags);
+
+    if (snap.state == TCP_STATE_ESTABLISHED)
+    {
+        tcp_send_seg(&snap, TCP_ACK | TCP_FIN, snap.snd_nxt, snap.rcv_nxt,
                      TCP_WND_SIZE, 0);
-        ts->snd_nxt = tcp_seq_add(ts->snd_nxt, 1);
-        tcp_enter_state(ts, TCP_STATE_FIN_WAIT_1);
+        snap.snd_nxt = tcp_seq_add(snap.snd_nxt, 1);
+        tcp_enter_state(&snap, TCP_STATE_FIN_WAIT_1);
     }
 
-    /* Free rx buffer. */
-    while (ts->rx_buf)
+    while (snap.rx_buf)
     {
-        struct mbuf *m = ts->rx_buf;
-        ts->rx_buf = m->next_seg;
+        struct mbuf *m = snap.rx_buf;
+        snap.rx_buf = m->next_seg;
         mbuf_free(m);
     }
-    ts->rx_len = 0;
+    snap.rx_len = 0;
 
-    tcp_flush_tx_queue(ts);
+    tcp_flush_tx_queue(&snap);
 
-    if (ts->wait_recv)
-    {
-        sched_wake(ts->wait_recv);
-        ts->wait_recv = 0;
-    }
+    if (snap.wait_recv)
+        sched_wake(snap.wait_recv);
 
-    ts->in_use = 0;
     return 0;
 }
 

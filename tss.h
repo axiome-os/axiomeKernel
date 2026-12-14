@@ -14,8 +14,8 @@ struct tss
     uint16_t iomap_base;
 } __attribute__((packed));
 
-extern struct tss tss;
-
+/* Per-CPU TSS instances live in struct cpu (cpu.h); there is no global
+   TSS anymore. tss_init() below initializes the BSP's instance. */
 void tss_init(void);
 void tss_set_rsp0(uint64_t rsp0);
 

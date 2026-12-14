@@ -67,13 +67,26 @@ int vmm_map_range(uint64_t virt, uint64_t phys, size_t pages, uint32_t flags)
     return 0;
 }
 
+static uint64_t s_mmap_next_offset;
+
+void vmm_free_frame_deferred(uint64_t phys)
+{
+    mmu_free_frame_deferred(phys);
+}
+
+void vmm_tlb_reap(void)
+{
+    mmu_tlb_reap();
+}
+
 void *vmm_mmap_phys(uint64_t phys, size_t pages, uint32_t flags)
 {
-    static uint64_t next_offset;
-    uint64_t virt = 0xFFFFFE0000000000ULL + next_offset;
+    /* Atomic bump: concurrent CPUs must never hand out the same window. */
+    uint64_t offset = __atomic_fetch_add(&s_mmap_next_offset,
+                                         pages * PAGE_SIZE, __ATOMIC_RELAXED);
+    uint64_t virt = 0xFFFFFE0000000000ULL + offset;
     if (vmm_map_range(virt, phys, pages, flags) < 0)
         return 0;
-    next_offset += pages * PAGE_SIZE;
     return (void *)virt;
 }
 

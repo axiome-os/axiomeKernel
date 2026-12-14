@@ -19,6 +19,11 @@ static struct vnode *klog_file;
 static size_t klog_off;
 static int klog_ready;
 static spinlock_t klog_lock = SPINLOCK_INIT;
+/* Serializes whole printk/klog lines (and the ring buffer appends) across
+   CPUs and interrupt contexts. IRQ-safe variant: printk is called from
+   exception handlers with IF already off. Never held across fb_flush()
+   or file writes, which happen after the release below. */
+static spinlock_t s_printk_lock = SPINLOCK_INIT;
 
 static void ring_append(char c)
 {
@@ -247,10 +252,12 @@ static void put_printk(char c)
 
 void printk(const char *fmt, ...)
 {
+    unsigned long flags = spin_lock_irq(&s_printk_lock);
     va_list ap;
     va_start(ap, fmt);
     emit(fmt, ap, put_printk);
     va_end(ap);
+    spin_unlock_irq(&s_printk_lock, flags);
     if (kernel_debug_fb())
         fb_flush();
     else
@@ -259,10 +266,12 @@ void printk(const char *fmt, ...)
 
 void klog(const char *fmt, ...)
 {
+    unsigned long flags = spin_lock_irq(&s_printk_lock);
     va_list ap;
     va_start(ap, fmt);
     emit(fmt, ap, put_serial);
     va_end(ap);
+    spin_unlock_irq(&s_printk_lock, flags);
 }
 
 static void print_hex(unsigned long val, int upper, void (*putch)(char))

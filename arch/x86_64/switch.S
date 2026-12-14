@@ -1,9 +1,12 @@
 .intel_syntax noprefix
 .section .text
 
-.extern tss
-.extern current_kstack_top
-
+/* context_switch(old_rsp*, new_rsp, new_kstack_top)
+ *
+ * The outgoing/incoming kernel stack top and TSS.RSP0 are per-CPU state
+ * reached through the GS base (&struct cpu): GS:[0] = self pointer,
+ * GS:[16] = cpu.kstack_top, GS:[196] = cpu.tss.rsp[0] (see cpu.h offsets,
+ * static-asserted in cpu.c). No global stack variables remain. */
 .global context_switch
 context_switch:
     push rbx
@@ -17,8 +20,9 @@ context_switch:
 
     mov rsp, rsi
 
-    mov [current_kstack_top], rdx
-    mov [tss + 4], rdx
+    mov rax, qword ptr gs:0
+    mov qword ptr [rax + 16], rdx
+    mov qword ptr [rax + 196], rdx
 
     pop r15
     pop r14

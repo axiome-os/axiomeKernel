@@ -59,6 +59,14 @@ struct iso_info {
 static struct iso_info g_isos[16];
 static int g_iso_count;
 
+struct madt_cpu_info {
+    uint32_t id;
+    uint32_t flags;
+    uint8_t is_x2;
+};
+static struct madt_cpu_info g_madt_cpus[64];
+static int g_madt_cpu_count;
+
 static uint8_t acpi_checksum(const void *table, uint32_t length)
 {
     uint8_t sum = 0;
@@ -478,6 +486,34 @@ static void acpi_init_madt(struct acpi_sdt_header *hdr)
             break;
         switch (type)
         {
+        case MADT_TYPE_LOCAL_APIC:
+        {
+            /* type, length, acpi_id, apic_id, flags(u32) */
+            if (len >= 8 && g_madt_cpu_count < 64)
+            {
+                uint32_t flags;
+                __builtin_memcpy(&flags, ptr + 4, 4);
+                g_madt_cpus[g_madt_cpu_count].id = ptr[3];
+                g_madt_cpus[g_madt_cpu_count].flags = flags;
+                g_madt_cpus[g_madt_cpu_count].is_x2 = 0;
+                g_madt_cpu_count++;
+            }
+            break;
+        }
+        case 9: /* x2APIC: type, length, reserved(u16), id(u32), flags(u32), acpi_id(u32) */
+        {
+            if (len >= 16 && g_madt_cpu_count < 64)
+            {
+                uint32_t id, flags;
+                __builtin_memcpy(&id, ptr + 4, 4);
+                __builtin_memcpy(&flags, ptr + 8, 4);
+                g_madt_cpus[g_madt_cpu_count].id = id;
+                g_madt_cpus[g_madt_cpu_count].flags = flags;
+                g_madt_cpus[g_madt_cpu_count].is_x2 = 1;
+                g_madt_cpu_count++;
+            }
+            break;
+        }
         case MADT_TYPE_IO_APIC:
         {
             struct madt_io_apic *ioapic = (struct madt_io_apic *)ptr;
@@ -516,6 +552,7 @@ static void acpi_init_madt(struct acpi_sdt_header *hdr)
     else
         printk("ACPI: %d IOAPIC(s), %d ISO(s)\n",
                g_ioapic_count, g_iso_count);
+    printk("ACPI: %d local APIC CPU entrie(s) in MADT\n", g_madt_cpu_count);
 }
 
 /* Pick the GAS for one PM1_CNT block: the ACPI 2.0+ X_ field when the
@@ -691,6 +728,18 @@ static void acpi_init_fadt(void)
         printk("ACPI: no valid _S5_ package found - "
                "ACPI S5 power-off unavailable\n");
     }
+}
+
+int acpi_cpu_count(void) { return g_madt_cpu_count; }
+
+int acpi_cpu_info(int idx, uint32_t *apic_id, uint32_t *flags, int *is_x2apic)
+{
+    if (idx < 0 || idx >= g_madt_cpu_count)
+        return -1;
+    if (apic_id) *apic_id = g_madt_cpus[idx].id;
+    if (flags) *flags = g_madt_cpus[idx].flags;
+    if (is_x2apic) *is_x2apic = g_madt_cpus[idx].is_x2;
+    return 0;
 }
 
 void acpi_init(void *rsdp_addr)

@@ -197,6 +197,13 @@ static int elf_map_image(struct mmu_root *mmu, const uint8_t *data, size_t size,
 
         for (uint64_t p = 0; p < pages; p++)
         {
+            /* Loading multi-megabyte images sector-by-sector under
+               TCG can take seconds; yield periodically so the syscall
+               (IF off) does not monopolize this CPU - elf_load already
+               records the new mmu in cur->mmu, so a switch-out/resume
+               restores the right CR3 via the switch tail. */
+            if ((p & 0xFF) == 0 && sched_current())
+                sched_yield();
             uint64_t va = vstart + p * PAGE_SIZE;
             if (vmm_virt_to_phys_in(mmu, va) != 0)
                 continue;   /* page shared with a previous segment */

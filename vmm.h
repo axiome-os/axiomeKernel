@@ -47,6 +47,11 @@ int vmm_protect_page(struct mmu_root *root, uint64_t virt, uint32_t flags);
 int vmm_check_user_range(struct mmu_root *root, uint64_t virt, size_t len,
                          int write);
 
+/* Deferred frame return: quarantined until all CPUs ack the shootdown
+   generation for its unmap (SMP TLB safety). */
+void vmm_free_frame_deferred(uint64_t phys);
+void vmm_tlb_reap(void);
+
 struct mmu_root *vmm_kernel_root(void);
 struct mmu_root *vmm_new_user_root(void);
 struct mmu_root *vmm_clone_root(struct mmu_root *src);

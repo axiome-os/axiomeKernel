@@ -3,21 +3,35 @@
 #include "hal/cshim.h"
 
 #define IA32_APIC_BASE_MSR 0x1B
+#define IA32_TSC_DEADLINE_MSR 0x6E0
 #define APIC_DEFAULT_BASE 0xFEE00000ULL
 
+/* MMIO register offsets (x2APIC MSRs are 0x800 + offset/16). */
 #define APIC_OFFSET_ID         0x020
+#define APIC_OFFSET_TPR        0x080
 #define APIC_OFFSET_EOI        0x0B0
+#define APIC_OFFSET_LDR        0x0D0
+#define APIC_OFFSET_DFR        0x0E0
 #define APIC_OFFSET_SPURIOUS   0x0F0
+#define APIC_OFFSET_ESR        0x280
+#define APIC_OFFSET_ICR_LO     0x300
+#define APIC_OFFSET_ICR_HI     0x310
 #define APIC_OFFSET_LVT_TIMER  0x320
+#define APIC_OFFSET_LVT_PERF   0x340
+#define APIC_OFFSET_LVT_LINT0  0x350
+#define APIC_OFFSET_LVT_LINT1  0x360
+#define APIC_OFFSET_LVT_ERROR  0x370
 #define APIC_OFFSET_TIMER_INIT 0x380
 #define APIC_OFFSET_TIMER_CUR  0x390
 #define APIC_OFFSET_TIMER_DIV  0x3E0
 
 #define APIC_SPURIOUS_ENABLE (1 << 8)
 #define APIC_LVT_PERIODIC    (1 << 17)
-#define APIC_LVT_ONESHOT     0
+#define APIC_LVT_TSC_DEADLINE (2 << 17)
 #define APIC_LVT_MASKED      (1 << 16)
 #define APIC_TIMER_DIV16     3
+#define APIC_VECTOR_TIMER    0x20
+#define APIC_VECTOR_ERROR    0xFE
 
 /* PIT channel 2 ports used for APIC calibration. */
 #define PIT_CH2_DATA  0x42
@@ -33,12 +47,18 @@
 #define PIT_CALIB_COUNT     ((PIT_HZ * PIT_CALIBRATE_MS) / 1000)  /* ~35795 */
 
 static volatile uint32_t *apic_base;
+/* Global 1 kHz tick count. Only the BSP increments it (every CPU has its
+   own LAPIC timer now); wall-clock fallback code reads the BSP value. */
 static volatile uint64_t timer_ticks;
 
 /* Nanoseconds per APIC tick, scaled by 2^20 to avoid floating point.
    Set once during apic_calibrate(); used by apic_ticks_to_ns(). */
 static uint64_t ns_per_tick_scaled; /* ns * 2^20 per tick */
-static uint64_t ticks_per_ms;       /* APIC ticks per millisecond */
+static uint64_t ticks_per_ms;       /* APIC bus ticks (div16) per ms */
+static uint32_t g_timer_reload;     /* periodic reload in bus ticks */
+static uint64_t g_tsc_deadline_per_tick; /* 0 = periodic APIC timer mode */
+static int g_x2apic_wanted;         /* cmdline/CPUID decision at apic_init */
+static int s_x2_hw;                 /* this LAPIC is in x2APIC (MSR) mode */
 
 static uint8_t inb(uint16_t port)
 {
@@ -66,20 +86,76 @@ static void wrmsr(uint32_t msr, uint64_t value)
     __asm__ volatile("wrmsr" : : "a"(lo), "d"(hi), "c"(msr));
 }
 
+static uint64_t rdtsc(void)
+{
+    uint32_t lo, hi;
+    __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+    return ((uint64_t)hi << 32) | lo;
+}
+
 static void apic_write(unsigned int reg, uint32_t val)
 {
-    apic_base[reg / 4] = val;
+    if (s_x2_hw)
+        wrmsr(0x800 + reg / 16, val);
+    else
+        apic_base[reg / 4] = val;
 }
 
 static uint32_t apic_read(unsigned int reg)
 {
+    if (s_x2_hw)
+        return (uint32_t)rdmsr(0x800 + reg / 16);
     return apic_base[reg / 4];
+}
+
+int apic_use_x2apic(void)
+{
+    return s_x2_hw;
+}
+
+uint32_t apic_get_id(void)
+{
+    if (s_x2_hw)
+        return (uint32_t)rdmsr(0x802);
+    if (apic_base)
+        return apic_read(APIC_OFFSET_ID) >> 24;
+    /* Pre-init fallback: CPUID leaf 1 EBX bits 31:24 (initial APIC id). */
+    uint32_t eax, ebx, ecx, edx;
+    __asm__ volatile("cpuid"
+                     : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
+                     : "a"(1u));
+    return ebx >> 24;
+}
+
+void apic_eoi(void)
+{
+    apic_write(APIC_OFFSET_EOI, 0);
+}
+
+void apic_error_handler(void)
+{
+    /* SDM: writing 0 to ESR sends the current ESR value to the ISR and
+       resets it; read ESR twice before EOI. */
+    apic_write(APIC_OFFSET_ESR, 0);
+    (void)apic_read(APIC_OFFSET_ESR);
+    (void)apic_read(APIC_OFFSET_ESR);
+    apic_eoi();
 }
 
 void apic_timer_tick(void)
 {
+    struct cpu *c = cpu_current();
+
+    /* TSC-deadline mode: rearm before EOI so a long handler cannot skip
+       a period (the deadline comparison is >=, stuck-at-past would fire
+       immediately on EOI if we rearmed late). */
+    if (g_tsc_deadline_per_tick)
+        wrmsr(IA32_TSC_DEADLINE_MSR, rdtsc() + g_tsc_deadline_per_tick);
+
     apic_eoi();
-    timer_ticks++;
+    if (c->id == 0)
+        timer_ticks++;
+    c->ticks++;
 }
 
 /* Measure the real tick->ns conversion factor against the PIT once IRQs are
@@ -160,7 +236,7 @@ static void apic_calibrate(void)
 
     /* Set APIC timer to one-shot masked, divisor 16, max count. */
     apic_write(APIC_OFFSET_TIMER_DIV, APIC_TIMER_DIV16);
-    apic_write(APIC_OFFSET_LVT_TIMER, 0x20 | APIC_LVT_MASKED | APIC_LVT_ONESHOT);
+    apic_write(APIC_OFFSET_LVT_TIMER, 0x20 | APIC_LVT_MASKED);
     apic_write(APIC_OFFSET_TIMER_INIT, 0xFFFFFFFFU);
 
     /* Wait for PIT OUT to go high (bit 5 of port 0x61), bounded so a
@@ -187,15 +263,85 @@ static void apic_calibrate(void)
            (unsigned long)raw_ticks_per_ms);
 }
 
+/* Program the calling CPU's timer from g_timer_reload / TSC-deadline
+   availability. Divider and initial count go last (per the OSDev APIC
+   timer guidance: programming INITCNT before the LVT can leave some
+   hardware with a running counter that never interrupts). */
+static void apic_program_timer(struct cpu *cpu)
+{
+    uint32_t reload = g_timer_reload ? g_timer_reload
+                                     : (uint32_t)ticks_per_ms;
+    int use_deadline = (cpu->features & CPU_FEAT_TSC_DEADLINE) &&
+                       cpu->tsc_hz != 0;
+
+    apic_write(APIC_OFFSET_TIMER_DIV, APIC_TIMER_DIV16);
+    if (use_deadline)
+    {
+        uint64_t per_tick = cpu->tsc_hz / 1000;
+        if (per_tick < 1000)
+            per_tick = 1000;
+        g_tsc_deadline_per_tick = per_tick;
+        apic_write(APIC_OFFSET_LVT_TIMER,
+                   APIC_VECTOR_TIMER | APIC_LVT_TSC_DEADLINE);
+        wrmsr(IA32_TSC_DEADLINE_MSR, rdtsc() + per_tick);
+    }
+    else
+    {
+        g_tsc_deadline_per_tick = 0;
+        apic_write(APIC_OFFSET_LVT_TIMER,
+                   APIC_VECTOR_TIMER | APIC_LVT_PERIODIC);
+        apic_write(APIC_OFFSET_TIMER_INIT, reload);
+    }
+}
+
 /* Start the periodic local APIC timer.  count is in APIC bus cycles
    (divisor 16).  Pass 0 to use the calibrated 1 ms period. */
 void apic_timer_start(uint32_t count)
 {
-    if (count == 0)
-        count = (uint32_t)ticks_per_ms;   /* 1 ms per tick */
-    apic_write(APIC_OFFSET_TIMER_DIV, APIC_TIMER_DIV16);
-    apic_write(APIC_OFFSET_LVT_TIMER, 0x20 | APIC_LVT_PERIODIC);
-    apic_write(APIC_OFFSET_TIMER_INIT, count);
+    if (count)
+        g_timer_reload = count;
+    else if (ticks_per_ms)
+        g_timer_reload = (uint32_t)ticks_per_ms;
+    apic_program_timer(cpu_current());
+}
+
+void apic_cpu_init(struct cpu *cpu)
+{
+    uint64_t apic_msr = rdmsr(IA32_APIC_BASE_MSR);
+
+    apic_msr |= (1ULL << 11); /* software enable */
+    if (g_x2apic_wanted)
+        apic_msr |= (1ULL << 10); /* x2APIC mode (EXT) */
+    wrmsr(IA32_APIC_BASE_MSR, apic_msr);
+    if (g_x2apic_wanted)
+        s_x2_hw = 1;
+
+    /* Quiesce every LVT, then route the error LVT to its handler vector.
+       Delivering an error we never service would wedge the ESR. */
+    apic_write(APIC_OFFSET_LVT_TIMER, APIC_LVT_MASKED);
+    apic_write(APIC_OFFSET_LVT_PERF, APIC_LVT_MASKED);
+    apic_write(APIC_OFFSET_LVT_LINT0, APIC_LVT_MASKED);
+    apic_write(APIC_OFFSET_LVT_LINT1, APIC_LVT_MASKED);
+    apic_write(APIC_OFFSET_LVT_ERROR, APIC_VECTOR_ERROR);
+
+    /* Flat destination model: DFR=0xFFFFFFFF (flat), LDR holds this
+       CPU's one-hot logical destination (bit cpu->id of the top byte).
+       In x2APIC mode DFR/LDR are reserved MSRs (writes #GP), and
+       delivery is by full APIC ID anyway - skip both there. */
+    if (!g_x2apic_wanted)
+    {
+        apic_write(APIC_OFFSET_DFR, 0xFFFFFFFFU);
+        uint32_t ldr_mask = cpu->id < 8 ? (1U << cpu->id) : 0xFFU;
+        apic_write(APIC_OFFSET_LDR,
+                   (apic_read(APIC_OFFSET_LDR) & 0x00FFFFFFU) |
+                   (ldr_mask << 24));
+    }
+
+    apic_write(APIC_OFFSET_TPR, 0);
+    apic_write(APIC_OFFSET_SPURIOUS, 0xFF | APIC_SPURIOUS_ENABLE);
+    (void)apic_read(APIC_OFFSET_SPURIOUS);
+
+    apic_program_timer(cpu);
 }
 
 void apic_init(void)
@@ -203,34 +349,31 @@ void apic_init(void)
     timer_ticks = 0;
     ns_per_tick_scaled = 0;
     ticks_per_ms = 0;
+    g_timer_reload = 0;
+    g_tsc_deadline_per_tick = 0;
+    s_x2_hw = 0;
+    g_x2apic_wanted = cpu_want_x2apic();
 
     uintptr_t apic_phys = rdmsr(IA32_APIC_BASE_MSR) & 0xFFFFFF000ULL;
-    printk("APIC: base=0x%lx\n", (unsigned long)apic_phys);
+    printk("APIC: base=0x%lx mode=%s\n", (unsigned long)apic_phys,
+           g_x2apic_wanted ? "x2APIC" : "xAPIC");
 
     if (apic_phys == 0)
         apic_phys = APIC_DEFAULT_BASE;
 
+    /* Map before any x2APIC enable: MMIO works while still in xAPIC mode
+       and calibration below runs through it. */
     apic_base = (volatile uint32_t *)hal_mmio_map_phys(apic_phys, 0x1000);
-
-    uint64_t apic_msr = rdmsr(IA32_APIC_BASE_MSR);
-    apic_msr |= (1ULL << 11);
-    wrmsr(IA32_APIC_BASE_MSR, apic_msr);
-
-    apic_write(APIC_OFFSET_SPURIOUS, 0xFF | APIC_SPURIOUS_ENABLE);
-    apic_read(APIC_OFFSET_SPURIOUS);
 
     /* Mask legacy PIC — we use APIC exclusively. */
     __asm__ volatile("outb %0, %1" : : "a"((uint8_t)0xFF), "d"((uint16_t)0xA1));
     __asm__ volatile("outb %0, %1" : : "a"((uint8_t)0xFF), "d"((uint16_t)0x21));
 
     apic_calibrate();
+    apic_cpu_init(cpu_current());
 
-    printk("APIC: init complete\n");
-}
-
-void apic_eoi(void)
-{
-    apic_write(APIC_OFFSET_EOI, 0);
+    printk("APIC: init complete (timer %s)\n",
+           g_tsc_deadline_per_tick ? "TSC-deadline" : "periodic");
 }
 
 uint64_t apic_get_ticks(void)
@@ -251,4 +394,64 @@ uint64_t apic_ticks_to_ns(uint64_t ticks)
 {
     uint64_t hi = ticks >> 20, lo = ticks & 0xFFFFF;
     return hi * ns_per_tick_scaled + ((lo * ns_per_tick_scaled) >> 20);
+}
+
+/* ---- IPI helpers ---- */
+
+static void apic_wait_delivery(void)
+{
+    uint32_t guard = 1000000;
+    while ((apic_read(APIC_OFFSET_ICR_LO) & (1u << 12)) && --guard)
+        hal_cpu_pause();
+}
+
+static void apic_icr_write(uint32_t dest, uint32_t lo)
+{
+    if (s_x2_hw)
+    {
+        wrmsr(0x830, (((uint64_t)dest) << 32) | lo);
+    }
+    else
+    {
+        /* ICR high first: the low write is what dispatches the IPI. */
+        apic_write(APIC_OFFSET_ICR_HI, dest << 24);
+        apic_write(APIC_OFFSET_ICR_LO, lo);
+    }
+    apic_wait_delivery();
+}
+
+void apic_send_ipi(uint32_t apic_id, uint8_t vector)
+{
+    /* Fixed delivery (0<<8), physical mode (0<<11), level assert (1<<14)
+       so the IPI is not dropped as a deasserted level edge. */
+    apic_icr_write(apic_id, vector | (1u << 14));
+}
+
+void apic_send_ipi_all_but_self(uint8_t vector)
+{
+    if (s_x2_hw)
+    {
+        wrmsr(0x830, (2ULL << 18) | vector | (1u << 14));
+    }
+    else
+    {
+        apic_write(APIC_OFFSET_ICR_HI, 0);
+        apic_write(APIC_OFFSET_ICR_LO, vector | (2u << 18) | (1u << 14));
+    }
+    apic_wait_delivery();
+}
+
+void apic_send_init(uint32_t apic_id)
+{
+    /* INIT assert (delivery 101<<8, level, trigger) then deassert
+       (level bit clear), per SDM 10.6 / OSDev SMP. */
+    apic_write(APIC_OFFSET_ESR, 0);
+    apic_icr_write(apic_id, 0x0000C500u);
+    apic_icr_write(apic_id, 0x00008500u);
+}
+
+void apic_send_sipi(uint32_t apic_id, uint8_t vector)
+{
+    /* vector is the trampoline page number (phys >> 12). */
+    apic_icr_write(apic_id, 0x00000600u | vector);
 }

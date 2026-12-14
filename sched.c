@@ -8,22 +8,38 @@
 #include "hal/cshim.h"
 #include "drm/axw_dev.h"
 #include "signal.h"
+#include "cpu.h"
+#include "smp.h"
+#include "spinlock.h"
 
 void context_switch(uint64_t *old_rsp, uint64_t new_rsp, uint64_t new_kstack_top);
 extern void user_iret_stub(void);
 extern char bootstrap_stack_top;
 
-static struct thread *current;
+/* ---- SMP scheduler state ----
+   Each CPU owns a runqueue (struct cpu.rq): a circular list of the
+   threads assigned to it, including the running one. The idle thread is
+   per-CPU and not on any list. sched_current() reads the GS-based
+   per-CPU current pointer, so every caller site is unchanged.
+   Locking: s_sched_lock guards cross-CPU structures (zombie list, pid
+   counter, init-respawn state, placement/steal decisions); each
+   runqueue lock guards its list. Order is always sched -> rq (ascending
+   CPU id when two runqueues are held). Switch tails (yield/suspend/
+   exit) run with local IRQs off from pick through context_switch so a
+   timer IRQ cannot nest into the hand-off; tick/wake use IRQ-safe
+   variants. A thread is marked RUNNING and installed as cpu->current
+   under its runqueue lock before the lock is dropped, so no other CPU
+   can pick it in the window before the switch. */
+static spinlock_t s_sched_lock = SPINLOCK_INIT;
 static struct thread main_thread;
-static struct thread idle_thread;
-static struct thread *ready_head;
-static struct thread *zombie_head;
-static int next_pid = 1;
+static struct thread *s_zombie_head;
+static int s_next_pid = 1;
+static uint64_t s_min_vruntime[AX_MAX_CPUS];
 
 /* The userspace init process. If it ever exits (killed or naturally), the
    scheduler respawns it on the next yield. */
 static struct thread *g_init_thread;
-static int g_init_dead;
+static volatile int g_init_dead;
 
 static void thread_init_vfs(struct thread *t)
 {
@@ -74,8 +90,10 @@ static void thread_ref_fd(struct vfs_file *f)
         struct pipe *p = (struct pipe *)f->node->priv;
         if (p)
         {
+            unsigned long pf = spin_lock_irq(&p->lock);
             if (f->node->type == VFS_PIPE_R) p->nreaders++;
             else if (f->node->type == VFS_PIPE_W) p->nwriters++;
+            spin_unlock_irq(&p->lock, pf);
         }
         f->node->refcount++;
     }
@@ -111,33 +129,40 @@ static void thread_close_fds(struct thread *t)
         else if (f->kind == FD_PIPE && f->node)
         {
             struct pipe *p = (struct pipe *)f->node->priv;
+            struct thread *wake_t = 0;
+            int do_free = 0;
             if (p)
             {
+                unsigned long pf = spin_lock_irq(&p->lock);
                 if (f->node->type == VFS_PIPE_R) p->nreaders--;
                 else if (f->node->type == VFS_PIPE_W) p->nwriters--;
-            }
-            if (f->node->refcount > 0) f->node->refcount--;
-            if (f->node->refcount == 0) kfree(f->node);
-            if (p)
-            {
+                int both_zero = (p->nreaders == 0 && p->nwriters == 0);
                 if (p->shared)
                 {
-                    if (p->dead && p->nreaders == 0 && p->nwriters == 0)
-                    {
-                        if (p->buf) kfree(p->buf);
-                        kfree(p);
-                    }
+                    if (p->dead && both_zero)
+                        do_free = 1;
                 }
-                else if (p->nreaders == 0 && p->nwriters == 0)
+                else if (both_zero)
                 {
-                    if (p->buf) kfree(p->buf);
-                    kfree(p);
+                    do_free = 1;
                 }
                 else if (p->wait_reader)
                 {
-                    sched_wake(p->wait_reader);
+                    wake_t = p->wait_reader;
                     p->wait_reader = 0;
                 }
+                spin_unlock_irq(&p->lock, pf);
+            }
+            if (f->node->refcount > 0) f->node->refcount--;
+            if (f->node->refcount == 0) kfree(f->node);
+            if (do_free)
+            {
+                if (p->buf) kfree(p->buf);
+                kfree(p);
+            }
+            else if (wake_t)
+            {
+                sched_wake(wake_t);
             }
         }
         f->used = 0;
@@ -157,20 +182,22 @@ static void thread_set_system(struct thread *t)
     t->caps_eff = t->caps_prm = t->caps_inh = 0xFFFFFFFFULL;
 }
 
-static struct thread *thread_find_by_pid(int pid);
-
-static struct thread *idle_ptr;
-
 static void sched_check_init(void);
 
 int sched_new_pid(void)
 {
-    return next_pid++;
+    return __atomic_add_fetch(&s_next_pid, 1, __ATOMIC_ACQ_REL) - 1;
+}
+
+struct thread *sched_current(void)
+{
+    struct cpu *cpu = cpu_current();
+    return cpu ? cpu->current : 0;
 }
 
 static void thread_trampoline(void)
 {
-    struct thread *t = current;
+    struct thread *t = sched_current();
     t->func(t->arg);
     sched_exit(0);
 }
@@ -185,45 +212,361 @@ static void idle_func(void *arg)
     }
 }
 
-void sched_init(void)
+/* ---- runqueue primitives (rq lock held by caller) ---- */
+
+static void rq_insert_locked(struct cpu *cpu, struct thread *t)
 {
-    current = &main_thread;
-    current->state = THREAD_RUNNING;
-    current->priority = 1;
-    current->quantum = THREAD_QUANTUM;
-    current->func = 0;
-    current->arg = 0;
-    current->next = current;
-    current->prev = current;
-    current->stack_base = 0;
-    current->kstack_top = (uint64_t)&bootstrap_stack_top;
-    current->mmu = vmm_kernel_root();
-    current->pid = sched_new_pid();
-    current->parent_pid = 0;
-    current->exit_status = 0;
-    __builtin_strcpy(current->name, "main");
-    thread_set_system(current);
+    if (!cpu->rq.head)
+    {
+        t->next = t;
+        t->prev = t;
+        cpu->rq.head = t;
+        return;
+    }
+    t->next = cpu->rq.head;
+    t->prev = cpu->rq.head->prev;
+    cpu->rq.head->prev->next = t;
+    cpu->rq.head->prev = t;
+}
 
-    ready_head = current;
+static void rq_remove_locked(struct cpu *cpu, struct thread *t)
+{
+    if (t->next == t)
+    {
+        cpu->rq.head = 0;
+    }
+    else
+    {
+        t->prev->next = t->next;
+        t->next->prev = t->prev;
+        if (cpu->rq.head == t)
+            cpu->rq.head = t->next;
+    }
+    t->next = t;
+    t->prev = t;
+}
 
-    idle_thread.state = THREAD_READY;
-    idle_thread.priority = 0;
-    idle_thread.quantum = THREAD_QUANTUM;
-    idle_thread.func = idle_func;
-    idle_thread.arg = 0;
-    __builtin_strcpy(idle_thread.name, "idle");
-    idle_thread.next = 0;
-    idle_thread.prev = 0;
-    idle_thread.stack_base = 0;
-    idle_thread.mmu = vmm_kernel_root();
-    idle_thread.pid = sched_new_pid();
-    idle_thread.parent_pid = 0;
-    idle_thread.exit_status = 0;
-    thread_set_system(&idle_thread);
+/* Runnable = READY + RUNNING: placement/balance decisions must see a
+   CPU running a busy thread as loaded, not empty (the idle thread is
+   unlisted, so a lone RUNNING thread counts 1 here). */
+static int rq_runnable_count_locked(struct cpu *cpu)
+{
+    int n = 0;
+    struct thread *head = cpu->rq.head;
+    if (!head)
+        return 0;
+    struct thread *t = head;
+    do {
+        if (t->state == THREAD_READY || t->state == THREAD_RUNNING)
+            n++;
+        t = t->next;
+    } while (t != head);
+    return n;
+}
 
-    idle_ptr = &idle_thread;
+static int rq_runnable_count(struct cpu *cpu)
+{
+    spin_lock(&cpu->rq.lock);
+    int n = rq_runnable_count_locked(cpu);
+    spin_unlock(&cpu->rq.lock);
+    return n;
+}
 
-    klog("Sched: initialized\n");
+/* Pick: highest priority class first; within the class, lowest
+   vruntime; rotation order (scan from just after the outgoing thread)
+   breaks vruntime ties. Priority 0 is reserved for idle-class work
+   (the per-CPU idle thread is unlisted and remains the fallback).
+   vruntime is charged by tick delta at switch-out with a minimum
+   charge of 1 per slice (see sched_switch_tail) - busy-yielding
+   threads therefore always accrue vruntime and cannot pin it at 0
+   and starve everyone else, which a plain min-vruntime pick with
+   quantum-remainder accounting did during bring-up. */
+static struct thread *rq_pick_locked(struct cpu *cpu, struct thread *start_after)
+{
+    struct thread *head = cpu->rq.head;
+    struct thread *best = 0;
+    if (!head)
+        return 0;
+    /* start_after may be the idle thread, which is not on the list
+       (its next is NULL) - start at head in that case. */
+    struct thread *t = head;
+    if (start_after && start_after != cpu->idle &&
+        start_after->cpu_id == (int)cpu->id)
+        t = start_after->next;
+    struct thread *begin = t;
+    do {
+        if (t->state == THREAD_READY &&
+            ((t->affinity >> cpu->id) & 1ULL))
+        {
+            if (!best || t->priority > best->priority ||
+                (t->priority == best->priority && t->vruntime < best->vruntime))
+                best = t;
+        }
+        t = t->next;
+    } while (t != begin);
+    return best;
+}
+
+static int thread_is_any_idle(struct thread *t)
+{
+    uint32_t n = cpu_count();
+    for (uint32_t i = 0; i < n; i++)
+    {
+        if (g_cpus[i].idle == t)
+            return 1;
+    }
+    return 0;
+}
+
+/* Notify a CPU that work may be waiting (wakes it from HLT via IPI). */
+static void sched_notify_cpu(struct cpu *target)
+{
+    struct cpu *me = cpu_current();
+    if (target && target != me && cpu_is_online(target->id))
+        smp_send_reschedule(target->id);
+}
+
+/* Choose a runqueue for a fresh/woken thread: among affine online CPUs,
+   the one with the fewest READY threads (wakeup placement). Caller holds
+   s_sched_lock; per-CPU counts are read under each rq lock in order. */
+static uint32_t sched_choose_cpu(uint64_t affinity)
+{
+    uint64_t mask = affinity & cpu_online_mask();
+    if (!mask)
+        mask = cpu_online_mask();
+    if (!mask)
+        return 0;
+
+    uint32_t best = 0;
+    int best_count = -1;
+    uint32_t n = cpu_count();
+    for (uint32_t i = 0; i < n; i++)
+    {
+        if (!cpu_is_online(i) || !(mask & (1ULL << i)))
+            continue;
+        spin_lock(&g_cpus[i].rq.lock);
+        int c = rq_runnable_count_locked(&g_cpus[i]);
+        spin_unlock(&g_cpus[i].rq.lock);
+        if (best_count < 0 || c < best_count)
+        {
+            best_count = c;
+            best = i;
+        }
+    }
+    return best;
+}
+
+/* Enqueue a new thread on its chosen CPU. Takes s_sched_lock. */
+static void sched_enqueue(struct thread *t)
+{
+    unsigned long flags = spin_lock_irq(&s_sched_lock);
+    uint32_t cpu_id = sched_choose_cpu(t->affinity);
+    struct cpu *cpu = &g_cpus[cpu_id];
+
+    t->cpu_id = (int)cpu_id;
+    t->vruntime = s_min_vruntime[cpu_id];
+    spin_lock(&cpu->rq.lock);
+    rq_insert_locked(cpu, t);
+    spin_unlock(&cpu->rq.lock);
+    int was_idle = cpu->current == cpu->idle;
+    spin_unlock_irq(&s_sched_lock, flags);
+
+    if (was_idle)
+        sched_notify_cpu(cpu);
+}
+
+/* Move a READY/BLOCKED thread to a specific CPU (best-effort: a
+   thread that became RUNNING in the meantime is left alone). Caller
+   holds no locks. The thread's vruntime is clamped to the target's
+   min_vruntime so a migrant cannot monopolize on arrival. */
+static int sched_migrate_to(struct thread *t, uint32_t to)
+{
+    if (!t || t->cpu_id < 0 || (uint32_t)t->cpu_id >= cpu_count())
+        return -1;
+    if (to == (uint32_t)t->cpu_id)
+        return (int)to;
+    struct cpu *from = &g_cpus[t->cpu_id];
+
+    /* Lock both runqueues in ascending id order (sched lock order).
+       Preempt-disable around the move: callers may run with IF on and
+       plain rq locks, and a timer yield mid-move would switch away
+       with locks held. The tick's trylock sleep-scan makes this
+       deadlock-free (it skips rather than spins). */
+    struct cpu *lo = to < (uint32_t)t->cpu_id ? &g_cpus[to] : from;
+    struct cpu *hi = to < (uint32_t)t->cpu_id ? from : &g_cpus[to];
+    cpu_preempt_disable();
+    spin_lock(&lo->rq.lock);
+    spin_lock(&hi->rq.lock);
+    if (t->state == THREAD_READY || t->state == THREAD_BLOCKED)
+    {
+        rq_remove_locked(from, t);
+        t->cpu_id = (int)to;
+        if (t->vruntime < s_min_vruntime[to])
+            t->vruntime = s_min_vruntime[to];
+        rq_insert_locked(&g_cpus[to], t);
+        g_cpus[to].migrations++;
+    }
+    spin_unlock(&hi->rq.lock);
+    spin_unlock(&lo->rq.lock);
+    cpu_preempt_enable();
+    return (int)to;
+}
+
+/* Move a READY/BLOCKED thread to the least-loaded affine CPU. Returns
+   the new cpu id, or -1 when the thread is RUNNING (deferred: takes
+   effect when the thread next blocks or is stolen after a yield). */
+static int sched_migrate(struct thread *t)
+{
+    if (!t)
+        return -1;
+    return sched_migrate_to(t, sched_choose_cpu(t->affinity));
+}
+
+/* Work stealing core. Finds the busiest other runqueue (preferring a
+   victim on a different physical core over an SMT sibling when it is
+   nearly as busy), moves its best READY+affine thread here, and returns
+   it. min_advantage is the runnable-count lead the victim must have
+   over this CPU (0 from switch tails, which only call when locally
+   empty; 2 from the periodic balancer). With mark_running set (switch
+   tails, IRQs off), the thread is installed as current under the locks
+   before returning; without it (timer tick), it stays READY in the
+   local queue and the next pick/yield consumes it. Plain locks
+   throughout (callers are in IRQ-off context). */
+static struct thread *sched_steal_move(struct cpu *cpu, int mark_running,
+                                        int min_advantage)
+{
+    uint32_t n = cpu_count();
+    struct cpu *victim = 0;
+    struct cpu *victim_ns = 0;
+    int victim_count = 0;
+    int victim_ns_count = 0;
+
+    int local_count = rq_runnable_count(cpu);
+
+    spin_lock(&s_sched_lock);
+    for (uint32_t i = 0; i < n; i++)
+    {
+        if (i == cpu->id || !cpu_is_online(i))
+            continue;
+        spin_lock(&g_cpus[i].rq.lock);
+        int c = rq_runnable_count_locked(&g_cpus[i]);
+        spin_unlock(&g_cpus[i].rq.lock);
+        if (c > victim_count)
+        {
+            victim_count = c;
+            victim = &g_cpus[i];
+        }
+        if (g_cpus[i].phys_core_id != cpu->phys_core_id && c > victim_ns_count)
+        {
+            victim_ns_count = c;
+            victim_ns = &g_cpus[i];
+        }
+    }
+    /* Prefer a non-sibling victim when it is comparably loaded. */
+    if (victim_ns && victim_ns_count >= 2)
+        victim = victim_ns;
+    if (!victim || victim_count < local_count + min_advantage)
+    {
+        spin_unlock(&s_sched_lock);
+        return 0;
+    }
+
+    struct cpu *lo = cpu->id < victim->id ? cpu : victim;
+    struct cpu *hi = cpu->id < victim->id ? victim : cpu;
+    spin_lock(&lo->rq.lock);
+    spin_lock(&hi->rq.lock);
+
+    struct thread *cand = 0;
+    struct thread *head = victim->rq.head;
+    if (head)
+    {
+        struct thread *t = head;
+        do {
+            if (t->state == THREAD_READY &&
+                ((t->affinity >> cpu->id) & 1ULL) &&
+                (!cand || t->priority > cand->priority ||
+                 (t->priority == cand->priority && t->vruntime < cand->vruntime)))
+                cand = t;
+            t = t->next;
+        } while (t != head);
+    }
+    if (cand)
+    {
+        rq_remove_locked(victim, cand);
+        cand->cpu_id = (int)cpu->id;
+        if (cand->vruntime < s_min_vruntime[cpu->id])
+            cand->vruntime = s_min_vruntime[cpu->id];
+        rq_insert_locked(cpu, cand);
+        cpu->migrations++;
+        if (mark_running)
+        {
+            cand->state = THREAD_RUNNING;
+            cand->last_tick = cpu->ticks;
+            cpu->current = cand;
+        }
+    }
+
+    spin_unlock(&hi->rq.lock);
+    spin_unlock(&lo->rq.lock);
+    spin_unlock(&s_sched_lock);
+    return cand;
+}
+
+/* Switch-tail steal: installs the victim as current atomically. */
+static struct thread *sched_try_steal(struct cpu *cpu)
+{
+    return sched_steal_move(cpu, 1, 0);
+}
+
+/* Periodic balancing (timer tick, every 256 ticks): if this CPU is
+   under-loaded vs. the busiest, pull one READY thread over (move-only;
+   the timer wrapper's yield check picks it up). */
+static void sched_balance(struct cpu *cpu)
+{
+    if (cpu_count() <= 1)
+        return;
+    if (sched_steal_move(cpu, 0, 2))
+        cpu->need_reschedule = 1;
+}
+
+/* Charge a thread for the slice it just ran: tick delta since its
+   switch-in stamp, minimum 1 so voluntary yielders cannot free-ride
+   at zero cost (that zero-charge loophole is what starved the main
+   thread under min-vruntime picking). Also restamps last_tick.
+   Self-pick returns in yield/suspend must charge through here too -
+   leaving a stale stamp makes the next switch-out charge one giant
+   delta and buries the thread's vruntime for thousands of slices. */
+static void sched_charge(struct cpu *cpu, struct thread *t)
+{
+    if (!t)
+        return;
+    if (t != cpu->idle)
+    {
+        uint64_t delta = (t->last_tick && cpu->ticks > t->last_tick)
+                         ? cpu->ticks - t->last_tick : 1;
+        t->vruntime += delta;
+    }
+    t->last_tick = cpu->ticks;
+}
+
+/* Common switch tail: local IRQs are off, next is already installed as
+   cpu->current and marked RUNNING under its runqueue lock. Never
+   returns to `old`. */
+static void sched_switch_tail(struct cpu *cpu, struct thread *old,
+                              struct thread *next)
+{
+    sched_charge(cpu, old);
+    next->last_tick = cpu->ticks;
+    if (next != cpu->idle)
+    {
+        next->quantum = THREAD_QUANTUM;
+        s_min_vruntime[cpu->id] = next->vruntime;
+    }
+    cpu->context_switches++;
+    vmm_switch(next->mmu);
+    save_fpu_state((void *)old->fpu_area);
+    restore_fpu_state((void *)next->fpu_area);
+    context_switch(&old->rsp, next->rsp, next->kstack_top);
 }
 
 /* Fill t->fpu_area with a default FXSAVE image (cwd=0x37f, MXCSR=0x1f80,
@@ -266,6 +609,7 @@ struct thread *sched_spawn(void (*func)(void*), void *arg, const char *name)
     t->state = THREAD_READY;
     t->priority = 1;
     t->quantum = THREAD_QUANTUM;
+    t->affinity = ~0ULL;
     t->func = func;
     t->arg = arg;
     t->stack_base = stack;
@@ -282,19 +626,7 @@ struct thread *sched_spawn(void (*func)(void*), void *arg, const char *name)
     t->name[i] = 0;
     thread_init_vfs(t);
 
-    if (ready_head)
-    {
-        t->next = ready_head;
-        t->prev = ready_head->prev;
-        ready_head->prev->next = t;
-        ready_head->prev = t;
-    }
-    else
-    {
-        t->next = t;
-        t->prev = t;
-        ready_head = t;
-    }
+    sched_enqueue(t);
 
     klog("Sched: spawned '%s' rsp=0x%lx\n", t->name, t->rsp);
     return t;
@@ -343,6 +675,8 @@ struct thread *sched_spawn_user_in(struct mmu_root *mmu, void *rip, void *user_r
     *--rsp = r14;
     *--rsp = r15;
 
+    struct thread *parent = sched_current();
+
     t->rsp = (uint64_t)rsp;
     t->user_rsp = (uint64_t)user_rsp;
     t->ustack_base = ustack_base;
@@ -351,58 +685,45 @@ struct thread *sched_spawn_user_in(struct mmu_root *mmu, void *rip, void *user_r
     t->state = THREAD_READY;
     t->priority = 1;
     t->quantum = THREAD_QUANTUM;
+    t->affinity = parent ? parent->affinity : ~0ULL;
     t->func = 0;
     t->arg = 0;
     t->stack_base = stack;
     t->kstack_top = (uint64_t)stack + THREAD_STACK_SIZE;
     t->mmu = mmu;
     t->pid = sched_new_pid();
-    t->parent_pid = (current ? current->pid : 0);
+    t->parent_pid = parent ? parent->pid : 0;
     t->exit_status = 0;
     int i;
     for (i = 0; name[i] && i < 15; i++)
         t->name[i] = name[i];
     t->name[i] = 0;
     thread_init_vfs(t);
-    thread_inherit_vfs(t, current);
+    thread_inherit_vfs(t, parent);
 
     /* Inherit the full security context from the spawning (parent) thread.
        fork: child == parent context. spawn: child inherits unless a SYSTEM
        role overrides at exec time (not needed here). */
+    if (parent)
     {
-        struct thread *parent = current;
-        if (parent)
-        {
-            t->uid = parent->uid;   t->euid = parent->euid; t->suid = parent->suid;
-            t->gid = parent->gid;   t->egid = parent->egid; t->sgid = parent->sgid;
-            t->role     = parent->role;
-            t->caps_eff = parent->caps_eff;
-            t->caps_prm = parent->caps_prm;
-            t->caps_inh = parent->caps_inh;
-        }
+        t->uid = parent->uid;   t->euid = parent->euid; t->suid = parent->suid;
+        t->gid = parent->gid;   t->egid = parent->egid; t->sgid = parent->sgid;
+        t->role     = parent->role;
+        t->caps_eff = parent->caps_eff;
+        t->caps_prm = parent->caps_prm;
+        t->caps_inh = parent->caps_inh;
     }
 
-    if (ready_head)
-    {
-        t->next = ready_head;
-        t->prev = ready_head->prev;
-        ready_head->prev->next = t;
-        ready_head->prev = t;
-    }
-    else
-    {
-        t->next = t;
-        t->prev = t;
-        ready_head = t;
-    }
+    sched_enqueue(t);
 
-    klog("Sched: spawned user thread '%s' pid=%d rsp=0x%lx\n", t->name, t->pid, t->rsp);    return t;
+    klog("Sched: spawned user thread '%s' pid=%d rsp=0x%lx\n", t->name, t->pid, t->rsp);
+    return t;
 }
 
 int sched_set_current_image(struct mmu_root *mmu, void *rip, void *user_rsp,
                             uint64_t rflags, const char *name)
 {
-    struct thread *t = current;
+    struct thread *t = sched_current();
     if (!t || !t->syscall_iret)
         return -1;
     struct mmu_root *old = t->mmu;
@@ -421,30 +742,98 @@ int sched_set_current_image(struct mmu_root *mmu, void *rip, void *user_rsp,
     return 0;
 }
 
+/* Find a thread by pid. Caller holds s_sched_lock (find_locked), or use
+   the public wrapper. Scans the main thread, per-CPU idles, and every
+   runqueue (running threads are on their CPU's list). */
+static struct thread *thread_find_locked(int pid)
+{
+    if (pid <= 0)
+        return 0;
+    if (main_thread.pid == pid)
+        return &main_thread;
+    uint32_t n = cpu_count();
+    for (uint32_t i = 0; i < n; i++)
+    {
+        if (g_cpus[i].idle && g_cpus[i].idle->pid == pid)
+            return g_cpus[i].idle;
+    }
+    for (uint32_t i = 0; i < n; i++)
+    {
+        struct cpu *cpu = &g_cpus[i];
+        spin_lock(&cpu->rq.lock);
+        struct thread *head = cpu->rq.head;
+        struct thread *found = 0;
+        if (head)
+        {
+            struct thread *t = head;
+            do {
+                if (t->pid == pid)
+                {
+                    found = t;
+                    break;
+                }
+                t = t->next;
+            } while (t != head);
+        }
+        spin_unlock(&cpu->rq.lock);
+        if (found)
+            return found;
+    }
+    return 0;
+}
+
+static struct thread *thread_find_by_pid(int pid)
+{
+    unsigned long flags = spin_lock_irq(&s_sched_lock);
+    struct thread *t = thread_find_locked(pid);
+    spin_unlock_irq(&s_sched_lock, flags);
+    return t;
+}
+
+struct thread *sched_find_by_pid(int pid)
+{
+    return thread_find_by_pid(pid);
+}
+
+/* Free a zombie's resources (list unlinking is the caller's job, under
+   s_sched_lock). */
+static void thread_free_zombie(struct thread *z)
+{
+    if (z->stack_base)
+    {
+        uint64_t stack_frames = (THREAD_STACK_SIZE + PAGE_SIZE - 1) / PAGE_SIZE;
+        pmm_free_frames(z->stack_base, stack_frames);
+        z->stack_base = 0;
+    }
+    vmm_free_root(z->mmu);
+    z->mmu = 0;
+    kfree(z);
+}
+
 static void reap_zombies(void)
 {
+    /* Fast path: idle threads yield every wakeup; most calls find no
+       zombies. A stale empty read just defers reaping to the next
+       yield, which is always soon. */
+    if (!s_zombie_head)
+        return;
+    struct thread *orphans = 0;
+    unsigned long flags = spin_lock_irq(&s_sched_lock);
     struct thread *prev = 0;
-    struct thread *z = zombie_head;
+    struct thread *z = s_zombie_head;
     while (z)
     {
         struct thread *nxt = z->next;
-        /* Keep zombies whose parent is still alive so it can waitpid() them.
-           Orphans (parent gone) or parentless threads are reaped here. */
-        if (z->parent_pid == 0 || !thread_find_by_pid(z->parent_pid))
+        /* Keep zombies whose parent is still alive so it can waitpid()
+           them. Orphans (parent gone) or parentless threads are reaped. */
+        if (z->parent_pid == 0 || !thread_find_locked(z->parent_pid))
         {
-            if (z->stack_base)
-            {
-                uint64_t stack_frames = (THREAD_STACK_SIZE + PAGE_SIZE - 1) / PAGE_SIZE;
-                pmm_free_frames(z->stack_base, stack_frames);
-                z->stack_base = 0;
-            }
-            vmm_free_root(z->mmu);
-            z->mmu = 0;
-            kfree(z);
             if (prev)
                 prev->next = nxt;
             else
-                zombie_head = nxt;
+                s_zombie_head = nxt;
+            z->next = orphans;
+            orphans = z;
         }
         else
         {
@@ -452,55 +841,77 @@ static void reap_zombies(void)
         }
         z = nxt;
     }
+    spin_unlock_irq(&s_sched_lock, flags);
+
+    while (orphans)
+    {
+        struct thread *next = orphans->next;
+        thread_free_zombie(orphans);
+        orphans = next;
+    }
 }
 
 void sched_yield(void)
 {
+    struct cpu *cpu = cpu_current();
+    struct thread *old = cpu ? cpu->current : 0;
+    if (!old)
+        return;
+    if (cpu_preempt_disabled())
+        return;
+    cpu->need_reschedule = 0;
+
     reap_zombies();
     sched_check_init();
 
-    if (!ready_head)
+    old = cpu->current;
+    if (!old)
         return;
 
-    struct thread *old = current;
+    hal_cpu_irq_disable();
+    spin_lock(&cpu->rq.lock);
     old->state = THREAD_READY;
-    old->quantum = THREAD_QUANTUM;
+    struct thread *next = rq_pick_locked(cpu, old);
+    if (next)
+    {
+        /* Mark under the same lock hold as the pick: otherwise another
+           CPU could steal this READY thread in the window and run it
+           concurrently (double execution corrupts its kernel stack). */
+        next->state = THREAD_RUNNING;
+        cpu->current = next;
+    }
+    spin_unlock(&cpu->rq.lock);
 
-    struct thread *next = old->next;
-    while (next != old && next->state != THREAD_READY)
-        next = next->next;
+    if (!next)
+        next = sched_try_steal(cpu); /* marks RUNNING/current itself */
 
-    if (next->state != THREAD_READY)
-        next = &idle_thread;
-
-    /* Self-switch: no other ready thread. Switching to ourselves would load
-       rsp from current->rsp, which for the idle thread is still the initial
-       0 until its first switch-out saves it — crashing into a double fault
-       (observed when the timer first preempts during early boot). */
-    if (next == old || next->rsp == 0) {
+    if (!next)
+    {
+        next = cpu->idle;
+        if (next && next != old)
+        {
+            next->state = THREAD_RUNNING;
+            cpu->current = next;
+        }
+    }
+    if (!next || next == old)
+    {
+        old->state = THREAD_RUNNING;
         old->quantum = THREAD_QUANTUM;
+        sched_charge(cpu, old);
+        hal_cpu_irq_enable();
         return;
     }
-
-    current = next;
-    current->state = THREAD_RUNNING;
-    current->quantum = THREAD_QUANTUM;
-
-    /* CR3 must follow the thread switch even on the yield path (timer
-       preemption lands here): without this, a user thread first scheduled
-       via yield runs on the previous thread's address space and faults on
-       its first instruction fetch. suspend/exit paths already switch. */
-    vmm_switch(current->mmu);
-    /* Save the outgoing thread's FPU/SSE state, then make the new
-       context start from the new thread's saved state. */
-    save_fpu_state((void *)old->fpu_area);
-    restore_fpu_state((void *)current->fpu_area);
-    context_switch(&old->rsp, current->rsp, current->kstack_top);
+    sched_switch_tail(cpu, old, next);
 }
 
 void sched_exit(int status)
 {
-    struct thread *self = current;
+    struct cpu *cpu = cpu_current();
+    struct thread *self = cpu ? cpu->current : 0;
+    if (!self)
+        return;
+
     self->state = THREAD_ZOMBIE;
     self->exit_status = status;
     thread_close_fds(self);
@@ -508,55 +919,85 @@ void sched_exit(int status)
 
     if (self == g_init_thread)
     {
-        g_init_dead = 1;
+        __atomic_store_n(&g_init_dead, 1, __ATOMIC_RELEASE);
         klog("Sched: init (pid=%d) exited -- will respawn\n", self->pid);
     }
 
-    if (ready_head == self)
-    {
-        ready_head = self->next;
-        if (ready_head == self)
-            ready_head = 0;
-    }
-    if (ready_head)
-    {
-        self->prev->next = self->next;
-        self->next->prev = self->prev;
-    }
+    hal_cpu_irq_disable();
+    spin_lock(&s_sched_lock);
+    spin_lock(&cpu->rq.lock);
+    rq_remove_locked(cpu, self);
+    self->next = s_zombie_head;
+    s_zombie_head = self;
+    spin_unlock(&cpu->rq.lock);
 
-    self->next = zombie_head;
-    zombie_head = self;
-
+    /* Parent lookup scans every runqueue (thread_find_locked locks
+       them): it must not run while we hold our own rq lock, or it
+       would self-deadlock re-taking it. s_sched_lock stays held across
+       the drop/re-take so the zombie list stays consistent; the pick
+       below re-reads the list fresh. */
+    struct thread *parent = 0;
     if (self->parent_pid > 0)
+        parent = thread_find_locked(self->parent_pid);
+
+    spin_lock(&cpu->rq.lock);
+    struct thread *next = rq_pick_locked(cpu, 0);
+    if (next)
     {
-        struct thread *parent = thread_find_by_pid(self->parent_pid);
-        if (parent && parent->state == THREAD_BLOCKED)
-            parent->state = THREAD_READY;
+        next->state = THREAD_RUNNING;
+        cpu->current = next;
+    }
+    spin_unlock(&cpu->rq.lock);
+    spin_unlock(&s_sched_lock);
+
+    if (!next)
+        next = sched_try_steal(cpu); /* marks RUNNING/current itself */
+    if (!next)
+    {
+        next = cpu->idle;
+        if (next)
+        {
+            next->state = THREAD_RUNNING;
+            cpu->current = next;
+        }
+    }
+    if (!next || next == self)
+    {
+        /* Nowhere to go (only reachable before per-CPU idles exist):
+           park forever rather than resuming a zombie. */
+        for (;;)
+            hal_cpu_halt();
     }
 
-    struct thread *next = (ready_head ? ready_head : &idle_thread);
-    current = next;
-    current->state = THREAD_RUNNING;
-    current->quantum = THREAD_QUANTUM;
+    if (parent)
+        sched_wake(parent);
 
-    vmm_switch(current->mmu);
-    /* Save the outgoing thread's FPU/SSE state, then make the new
-       context start from the new thread's saved state. */
-    save_fpu_state((void *)self->fpu_area);
-    restore_fpu_state((void *)current->fpu_area);
-    context_switch(&self->rsp, current->rsp, current->kstack_top);
+    sched_switch_tail(cpu, self, next);
 }
 
 void sched_tick(void)
 {
-    if (current && current->quantum > 0)
-        current->quantum--;
+    struct cpu *cpu = cpu_current();
+    if (!cpu)
+        return;
+    struct thread *cur = cpu->current;
+    if (cur && cur->quantum > 0)
+        cur->quantum--;
 
-    /* Wake any threads whose sleep deadline has passed. */
+    /* Wake local sleepers whose deadline has passed. Sleeping threads
+       stay on their own CPU's runqueue, and every online CPU ticks, so
+       no cross-CPU scan is needed here. */
     uint64_t now = clock_mono_ns();
-    if (ready_head)
+    /* Trylock: if this CPU's interrupted thread holds the rq lock
+       (plain-lock sections such as migration), spinning here with IF
+       off would self-deadlock. Skipping one tick only delays sleeper
+       wakeups by 1 ms. */
+    if (!spin_trylock(&cpu->rq.lock))
+        return;
+    struct thread *head = cpu->rq.head;
+    if (head)
     {
-        struct thread *t = ready_head;
+        struct thread *t = head;
         do {
             if (t->state == THREAD_BLOCKED &&
                 t->sleep_deadline_ns != 0 &&
@@ -566,8 +1007,12 @@ void sched_tick(void)
                 t->state = THREAD_READY;
             }
             t = t->next;
-        } while (t != ready_head);
+        } while (t != head);
     }
+    spin_unlock(&cpu->rq.lock);
+
+    if ((cpu->ticks & 0xFF) == 0)
+        sched_balance(cpu);
 }
 
 /* Block the calling thread for at least ns nanoseconds.
@@ -576,49 +1021,23 @@ void sched_sleep_ns(uint64_t ns)
 {
     if (ns == 0)
         return;
-    current->sleep_deadline_ns = clock_mono_ns() + ns;
+    struct thread *cur = sched_current();
+    if (!cur)
+        return;
+    cur->sleep_deadline_ns = clock_mono_ns() + ns;
     sched_suspend();
-}
-
-struct thread *sched_current(void)
-{
-    return current;
-}
-
-static struct thread *thread_find_by_pid(int pid)
-{
-    if (pid <= 0)
-        return 0;
-    if (current && current->pid == pid)
-        return current;
-    if (main_thread.pid == pid)
-        return &main_thread;
-    if (idle_thread.pid == pid)
-        return &idle_thread;
-    if (!ready_head)
-        return 0;
-    struct thread *t = ready_head;
-    do {
-        if (t->pid == pid)
-            return t;
-        t = t->next;
-    } while (t != ready_head);
-    return 0;
-}
-
-struct thread *sched_find_by_pid(int pid)
-{
-    return thread_find_by_pid(pid);
 }
 
 void sched_mark_init(struct thread *t)
 {
+    unsigned long flags = spin_lock_irq(&s_sched_lock);
     g_init_thread = t;
+    spin_unlock_irq(&s_sched_lock, flags);
 }
 
 int sched_is_protected(struct thread *t)
 {
-    return (t == &main_thread || t == &idle_thread);
+    return (t == &main_thread || thread_is_any_idle(t));
 }
 
 /* Guard the kernel's own threads (main/idle) against being killed.
@@ -636,17 +1055,16 @@ int sched_protected_kill(struct thread *victim, struct thread *killer)
     return 0; /* unreachable */
 }
 
-/* If the userspace init process died, reap its zombie and respawn it. */
+/* If the userspace init process died, reap its zombie and respawn it.
+   The atomic exchange ensures exactly one CPU performs the respawn. */
 static void sched_check_init(void)
 {
-    if (!g_init_dead)
+    if (!__atomic_exchange_n(&g_init_dead, 0, __ATOMIC_ACQ_REL))
         return;
-    g_init_dead = 0;
-    if (g_init_thread)
-    {
-        sched_reap_zombie(g_init_thread);
-        g_init_thread = 0;
-    }
+    struct thread *dead = g_init_thread;
+    g_init_thread = 0;
+    if (dead)
+        sched_reap_zombie(dead);
     kernel_respawn_init();
 }
 
@@ -654,44 +1072,123 @@ void sched_foreach(void (*fn)(struct thread *, void *), void *arg)
 {
     if (!fn)
         return;
-    if (current)
-        fn(current, arg);
-    if (&main_thread != current)
-        fn(&main_thread, arg);
-    if (&idle_thread != current && &idle_thread != &main_thread)
-        fn(&idle_thread, arg);
-    if (!ready_head)
+    /* Snapshot under lock, invoke unlocked: callbacks (kill fan-out)
+       must not block, and must not need scheduler locks. */
+    unsigned long flags = spin_lock_irq(&s_sched_lock);
+    uint32_t total = 1; /* main */
+
+    uint32_t ncpu = cpu_count();
+    for (uint32_t i = 0; i < ncpu; i++)
+    {
+        if (g_cpus[i].idle)
+            total++;
+        spin_lock(&g_cpus[i].rq.lock);
+        struct thread *head = g_cpus[i].rq.head;
+        if (head)
+        {
+            struct thread *t = head;
+            do {
+                if (t != &main_thread)
+                    total++;
+                t = t->next;
+            } while (t != head);
+        }
+        spin_unlock(&g_cpus[i].rq.lock);
+    }
+
+    struct thread **list = kmalloc(sizeof(struct thread *) * total);
+    if (!list)
+    {
+        spin_unlock_irq(&s_sched_lock, flags);
         return;
-    struct thread *t = ready_head;
-    do {
-        if (t != current && t != &main_thread && t != &idle_thread)
-            fn(t, arg);
-        t = t->next;
-    } while (t != ready_head);
+    }
+    uint32_t idx = 0;
+    list[idx++] = &main_thread;
+    for (uint32_t i = 0; i < ncpu; i++)
+    {
+        if (g_cpus[i].idle)
+            list[idx++] = g_cpus[i].idle;
+        spin_lock(&g_cpus[i].rq.lock);
+        struct thread *head = g_cpus[i].rq.head;
+        if (head)
+        {
+            struct thread *t = head;
+            do {
+                if (t != &main_thread && idx < total)
+                    list[idx++] = t;
+                t = t->next;
+            } while (t != head);
+        }
+        spin_unlock(&g_cpus[i].rq.lock);
+    }
+    spin_unlock_irq(&s_sched_lock, flags);
+
+    for (uint32_t i = 0; i < idx; i++)
+        fn(list[i], arg);
+    kfree(list);
 }
 
-void sched_suspend(void)
+void sched_prepare_block(void)
 {
-    if (!ready_head)
+    struct cpu *cpu = cpu_current();
+    struct thread *t = cpu ? cpu->current : 0;
+    if (!t)
+        return;
+    unsigned long flags = spin_lock_irq(&cpu->rq.lock);
+    t->state = THREAD_BLOCKED;
+    spin_unlock_irq(&cpu->rq.lock, flags);
+}
+
+static void sched_suspend_impl(int preblocked)
+{
+    struct cpu *cpu = cpu_current();
+    struct thread *old = cpu ? cpu->current : 0;
+    if (!old)
     {
         hal_cpu_halt();
         return;
     }
+    if (cpu_preempt_disabled())
+        return;
 
-    struct thread *old = current;
-    struct thread *next = old->next;
-    while (next != old && next->state != THREAD_READY)
-        next = next->next;
+    hal_cpu_irq_disable();
+    spin_lock(&cpu->rq.lock);
+    if (preblocked && old->state != THREAD_BLOCKED)
+    {
+        /* Woken between sched_prepare_block() and here: the waker
+           already flipped us READY under the rq lock, so there is
+           nothing to wait for. */
+        spin_unlock(&cpu->rq.lock);
+        hal_cpu_irq_enable();
+        return;
+    }
+    old->state = THREAD_BLOCKED;
+    struct thread *next = rq_pick_locked(cpu, old);
+    if (next)
+    {
+        next->state = THREAD_RUNNING;
+        cpu->current = next;
+    }
+    spin_unlock(&cpu->rq.lock);
 
-    if (next->state != THREAD_READY)
-        next = &idle_thread;
-
-    /* No other runnable thread: next is ourselves or the never-started idle
-       thread (its saved rsp is still 0 — switching to it loads RSP=0 and
-       double-faults, as seen from xhci_mdelay during BIOS handoff before
-       any other thread was ready). Stay runnable and idle in place until
-       our sleep deadline passes; halting still wakes on every IRQ. */
-    if (next == old || next->rsp == 0) {
+    if (!next)
+        next = sched_try_steal(cpu); /* marks RUNNING/current itself */
+    if (!next)
+    {
+        next = cpu->idle;
+        if (next && next != old)
+        {
+            next->state = THREAD_RUNNING;
+            cpu->current = next;
+        }
+    }
+    if (!next)
+    {
+        /* No runnable thread and no idle thread yet (only reachable
+           before sched_init): halt in place until the sleep deadline
+           passes, as the pre-SMP scheduler did. With an idle thread
+           installed this branch is dead: old stays BLOCKED here and
+           the idle thread runs until this CPU's tick wakes it. */
         while (old->sleep_deadline_ns != 0 &&
                clock_mono_ns() < old->sleep_deadline_ns)
             hal_cpu_halt();
@@ -699,92 +1196,218 @@ void sched_suspend(void)
             clock_mono_ns() >= old->sleep_deadline_ns)
             old->sleep_deadline_ns = 0;
         old->state = THREAD_RUNNING;
+        sched_charge(cpu, old);
+        hal_cpu_irq_enable();
         return;
     }
+    sched_switch_tail(cpu, old, next);
+}
 
-    old->state = THREAD_BLOCKED;
+void sched_suspend(void)
+{
+    sched_suspend_impl(0);
+}
 
-    current = next;
-    current->state = THREAD_RUNNING;
-    current->quantum = THREAD_QUANTUM;
-
-    vmm_switch(current->mmu);
-    /* Save the outgoing thread's FPU/SSE state, then make the new
-       context start from the new thread's saved state. */
-    save_fpu_state((void *)old->fpu_area);
-    restore_fpu_state((void *)current->fpu_area);
-    context_switch(&old->rsp, current->rsp, current->kstack_top);
+void sched_suspend_preblocked(void)
+{
+    sched_suspend_impl(1);
 }
 
 void sched_wake(struct thread *t)
 {
     if (!t)
         return;
+    if (t->cpu_id < 0 || (uint32_t)t->cpu_id >= cpu_count())
+        return;
+    struct cpu *cpu = &g_cpus[t->cpu_id];
+
+    /* Wakeup placement: if affinity excludes the current CPU, move
+       unconditionally; otherwise move only to a strictly less-loaded
+       CPU (blocked threads are stable: stealing only moves READY
+       threads, and migrate rechecks state under both rq locks). */
     if (t->state == THREAD_BLOCKED)
+    {
+        if (!((t->affinity >> cpu->id) & 1ULL))
+        {
+            sched_migrate(t);
+        }
+        else
+        {
+            uint32_t to = sched_choose_cpu(t->affinity);
+            if (to != (uint32_t)t->cpu_id &&
+                rq_runnable_count(&g_cpus[to]) < rq_runnable_count(cpu))
+                sched_migrate_to(t, to);
+        }
+        cpu = &g_cpus[t->cpu_id];
+    }
+
+    unsigned long flags = spin_lock_irq(&cpu->rq.lock);
+    if (t->state == THREAD_BLOCKED)
+    {
         t->state = THREAD_READY;
+        /* Sleeper placement: never re-enter below the CPU's current
+           min_vruntime, or a long sleeper would monopolize on wake. */
+        if (t->vruntime < s_min_vruntime[cpu->id])
+            t->vruntime = s_min_vruntime[cpu->id];
+    }
+    spin_unlock_irq(&cpu->rq.lock, flags);
+
+    sched_notify_cpu(cpu);
+}
+
+int sched_set_affinity(struct thread *t, uint64_t mask)
+{
+    if (!t)
+        return -1;
+    unsigned long flags = spin_lock_irq(&s_sched_lock);
+    t->affinity = mask;
+    spin_unlock_irq(&s_sched_lock, flags);
+    /* Migrate now when the thread is not running; a RUNNING thread
+       keeps its CPU until it next blocks/yields, then placement and
+       stealing honor the new mask. */
+    if (t->state == THREAD_READY || t->state == THREAD_BLOCKED)
+        sched_migrate(t);
+    return 0;
+}
+
+uint64_t sched_get_affinity(struct thread *t)
+{
+    return t ? t->affinity : 0;
+}
+
+int sched_set_priority(struct thread *t, int priority)
+{
+    if (!t)
+        return -1;
+    unsigned long flags = spin_lock_irq(&s_sched_lock);
+    t->priority = priority;
+    spin_unlock_irq(&s_sched_lock, flags);
+    return 0;
+}
+
+int sched_get_priority(struct thread *t)
+{
+    return t ? t->priority : 0;
+}
+
+void sched_reschedule_check(void)
+{
+    struct cpu *cpu = cpu_current();
+    if (!cpu || !cpu->need_reschedule)
+        return;
+    if (cpu_preempt_disabled())
+        return;
+    if (cpu->current && cpu->current != cpu->idle)
+        sched_yield();
+    else if (cpu->current)
+        sched_yield(); /* idle yields into freshly woken work */
 }
 
 struct thread *sched_child_zombie(int parent_pid, int pid_filter)
 {
-    struct thread *z = zombie_head;
+    unsigned long flags = spin_lock_irq(&s_sched_lock);
+    struct thread *z = s_zombie_head;
+    struct thread *found = 0;
+    struct thread *prev = 0;
     while (z)
     {
+        struct thread *nxt = z->next;
         if (z->parent_pid == parent_pid &&
             (pid_filter <= 0 || z->pid == pid_filter))
-            return z;
-        z = z->next;
+        {
+            /* Claim it: unlink now so reap_zombies/waitpid racers on
+               other CPUs cannot free it under the caller's reads. The
+               caller owns it and must call sched_free_zombie(). */
+            if (prev)
+                prev->next = nxt;
+            else
+                s_zombie_head = nxt;
+            found = z;
+            break;
+        }
+        prev = z;
+        z = nxt;
     }
-    return 0;
+    spin_unlock_irq(&s_sched_lock, flags);
+    return found;
 }
 
 int sched_has_child(int parent_pid)
 {
-    struct thread *t = ready_head;
-    if (t)
+    unsigned long flags = spin_lock_irq(&s_sched_lock);
+    int has = 0;
+    uint32_t n = cpu_count();
+    for (uint32_t i = 0; i < n && !has; i++)
     {
-        struct thread *start = t;
-        do {
-            if (t->parent_pid == parent_pid)
-                return 1;
-            t = t->next;
-        } while (t != start);
+        spin_lock(&g_cpus[i].rq.lock);
+        struct thread *head = g_cpus[i].rq.head;
+        if (head)
+        {
+            struct thread *t = head;
+            do {
+                if (t->parent_pid == parent_pid)
+                {
+                    has = 1;
+                    break;
+                }
+                t = t->next;
+            } while (t != head);
+        }
+        spin_unlock(&g_cpus[i].rq.lock);
     }
-    if (zombie_head)
+    if (!has)
     {
-        struct thread *z = zombie_head;
+        struct thread *z = s_zombie_head;
         while (z)
         {
             if (z->parent_pid == parent_pid)
-                return 1;
+            {
+                has = 1;
+                break;
+            }
             z = z->next;
         }
     }
-    return 0;
+    spin_unlock_irq(&s_sched_lock, flags);
+    return has;
 }
 
 void sched_reap_zombie(struct thread *z)
 {
     if (!z)
         return;
-    if (zombie_head == z)
-        zombie_head = z->next;
-    else if (zombie_head)
+    unsigned long flags = spin_lock_irq(&s_sched_lock);
+    int found = 0;
+    if (s_zombie_head == z)
     {
-        struct thread *p = zombie_head;
+        s_zombie_head = z->next;
+        found = 1;
+    }
+    else if (s_zombie_head)
+    {
+        struct thread *p = s_zombie_head;
         while (p->next && p->next != z)
             p = p->next;
         if (p->next == z)
+        {
             p->next = z->next;
+            found = 1;
+        }
     }
-    if (z->stack_base)
-    {
-        uint64_t stack_frames = (THREAD_STACK_SIZE + PAGE_SIZE - 1) / PAGE_SIZE;
-        pmm_free_frames(z->stack_base, stack_frames);
-        z->stack_base = 0;
-    }
-    vmm_free_root(z->mmu);
-    z->mmu = 0;
-    kfree(z);
+    spin_unlock_irq(&s_sched_lock, flags);
+    /* Only the unlink winner frees: a second caller (e.g. check_init
+       racing waitpid, or an already-orphan-reaped zombie) must not free
+       again - the old code fell through and freed unconditionally when
+       the list was empty, unmapping live slab pages. */
+    if (found)
+        thread_free_zombie(z);
+}
+
+/* Free a zombie already claimed (unlinked) by sched_child_zombie. */
+void sched_free_zombie(struct thread *z)
+{
+    if (z)
+        thread_free_zombie(z);
 }
 
 int sched_enum_procs(struct proc_info *buf, int max)
@@ -807,33 +1430,148 @@ int sched_enum_procs(struct proc_info *buf, int max)
         } \
     } while (0)
 
+    unsigned long flags = spin_lock_irq(&s_sched_lock);
     ADD(&main_thread);
-    ADD(&idle_thread);
-    if (current && current != &main_thread && current != &idle_thread)
-        ADD(current);
-    
-    if (ready_head)
+
+    uint32_t ncpu = cpu_count();
+    for (uint32_t i = 0; i < ncpu; i++)
     {
-        struct thread *start = ready_head;
-        struct thread *t = ready_head;
-        do {
-            if (t != &main_thread && t != &idle_thread && t != current)
-                ADD(t);
-            t = t->next;
-        } while (t != start);
-    }
-    
-    if (zombie_head)
-    {
-        struct thread *z = zombie_head;
-        while (z)
+        if (g_cpus[i].idle)
+            ADD(g_cpus[i].idle);
+        spin_lock(&g_cpus[i].rq.lock);
+        struct thread *head = g_cpus[i].rq.head;
+        if (head)
         {
-            if (z != &main_thread && z != &idle_thread && z != current)
-                ADD(z);
-            z = z->next;
+            struct thread *t = head;
+            do {
+                if (t != &main_thread)
+                    ADD(t);
+                t = t->next;
+            } while (t != head);
         }
+        spin_unlock(&g_cpus[i].rq.lock);
     }
+
+    struct thread *z = s_zombie_head;
+    while (z)
+    {
+        if (z != &main_thread)
+            ADD(z);
+        z = z->next;
+    }
+    spin_unlock_irq(&s_sched_lock, flags);
 
     #undef ADD
     return n;
+}
+
+/* ---- per-CPU idle threads ---- */
+
+static struct thread *make_idle_thread(struct cpu *cpu)
+{
+    struct thread *t = kmalloc(sizeof(struct thread));
+    if (!t)
+        return 0;
+    memset(t, 0, sizeof(*t));
+    thread_init_fpu(t);
+
+    uint64_t stack_frames = (THREAD_STACK_SIZE + PAGE_SIZE - 1) / PAGE_SIZE;
+    uint8_t *stack = pmm_alloc_frames(stack_frames);
+    if (!stack)
+    {
+        kfree(t);
+        return 0;
+    }
+
+    uint64_t *rsp = (uint64_t *)(stack + THREAD_STACK_SIZE);
+    *--rsp = (uint64_t)thread_trampoline;
+    *--rsp = 0;
+    *--rsp = 0;
+    *--rsp = 0;
+    *--rsp = 0;
+    *--rsp = 0;
+    *--rsp = 0;
+
+    t->rsp = (uint64_t)rsp;
+    t->state = THREAD_READY;
+    t->priority = 0;
+    t->quantum = THREAD_QUANTUM;
+    t->cpu_id = (int)cpu->id;
+    t->affinity = 1ULL << cpu->id;
+    t->vruntime = s_min_vruntime[cpu->id];
+    t->func = idle_func;
+    t->arg = 0;
+    t->stack_base = stack;
+    t->kstack_top = (uint64_t)stack + THREAD_STACK_SIZE;
+    t->mmu = vmm_kernel_root();
+    t->pid = sched_new_pid();
+    t->parent_pid = 0;
+    t->exit_status = 0;
+    __builtin_strcpy(t->name, "idle");
+    thread_init_vfs(t);
+    thread_set_system(t);
+    return t;
+}
+
+void sched_init(void)
+{
+    struct cpu *cpu0 = cpu_current();
+
+    struct thread *current = &main_thread;
+    current->rsp = 0;
+    current->kstack_top = (uint64_t)&bootstrap_stack_top;
+    current->mmu = vmm_kernel_root();
+    current->user_rsp = 0;
+    current->ustack_base = 0;
+    current->ustack_top = 0;
+    current->pid = sched_new_pid();
+    current->parent_pid = 0;
+    current->exit_status = 0;
+    current->state = THREAD_RUNNING;
+    current->priority = 1;
+    current->quantum = THREAD_QUANTUM;
+    current->cpu_id = 0;
+    current->affinity = 1ULL << 0; /* kmain stays on the BSP */
+    current->vruntime = 0;
+    current->func = 0;
+    current->arg = 0;
+    current->stack_base = 0;
+    __builtin_strcpy(current->name, "main");
+    thread_set_system(current);
+    thread_init_fpu(current);
+
+    cpu0->current = current;
+    cpu0->kstack_top = current->kstack_top;
+    current->last_tick = cpu0->ticks;
+    rq_insert_locked(cpu0, current);
+
+    cpu0->idle = make_idle_thread(cpu0);
+
+    klog("Sched: initialized\n");
+}
+
+void sched_ap_start(struct cpu *cpu)
+{
+    struct thread *idle = make_idle_thread(cpu);
+    if (!idle)
+    {
+        printk("SMP: cpu%u: no idle thread, parking\n", cpu->id);
+        cpu_update_state(cpu, CPU_ONLINE);
+        for (;;)
+            hal_cpu_halt();
+    }
+    cpu->idle = idle;
+    cpu->current = idle;
+    idle->state = THREAD_RUNNING;
+    idle->last_tick = cpu->ticks;
+    cpu_update_state(cpu, CPU_ONLINE);
+
+    /* Switch from the AP-entry (boot stack) context into the idle
+       thread. The boot context slot is parked forever: once the idle
+       thread yields away, normal switching takes over. */
+    restore_fpu_state((void *)idle->fpu_area);
+    context_switch(&cpu->boot_rsp, idle->rsp, idle->kstack_top);
+
+    for (;;)
+        hal_cpu_halt();
 }

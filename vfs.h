@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "security.h"
+#include "spinlock.h"
 
 /* ---------------------------------------------------------------- *
  * 10.1 VFS abstraction
@@ -28,6 +29,7 @@ enum fs_type { FS_RAMFS = 0, FS_FAT32 = 1, FS_AXIOMEFS = 2, FS_PROC = 3, FS_DEV 
 /* In-kernel pipe buffer, shared between a pipe's reader/writer ends and by a
    FIFO's vnode + its opened file descriptors. */
 struct pipe {
+    spinlock_t lock;    /* guards all fields below + buf contents */
     uint8_t *buf;
     size_t cap;
     size_t count;        /* bytes currently buffered */
@@ -175,6 +177,9 @@ int vfs_list(const char *path, const char *cwd, struct vfs_dirent *ents, int max
 
 /* Release a vnode returned by vfs_lookup (delegates to the fs). */
 void vfs_release(struct vnode *n);
+void vfs_truncate(struct vnode *n);
+void vfs_lock(void);
+void vfs_unlock(void);
 
 /* Permission check for the current process against a vnode. Returns 0 if
    access (per `mask`, a VFS_MAY_* combination) is allowed, -1 otherwise.

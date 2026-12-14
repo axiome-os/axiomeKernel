@@ -1,0 +1,140 @@
+#ifndef AXIOME_CPU_H
+#define AXIOME_CPU_H
+
+#include <stdint.h>
+#include <stdbool.h>
+#include "spinlock.h"
+#include "tss.h"
+
+struct thread;
+
+/* Logical CPUs are indexed 0..cpu_count()-1; index 0 is always the BSP.
+   64 entries match the width of the online mask (see the AXMP plan). */
+#define AX_MAX_CPUS 64
+
+enum cpu_state {
+    CPU_OFFLINE = 0,
+    CPU_STARTING,
+    CPU_ONLINE,
+    CPU_STOPPING,
+    CPU_FAILED,
+};
+
+#define CPU_FEAT_APIC          (1u << 0)
+#define CPU_FEAT_X2APIC        (1u << 1)
+#define CPU_FEAT_TSC_DEADLINE  (1u << 2)
+#define CPU_FEAT_INVARIANT_TSC (1u << 3)
+#define CPU_FEAT_FSGSBASE      (1u << 4)
+
+/* Saved user registers of the in-flight syscall, filled by syscall_entry.
+   Lives at a fixed offset in struct cpu so the entry path can store to it
+   through the GS base without a scratch register. */
+struct cpu_syscall_regs {
+    uint64_t rip;
+    uint64_t rsp;
+    uint64_t rflags;
+    uint64_t rbx;
+    uint64_t rbp;
+    uint64_t r12;
+    uint64_t r13;
+    uint64_t r14;
+    uint64_t r15;
+};
+
+/* Per-CPU runqueue: circular list (thread next/prev) of every thread
+   assigned to this CPU, including the running one. The idle thread is not
+   on the list; it is the fallback when no listed thread is READY. */
+struct runqueue {
+    struct thread *head;
+    volatile int nr_running;
+    spinlock_t lock;
+};
+
+/* Per-CPU state, pointed to by the GS base (GS:[0] == &cpu->self).
+   Layout is load-bearing: syscall.S and switch.S use the byte offsets
+   below directly (16 = kstack_top, 24 = syscall_user_rsp,
+   32 = uregs, 196 = tss.rsp[0]); cpu.c static-asserts them. */
+struct cpu {
+    struct cpu *self;                 /* offset 0: GS:[0] fast path */
+    struct thread *current;           /* offset 8 */
+    uint64_t kstack_top;              /* offset 16: syscall entry stack */
+    uint64_t syscall_user_rsp;        /* offset 24 */
+    struct cpu_syscall_regs uregs;    /* offset 32 */
+
+    uint32_t id;                      /* logical id (0 = BSP) */
+    uint32_t apic_id;
+    uint32_t state;                   /* enum cpu_state, atomic */
+    uint32_t features;                /* CPU_FEAT_* bits */
+
+    volatile int need_reschedule;
+    int preempt_count;
+
+    uint64_t ticks;
+    uint64_t context_switches;
+    uint64_t migrations;
+    uint64_t boot_stack_top;          /* AP startup stack (trampoline RSP) */
+    uint64_t boot_rsp;                /* parked AP-entry context slot */
+
+    struct runqueue rq;
+    uint64_t pad0;
+
+    struct tss tss;                   /* offset 192; rsp[0] at 196 */
+    uint64_t gdt[16];                 /* mirrors the boot GDT layout */
+    uint8_t df_stack[4096] __attribute__((aligned(16)));
+
+    /* Synchronous call-function slot (see smp_call_function). */
+    void (*call_fn)(void *arg);
+    void *call_arg;
+    volatile uint64_t call_gen;
+    volatile uint64_t call_done;
+    volatile uint64_t tlb_seen_gen;   /* last TLB shootdown generation done */
+    volatile uint64_t tlb_pending_gen; /* generation the next IPI must ack */
+    uint64_t stats_ipi_resched;
+    uint64_t stats_ipi_call;
+
+    uint32_t phys_core_id;
+    uint32_t package_id;
+    int32_t numa_node;
+    uint64_t tsc_hz;
+    struct thread *idle;
+} __attribute__((aligned(64)));
+
+/* Make the GDT/TSS load path in tss.c and the trampoline agree: the TSS
+   descriptor lives at GDT index 7, i.e. selector 7 * 8. */
+#define CPU_TSS_SELECTOR 0x38
+
+extern struct cpu g_cpus[AX_MAX_CPUS];
+
+/* Set up the BSP's per-CPU storage and GS base. Runs first in kmain,
+   before serial/HAL init, from the raw axboot command line. */
+void cpu_init_early(const char *cmdline);
+
+/* Build the logical CPU table from ACPI MADT (+ CPUID topology).
+   Call once APIC init has mapped the LAPIC (needs the BSP APIC id). */
+int cpu_discover(void);
+
+/* Current CPU via the GS base; falls back to the BSP slot before GS is
+   programmed (early boot). Never returns NULL. */
+struct cpu *cpu_current(void);
+struct cpu *cpu_by_id(uint32_t id);
+uint32_t cpu_count(void);
+uint32_t cpu_online_count(void);
+uint64_t cpu_online_mask(void);
+bool cpu_is_online(uint32_t id);
+
+/* Atomic state transition; maintains the online mask for CPU_ONLINE. */
+void cpu_update_state(struct cpu *cpu, uint32_t state);
+
+bool cpu_want_x2apic(void);
+
+/* Per-CPU GDT/TSS construction (BSP tss_init and AP startup share this). */
+void cpu_gdt_init(struct cpu *cpu);
+void cpu_gdt_load(struct cpu *cpu);
+
+/* Preemption control (per-CPU count; the scheduler checks it before
+   switching away from the current thread). */
+void cpu_preempt_disable(void);
+void cpu_preempt_enable(void);
+bool cpu_preempt_disabled(void);
+
+#endif

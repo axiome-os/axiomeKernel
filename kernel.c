@@ -40,6 +40,8 @@
 #include "hal/hal_bootinfo.h"
 #include "gfx/manager.h"
 #include "xhci.h"
+#include "cpu.h"
+#include "smp.h"
 
 void axboot_parse(struct axboot_info *info);
 void isr_init(void);
@@ -68,6 +70,10 @@ void kernel_respawn_init(void)
 
 void kmain(struct axboot_info *info)
 {
+    /* Per-CPU storage + GS base for the BSP, before anything can run on
+       (or query) a CPU context. Parses smp=/maxcpus=/x2apic= switches. */
+    cpu_init_early(info ? info->cmdline : "");
+
     hal_init();
     serial_init(COM1);
 
@@ -196,6 +202,11 @@ void kmain(struct axboot_info *info)
 
     syscall_init();
 
+    /* Bring up application processors now that the scheduler, IDT, LAPIC
+       calibration and slab/PMM are live. APs start parked/idle; the BSP
+       keeps booting even if an AP fails to come online. */
+    smp_init();
+
     vfs_init();
 
     procfs_init();
@@ -249,7 +260,8 @@ void kmain(struct axboot_info *info)
     uint64_t sys_ret = syscall_dispatch(SYS_PRINT, (uint64_t)"hello from syscall dispatch", 0, 0, 0, 0, 0);
     printk("Syscall dispatch returned: %lu\n", sys_ret);
 
-    exec_init_from_disk();    splash_set_progress(950);
+    exec_init_from_disk();
+    splash_set_progress(950);
     /* Hand over a clean screen before the main loop, so the shell cannot
        paint its first output on top of a splash that is about to be cleared. */
     splash_hide();

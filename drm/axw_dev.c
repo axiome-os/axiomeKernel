@@ -35,13 +35,20 @@ struct axw_conn {
 
 static struct axw_conn g_conns[AXW_MAX_CONNS];
 static int g_server_conn = -1; /* index into g_conns */
+/* Table lock for open/close/refcount/server election. Per-conn queues
+   keep using c->lock; fd-held refs guarantee a conn is not memset
+   while a reader/writer is using it. */
+static spinlock_t s_axw_lock = SPINLOCK_INIT;
 
 static struct axw_conn *conn_at(int index)
 {
     if (index < 0 || index >= AXW_MAX_CONNS)
         return 0;
+    unsigned long flags = spin_lock_irq(&s_axw_lock);
     struct axw_conn *c = &g_conns[index];
-    return c->used ? c : 0;
+    struct axw_conn *r = c->used ? c : 0;
+    spin_unlock_irq(&s_axw_lock, flags);
+    return r;
 }
 
 struct axw_conn *axw_dev_conn_at(int index)
@@ -68,9 +75,12 @@ int axw_dev_conn_count(void)
 
 void axw_dev_ref_conn(int index)
 {
-    struct axw_conn *c = conn_at(index);
-    if (c)
-        c->refs++;
+    if (index < 0 || index >= AXW_MAX_CONNS)
+        return;
+    unsigned long flags = spin_lock_irq(&s_axw_lock);
+    if (g_conns[index].used)
+        g_conns[index].refs++;
+    spin_unlock_irq(&s_axw_lock, flags);
 }
 
 long axw_dev_read_conn(struct axw_conn *c, void *buf, size_t len)
@@ -152,9 +162,15 @@ long axw_dev_write_conn(struct axw_conn *c, const void *buf, size_t len)
     else
     {
         /* Client -> server: deliver to server connection */
-        if (g_server_conn < 0)
+        int srv_idx;
+        {
+            unsigned long f3 = spin_lock_irq(&s_axw_lock);
+            srv_idx = g_server_conn;
+            spin_unlock_irq(&s_axw_lock, f3);
+        }
+        if (srv_idx < 0)
             return -1;
-        struct axw_conn *srv = conn_at(g_server_conn);
+        struct axw_conn *srv = conn_at(srv_idx);
         if (!srv)
             return -1;
         unsigned long f2 = spin_lock_irq(&srv->lock);
@@ -178,6 +194,10 @@ long axw_dev_write_conn(struct axw_conn *c, const void *buf, size_t len)
 
 int axw_dev_open_conn(int pid)
 {
+    unsigned long flags = spin_lock_irq(&s_axw_lock);
+    int found = -1;
+    uint32_t found_id = 0;
+    int became_server = 0;
     for (int i = 0; i < AXW_MAX_CONNS; i++)
     {
         if (!g_conns[i].used)
@@ -191,38 +211,56 @@ int axw_dev_open_conn(int pid)
             c->rx_tail = 0;
             c->rx_count = 0;
             c->lock.locked = 0;
+            found = i;
+            found_id = c->id;
             if (g_server_conn < 0)
             {
                 c->is_server = 1;
                 g_server_conn = i;
-                printk("AXW: connection %u became server\n", c->id);
+                became_server = 1;
             }
-            else
-            {
-                c->is_server = 0;
-                printk("AXW: connection %u (client)\n", c->id);
-            }
-            return i;
+            break;
         }
     }
-    return -1;
+    spin_unlock_irq(&s_axw_lock, flags);
+    if (found >= 0)
+    {
+        if (became_server)
+            printk("AXW: connection %u became server\n", found_id);
+        else
+            printk("AXW: connection %u (client)\n", found_id);
+    }
+    return found;
 }
 
 void axw_dev_close_conn(int conn_index)
 {
-    struct axw_conn *c = conn_at(conn_index);
-    if (!c)
+    if (conn_index < 0 || conn_index >= AXW_MAX_CONNS)
         return;
+    unsigned long flags = spin_lock_irq(&s_axw_lock);
+    struct axw_conn *c = &g_conns[conn_index];
+    if (!c->used)
+    {
+        spin_unlock_irq(&s_axw_lock, flags);
+        return;
+    }
     if (--c->refs > 0)
+    {
+        spin_unlock_irq(&s_axw_lock, flags);
         return; /* other fds still reference it */
+    }
     if (c->is_server && g_server_conn == conn_index)
         g_server_conn = -1;
     __builtin_memset(c, 0, sizeof(*c));
+    spin_unlock_irq(&s_axw_lock, flags);
 }
 
 int axw_dev_server_id(void)
 {
-    return g_server_conn;
+    unsigned long flags = spin_lock_irq(&s_axw_lock);
+    int r = g_server_conn;
+    spin_unlock_irq(&s_axw_lock, flags);
+    return r;
 }
 
 static long axw_dev_read(struct device *d, uint64_t off, void *buf, size_t len)

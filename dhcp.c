@@ -223,16 +223,23 @@ static void dhcp_thread(void *arg)
     if (sock_dhcp < 0 || udp_bind(sock_dhcp, DHCP_PORT_CLIENT) != 0)
         goto out;
 
-    printk("DHCP: %s DISCOVER (xid %08x)\n", dev->name, g_dhcp_xid);
-    int sr = dhcp_send(DHCP_MSG_DISCOVER, 0, 0);
-    if (sr != 0)
-        goto out;
-
-    /* Wait for an offer (or a direct ACK). */
+    /* DISCOVER with retries: the reply is only processed once the main
+       loop's netdev poll runs, which can start more than one window
+       after boot began (slow boots under emulation, heavy userspace
+       spawn traffic). A single 8 s window raced that startup latency
+       and timed out spuriously. */
     ip4_addr_t offer_ip = 0, server_id = 0, netmask = 0, router = 0, dns = 0;
     uint32_t lease = 0;
-    int t = dhcp_wait_reply(&offer_ip, &server_id, &netmask, &router, &dns,
-                            &lease, 8000);
+    int t = 0;
+    for (int attempt = 0; attempt < 4 && t == 0; attempt++)
+    {
+        g_dhcp_xid = dhcp_make_xid(dev);
+        printk("DHCP: %s DISCOVER (xid %08x)\n", dev->name, g_dhcp_xid);
+        if (dhcp_send(DHCP_MSG_DISCOVER, 0, 0) != 0)
+            goto out;
+        t = dhcp_wait_reply(&offer_ip, &server_id, &netmask, &router,
+                            &dns, &lease, 8000);
+    }
     if (t == 0)
     {
         printk("DHCP: %s timed out waiting for offer\n", dev->name);

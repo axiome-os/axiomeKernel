@@ -1,4 +1,5 @@
 #include "vfs.h"
+#include "mutex.h"
 #include "slab.h"
 #include "sched.h"
 #include "printk.h"
@@ -32,6 +33,19 @@ static struct vfs_super g_mounts[MAX_MOUNTS];
 static int g_nmounts;
 static struct vfs_super *g_ramfs_sb;   /* ramfs super (== &g_mounts[0]) */
 
+/* One sleepable mutex serializes all VFS operations (mount table,
+   vnode trees, refcounts, and the ramfs/axfs2/fat32/devfs ops behind
+   them). Filesystem IO can block, so this must be a sleeping mutex,
+   not a spinlock. Lock order: vfs mutex -> slab/mmu/pmm/sched locks.
+   Public entry points lock; *_locked helpers assume it is held. */
+static mutex_t s_vfs_mutex = MUTEX_INIT;
+
+void vfs_lock(void) { mutex_lock(&s_vfs_mutex); }
+void vfs_unlock(void) { mutex_unlock(&s_vfs_mutex); }
+
+static struct vnode *vfs_lookup_locked(const char *path, const char *cwd);
+static void vfs_release_locked(struct vnode *n);
+
 /* prefix compare helper (abs starts with prefix of length m) */
 static int vstrncmp_prefix(const char *abs, const char *prefix, size_t m)
 {
@@ -41,8 +55,8 @@ static int vstrncmp_prefix(const char *abs, const char *prefix, size_t m)
     return 1;
 }
 
-struct vfs_super *vfs_mount(const char *mountpoint, int fs_type, struct vfs_fops *ops,
-                             void *priv)
+static struct vfs_super *vfs_mount_locked(const char *mountpoint, int fs_type,
+                                          struct vfs_fops *ops, void *priv)
 {
     if (g_nmounts >= MAX_MOUNTS)
         return 0;
@@ -54,6 +68,15 @@ struct vfs_super *vfs_mount(const char *mountpoint, int fs_type, struct vfs_fops
     sb->root = 0;
     g_nmounts++;
     printk("VFS: mounted fs_type=%d at '%s'\n", fs_type, mountpoint);
+    return sb;
+}
+
+struct vfs_super *vfs_mount(const char *mountpoint, int fs_type, struct vfs_fops *ops,
+                             void *priv)
+{
+    vfs_lock();
+    struct vfs_super *sb = vfs_mount_locked(mountpoint, fs_type, ops, priv);
+    vfs_unlock();
     return sb;
 }
 
@@ -463,7 +486,7 @@ static int vfs_gate_write_file(const char *abs, struct vnode *dir)
 /* Resolve `path` (relative to `cwd`) to an absolute path in `out`. */
 static void absolutize(const char *path, const char *cwd, char *out); /* fwd */
 
-int vfs_check_perms(struct vnode *n, int mask)
+static int vfs_check_perms_locked(struct vnode *n, int mask)
 {
     struct thread *t = sched_current();
     if (!t) return 0;                  /* kernel thread: bypass */
@@ -497,7 +520,15 @@ int vfs_check_perms(struct vnode *n, int mask)
     return 0;
 }
 
-struct vnode *vfs_lookup(const char *path, const char *cwd)
+int vfs_check_perms(struct vnode *n, int mask)
+{
+    vfs_lock();
+    int r = vfs_check_perms_locked(n, mask);
+    vfs_unlock();
+    return r;
+}
+
+static struct vnode *vfs_lookup_locked(const char *path, const char *cwd)
 {
     char abs[320];
     absolutize(path, cwd, abs);
@@ -515,25 +546,46 @@ struct vnode *vfs_lookup(const char *path, const char *cwd)
     return n;
 }
 
+struct vnode *vfs_lookup(const char *path, const char *cwd)
+{
+    vfs_lock();
+    struct vnode *n = vfs_lookup_locked(path, cwd);
+    vfs_unlock();
+    return n;
+}
+
 size_t vfs_read(struct vnode *n, size_t off, void *buf, size_t len)
 {
     if (!n || !n->sb) return 0;
-    return n->sb->ops->read(n->sb, n, off, buf, len);
+    vfs_lock();
+    size_t r = n->sb->ops->read(n->sb, n, off, buf, len);
+    vfs_unlock();
+    return r;
 }
 
 long vfs_write(struct vnode *n, size_t off, const void *buf, size_t len)
 {
     if (!n || !n->sb || !n->sb->ops->write)
         return -EBADF;
+    vfs_lock();
     struct thread *t = sched_current();
-    if (t && t->role != ROLE_SYSTEM)
+    long r;
+    if (t && t->role != ROLE_SYSTEM &&
+        !(t->caps_eff & (CAP_FILE_WRITE_ANY | CAP_FILE_WRITE_SELF)))
     {
-        if (!(t->caps_eff & (CAP_FILE_WRITE_ANY | CAP_FILE_WRITE_SELF)))
-            return -EPERM;
-        if (n->type == VFS_FILE && vfs_check_perms(n, VFS_MAY_WRITE) != 0)
-            return -EACCES;
+        r = -EPERM;
     }
-    return (long)n->sb->ops->write(n->sb, n, off, buf, len);
+    else if (t && t->role != ROLE_SYSTEM && n->type == VFS_FILE &&
+             vfs_check_perms_locked(n, VFS_MAY_WRITE) != 0)
+    {
+        r = -EACCES;
+    }
+    else
+    {
+        r = (long)n->sb->ops->write(n->sb, n, off, buf, len);
+    }
+    vfs_unlock();
+    return r;
 }
 
 int vfs_read_file(const char *path, uint8_t **out_buf, size_t *out_size)
@@ -544,7 +596,9 @@ int vfs_read_file(const char *path, uint8_t **out_buf, size_t *out_size)
         if (n) vfs_release(n);
         return -1;
     }
+    vfs_lock();
     size_t sz = n->size;
+    vfs_unlock();
     if (sz == 0)
     {
         vfs_release(n);
@@ -557,11 +611,18 @@ int vfs_read_file(const char *path, uint8_t **out_buf, size_t *out_size)
         return -1;
     }
     size_t done = 0;
+    int reads = 0;
     while (done < sz)
     {
         size_t r = vfs_read(n, done, buf + done, sz - done);
         if (r == 0) break;
         done += r;
+        /* Large files (shared libraries) read sector-by-sector can
+           take seconds under emulation; yield periodically so an
+           IF-off syscall does not starve the rest of the system.
+           No locks are held between chunks (per-read locking). */
+        if ((++reads & 0x3F) == 0 && sched_current())
+            sched_yield();
     }
     vfs_release(n);
     if (done != sz)
@@ -578,14 +639,26 @@ long vfs_mmap(struct vnode *n, uint64_t off, uint64_t virt, size_t len, uint64_t
 {
     if (!n || !n->sb || !n->sb->ops->mmap)
         return -1;
-    return n->sb->ops->mmap(n->sb, n, off, virt, len, flags);
+    vfs_lock();
+    long r = n->sb->ops->mmap(n->sb, n, off, virt, len, flags);
+    vfs_unlock();
+    return r;
 }
 
 int vfs_list(const char *path, const char *cwd, struct vfs_dirent *ents, int max)
 {
     struct vnode *dir = vfs_lookup(path, cwd);
-    if (!dir || dir->type != VFS_DIR || !dir->sb) return -1;
-    return dir->sb->ops->list(dir->sb, dir, ents, max);
+    if (!dir) return -1;
+    if (dir->type != VFS_DIR || !dir->sb)
+    {
+        vfs_release(dir);
+        return -1;
+    }
+    vfs_lock();
+    int r = dir->sb->ops->list(dir->sb, dir, ents, max);
+    vfs_unlock();
+    vfs_release(dir);
+    return r;
 }
 
 int vfs_create(const char *path, int type, const char *cwd)
@@ -593,20 +666,30 @@ int vfs_create(const char *path, int type, const char *cwd)
     char abs[320];
     absolutize(path, cwd, abs);
 
+    vfs_lock();
     /* Permission gate: need write capability + write perm on parent dir. */
     char parent[320];
     vfs_parent_path(abs, parent);
-    struct vnode *pd = vfs_lookup(parent, "/");
+    struct vnode *pd = vfs_lookup_locked(parent, "/");
     int gate = vfs_gate_write_file(abs, pd);
-    vfs_release(pd);
+    vfs_release_locked(pd);
     if (gate != 0)
+    {
+        vfs_unlock();
         return -1;
+    }
 
     struct vfs_super *sb = mount_find(abs);
-    if (!sb || !sb->ops->create) return -1;
+    if (!sb || !sb->ops->create)
+    {
+        vfs_unlock();
+        return -1;
+    }
     const char *rel = abs + vstrlen(sb->mountpoint);
     if (*rel == '/') rel++;
-    return sb->ops->create(sb, rel, type);
+    int r = sb->ops->create(sb, rel, type);
+    vfs_unlock();
+    return r;
 }
 
 int vfs_remove(const char *path, const char *cwd)
@@ -614,22 +697,32 @@ int vfs_remove(const char *path, const char *cwd)
     char abs[320];
     absolutize(path, cwd, abs);
 
+    vfs_lock();
     char parent[320];
     vfs_parent_path(abs, parent);
-    struct vnode *pd = vfs_lookup(parent, "/");
+    struct vnode *pd = vfs_lookup_locked(parent, "/");
     int gate = vfs_gate_write_file(abs, pd);
-    vfs_release(pd);
+    vfs_release_locked(pd);
     if (gate != 0)
+    {
+        vfs_unlock();
         return -1;
+    }
 
     struct vfs_super *sb = mount_find(abs);
-    if (!sb || !sb->ops->remove) return -1;
+    if (!sb || !sb->ops->remove)
+    {
+        vfs_unlock();
+        return -1;
+    }
     const char *rel = abs + vstrlen(sb->mountpoint);
     if (*rel == '/') rel++;
-    return sb->ops->remove(sb, rel);
+    int r = sb->ops->remove(sb, rel);
+    vfs_unlock();
+    return r;
 }
 
-void vfs_release(struct vnode *n)
+static void vfs_release_locked(struct vnode *n)
 {
     if (!n) return;
     if (n->refcount > 0)
@@ -638,20 +731,43 @@ void vfs_release(struct vnode *n)
         n->sb->ops->inode_free(n);
 }
 
+void vfs_release(struct vnode *n)
+{
+    if (!n) return;
+    vfs_lock();
+    vfs_release_locked(n);
+    vfs_unlock();
+}
+
+/* O_TRUNC support for ramfs-style nodes (data/size/cap fields). */
+void vfs_truncate(struct vnode *n)
+{
+    if (!n) return;
+    vfs_lock();
+    if (n->data) kfree(n->data);
+    n->data = 0;
+    n->size = 0;
+    n->cap = 0;
+    vfs_unlock();
+}
+
 int vfs_mount_ramfs(const char *mountpoint)
 {
     if (mountpoint[0] != '/')
         return -1;
     struct vnode *root = ramfs_new_node("/", VFS_DIR);
     if (!root) return -1;
-    struct vfs_super *sb = vfs_mount(mountpoint, FS_RAMFS, &g_ramfs_ops, 0);
+    vfs_lock();
+    struct vfs_super *sb = vfs_mount_locked(mountpoint, FS_RAMFS, &g_ramfs_ops, 0);
     if (!sb)
     {
+        vfs_unlock();
         kfree(root);
         return -1;
     }
     root->sb = sb;
     sb->root = root;
+    vfs_unlock();
     return 0;
 }
 
@@ -666,7 +782,7 @@ static void ramfs_destroy(struct vnode *n)
     kfree(n);
 }
 
-int vfs_umount(const char *mountpoint)
+static int vfs_umount_locked(const char *mountpoint)
 {
     int idx = -1;
     for (int i = 0; i < g_nmounts; i++)
@@ -705,9 +821,20 @@ int vfs_umount(const char *mountpoint)
     return 0;
 }
 
+int vfs_umount(const char *mountpoint)
+{
+    vfs_lock();
+    int r = vfs_umount_locked(mountpoint);
+    vfs_unlock();
+    return r;
+}
+
 struct vnode *vfs_root(void)
 {
-    return g_root;
+    vfs_lock();
+    struct vnode *r = g_root;
+    vfs_unlock();
+    return r;
 }
 
 /* ================================================================ *

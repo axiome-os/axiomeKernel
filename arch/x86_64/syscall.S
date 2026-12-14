@@ -2,18 +2,23 @@
 .section .text
 
 .extern syscall_dispatch
-.extern syscall_user_rsp
-.extern current_kstack_top
-.extern syscall_uregs
 .extern syscall_set_frame
 
+/* syscall entry (via SYSCALL/LSTAR).
+ *
+ * All scratch state is per-CPU, reached through the GS base without
+ * clobbering a live argument register:
+ *   GS:[24] = cpu.syscall_user_rsp
+ *   GS:[16] = cpu.kstack_top (current thread's kernel stack top)
+ *   GS:[32..] = cpu.uregs (rip, rsp, rflags, rbx, rbp, r12..r15)
+ * Offsets are static-asserted against struct cpu in cpu.c. */
 .global syscall_entry
 syscall_entry:
-    mov [syscall_user_rsp], rsp
-    mov rsp, [current_kstack_top]
+    mov qword ptr gs:24, rsp
+    mov rsp, qword ptr gs:16
 
     push 0x33
-    push [syscall_user_rsp]
+    push qword ptr gs:24
     push r11
     push 0x2B
     push rcx
@@ -32,20 +37,23 @@ syscall_entry:
     push r14
     push r15
 
+    /* Capture uregs BEFORE any C call: syscall_set_frame may clobber
+       caller-saved rcx/r11, and fork/execve read uregs.rip/rflags from
+       here (a zeroed rcx here made fork children iret to RIP 0). */
+    mov qword ptr gs:32, rcx
+    mov rax, qword ptr gs:24
+    mov qword ptr gs:40, rax
+    mov qword ptr gs:48, r11
+    mov qword ptr gs:56, rbx
+    mov qword ptr gs:64, rbp
+    mov qword ptr gs:72, r12
+    mov qword ptr gs:80, r13
+    mov qword ptr gs:88, r14
+    mov qword ptr gs:96, r15
+
     /* Record the iret-frame address (per-thread) for signal delivery. */
     lea rdi, [rsp + 8*13]
     call syscall_set_frame
-
-    mov [syscall_uregs + 0], rcx
-    mov rax, [syscall_user_rsp]
-    mov [syscall_uregs + 8], rax
-    mov [syscall_uregs + 16], r11
-    mov [syscall_uregs + 24], rbx
-    mov [syscall_uregs + 32], rbp
-    mov [syscall_uregs + 40], r12
-    mov [syscall_uregs + 48], r13
-    mov [syscall_uregs + 56], r14
-    mov [syscall_uregs + 64], r15
 
     mov rdi, [rsp + 8*12]
     mov rsi, [rsp + 8*11]

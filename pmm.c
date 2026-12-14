@@ -2,6 +2,7 @@
 #include "mmap.h"
 #include "printk.h"
 #include <stdbool.h>
+#include "spinlock.h"
 
 #define KERNEL_VIRT_BASE 0xFFFFFFFF80000000ULL
 #define PAGE_SHIFT 12
@@ -9,6 +10,12 @@
 extern uint8_t _bss_end[];
 
 extern uint64_t mmap_max_addr;
+
+/* IRQ-safe spinlock: disabling local IRQs across allocator sections
+   stops the timer from preempting a holder mid-section (see the
+   locking analysis in docs/smp.md). Interrupt handlers never allocate
+   frames (existing discipline). */
+static spinlock_t s_pmm_lock = SPINLOCK_INIT;
 
 static uint8_t *bitmap;
 static uint64_t total_frames;
@@ -101,7 +108,7 @@ void pmm_init(void)
     printk("PMM: %lu free frames (%lu KB)\n", free_frames, free_frames << (PAGE_SHIFT - 10));
 }
 
-void *pmm_alloc_frame(void)
+static void *pmm_alloc_frame_impl(void)
 {
     uint64_t search_start = next_hint;
     for (uint64_t i = 0; i < total_frames; i++)
@@ -118,7 +125,7 @@ void *pmm_alloc_frame(void)
     return 0;
 }
 
-void *pmm_alloc_frames(uint64_t count)
+static void *pmm_alloc_frames_impl(uint64_t count)
 {
     if (count == 0)
         return 0;
@@ -152,7 +159,7 @@ void *pmm_alloc_frames(uint64_t count)
     return 0;
 }
 
-void *pmm_alloc_frames_below(uint64_t count, uint64_t max_phys)
+static void *pmm_alloc_frames_below_impl(uint64_t count, uint64_t max_phys)
 {
     if (count == 0 || max_phys == 0)
         return 0;
@@ -189,12 +196,12 @@ void *pmm_alloc_frames_below(uint64_t count, uint64_t max_phys)
     return 0;
 }
 
-void *pmm_alloc_frames_dma32(uint64_t count)
+static void *pmm_alloc_frames_dma32_impl(uint64_t count)
 {
-    return pmm_alloc_frames_below(count, 0x100000000ULL);
+    return pmm_alloc_frames_below_impl(count, 0x100000000ULL);
 }
 
-void *pmm_alloc_frames_high(uint64_t count, uint64_t max_phys)
+static void *pmm_alloc_frames_high_impl(uint64_t count, uint64_t max_phys)
 {
     if (count == 0 || max_phys == 0)
         return 0;
@@ -222,10 +229,10 @@ void *pmm_alloc_frames_high(uint64_t count, uint64_t max_phys)
             break;
     }
     // Fallback to low scan
-    return pmm_alloc_frames_below(count, max_phys);
+    return pmm_alloc_frames_below_impl(count, max_phys);
 }
 
-void pmm_free_frame(void *addr)
+static void pmm_free_frame_impl(void *addr)
 {
     uint64_t frame = (uint64_t)addr >> PAGE_SHIFT;
     if (frame < total_frames && bm_test(frame))
@@ -235,7 +242,7 @@ void pmm_free_frame(void *addr)
     }
 }
 
-void pmm_free_frames(void *addr, uint64_t count)
+static void pmm_free_frames_impl(void *addr, uint64_t count)
 {
     uint64_t start = (uint64_t)addr >> PAGE_SHIFT;
     for (uint64_t i = 0; i < count; i++)
@@ -249,7 +256,7 @@ void pmm_free_frames(void *addr, uint64_t count)
     }
 }
 
-uint64_t pmm_free_count(void)
+static uint64_t pmm_free_count_impl(void)
 {
     return free_frames;
 }
@@ -257,4 +264,68 @@ uint64_t pmm_free_count(void)
 uint64_t pmm_total_frames(void)
 {
     return total_frames;
+}
+
+/* ---- SMP-safe public wrappers (see s_pmm_lock note above) ---- */
+
+void *pmm_alloc_frame(void)
+{
+    unsigned long pmm_flags = spin_lock_irq(&s_pmm_lock);
+    void *r = pmm_alloc_frame_impl();
+    spin_unlock_irq(&s_pmm_lock, pmm_flags);
+    return r;
+}
+
+void *pmm_alloc_frames(uint64_t count)
+{
+    unsigned long pmm_flags = spin_lock_irq(&s_pmm_lock);
+    void *r = pmm_alloc_frames_impl(count);
+    spin_unlock_irq(&s_pmm_lock, pmm_flags);
+    return r;
+}
+
+void *pmm_alloc_frames_below(uint64_t count, uint64_t max_phys)
+{
+    unsigned long pmm_flags = spin_lock_irq(&s_pmm_lock);
+    void *r = pmm_alloc_frames_below_impl(count, max_phys);
+    spin_unlock_irq(&s_pmm_lock, pmm_flags);
+    return r;
+}
+
+void *pmm_alloc_frames_dma32(uint64_t count)
+{
+    unsigned long pmm_flags = spin_lock_irq(&s_pmm_lock);
+    void *r = pmm_alloc_frames_dma32_impl(count);
+    spin_unlock_irq(&s_pmm_lock, pmm_flags);
+    return r;
+}
+
+void *pmm_alloc_frames_high(uint64_t count, uint64_t max_phys)
+{
+    unsigned long pmm_flags = spin_lock_irq(&s_pmm_lock);
+    void *r = pmm_alloc_frames_high_impl(count, max_phys);
+    spin_unlock_irq(&s_pmm_lock, pmm_flags);
+    return r;
+}
+
+void pmm_free_frame(void *addr)
+{
+    unsigned long pmm_flags = spin_lock_irq(&s_pmm_lock);
+    pmm_free_frame_impl(addr);
+    spin_unlock_irq(&s_pmm_lock, pmm_flags);
+}
+
+void pmm_free_frames(void *addr, uint64_t count)
+{
+    unsigned long pmm_flags = spin_lock_irq(&s_pmm_lock);
+    pmm_free_frames_impl(addr, count);
+    spin_unlock_irq(&s_pmm_lock, pmm_flags);
+}
+
+uint64_t pmm_free_count(void)
+{
+    unsigned long pmm_flags = spin_lock_irq(&s_pmm_lock);
+    uint64_t r = pmm_free_count_impl();
+    spin_unlock_irq(&s_pmm_lock, pmm_flags);
+    return r;
 }

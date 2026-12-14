@@ -138,6 +138,38 @@ isr_xhci3:
     push 0x33
     jmp isr_common
 
+/* SMP IPIs: reschedule 0xE0, TLB shootdown 0xE1, call function 0xE2,
+   CPU stop 0xE3, and the LAPIC error vector 0xFE. */
+.global isr_ipi_resched
+isr_ipi_resched:
+    push 0
+    push 0xE0
+    jmp isr_common
+
+.global isr_ipi_tlb
+isr_ipi_tlb:
+    push 0
+    push 0xE1
+    jmp isr_common
+
+.global isr_ipi_call
+isr_ipi_call:
+    push 0
+    push 0xE2
+    jmp isr_common
+
+.global isr_ipi_stop
+isr_ipi_stop:
+    push 0
+    push 0xE3
+    jmp isr_common
+
+.global isr_apic_err
+isr_apic_err:
+    push 0
+    push 0xFE
+    jmp isr_common
+
 /* virtio-net MSI-X (cfg/rx/tx) and INTx vectors. */
 .global isr_vnet0
 isr_vnet0:

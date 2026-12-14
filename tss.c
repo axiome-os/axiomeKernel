@@ -1,36 +1,22 @@
 #include "tss.h"
+#include "cpu.h"
 #include "printk.h"
 
-extern uint64_t gdt_tss_desc[2];
-
-struct tss tss = {0};
-static uint8_t df_stack[4096] __attribute__((aligned(16)));
-
+/* BSP TSS/GDT now live in cpu0's per-CPU storage (see cpu.c). APs build
+   the same shape in their own storage during SMP bring-up. */
 void tss_init(void)
 {
-    uint64_t tss_base = (uint64_t)&tss;
+    struct cpu *cpu = cpu_current();
 
-    tss.ist[0] = (uintptr_t)df_stack + sizeof(df_stack);
-    tss.iomap_base = sizeof(tss);
-
-    uint64_t limit = sizeof(tss) - 1;
-    gdt_tss_desc[0] = (limit & 0xFFFF)
-                    | ((tss_base & 0xFFFF) << 16)
-                    | (((tss_base >> 16) & 0xFF) << 32)
-                    | ((uint64_t)0x89 << 40)
-                    | ((((uint64_t)limit >> 16) & 0x0F) << 48)
-                    | (((uint64_t)(tss_base >> 24) & 0xFF) << 56);
-
-    gdt_tss_desc[1] = tss_base >> 32;
-
-    __asm__ volatile("ltr %%ax" : : "a"((uint16_t)(7 * 8)));
+    cpu_gdt_init(cpu);
+    cpu_gdt_load(cpu);
 
     printk("TSS: loaded (base=0x%lx df_stack=0x%lx)\n",
-           (unsigned long)tss_base, (unsigned long)tss.ist[0]);
+           (unsigned long)(uintptr_t)&cpu->tss,
+           (unsigned long)cpu->tss.ist[0]);
 }
 
 void tss_set_rsp0(uint64_t rsp0)
 {
-    tss.rsp[0] = rsp0;
-    printk("TSS: RSP0 set to 0x%lx\n", rsp0);
+    cpu_current()->tss.rsp[0] = rsp0;
 }

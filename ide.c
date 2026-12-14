@@ -80,7 +80,7 @@ int blk_read(struct block_dev *bd, uint64_t lba, uint32_t count, void *buf)
     {
         uint32_t chunk = count - done;
         if (chunk > 255) chunk = 255;
-        chunk = 1; /* single-sector transfers (reliable on emulated PIO) */
+        chunk = count - done < 32 ? count - done : 32; /* multi-sector PIO: one command per 32 sectors instead of per sector (DRQ is still polled per sector) */
 
         if (wait_ready(base, ctrl) != 0)
             return -1;

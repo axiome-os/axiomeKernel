@@ -11,6 +11,8 @@
 #include "signal.h"
 #include "string.h"
 #include "hal/cshim.h"
+#include "cpu.h"
+#include "smp.h"
 
 static const char *exception_names[] = {
     [0]  = "Divide Error",
@@ -123,8 +125,12 @@ static void timer_irq_wrapper(void *ctx, void *frame)
        issue #30). kernel_deliver_signals_user inspects the frame's CS to only
        touch genuine user-mode interrupts. */
     kernel_deliver_signals_user(frame);
-    if (sched_current() && sched_current()->quantum <= 0)
-        sched_yield();
+    {
+        struct thread *cur = sched_current();
+        if (cur && !cpu_preempt_disabled() &&
+            (cur->quantum <= 0 || cpu_current()->need_reschedule))
+            sched_yield();
+    }
 }
 
 static void kbd_irq_wrapper(void *ctx, void *frame)
@@ -148,6 +154,12 @@ static void serial_irq_wrapper(void *ctx, void *frame)
     hal_irq_eoi();
 }
 
+static void apic_error_wrapper(void *ctx, void *frame)
+{
+    (void)ctx; (void)frame;
+    apic_error_handler(); /* reads ESR twice, sends EOI */
+}
+
 void isr_init(void)
 {
     extern void isr0(void), isr1(void), isr2(void), isr3(void);
@@ -163,6 +175,9 @@ void isr_init(void)
     extern void isr_kbd(void);
     extern void isr_mouse(void);
     extern void isr_serial(void);
+    extern void isr_ipi_resched(void), isr_ipi_tlb(void);
+    extern void isr_ipi_call(void), isr_ipi_stop(void);
+    extern void isr_apic_err(void);
 
     uintptr_t handlers[32] = {
         (uintptr_t)isr0,  (uintptr_t)isr1,  (uintptr_t)isr2,  (uintptr_t)isr3,
@@ -188,10 +203,20 @@ void isr_init(void)
     idt_set_gate(0x21, (uintptr_t)isr_kbd, 0x8E, 0);
     idt_set_gate(0x22, (uintptr_t)isr_mouse, 0x8E, 0);
     idt_set_gate(0x24, (uintptr_t)isr_serial, 0x8E, 0);
+    idt_set_gate(IPI_VECTOR_RESCHEDULE, (uintptr_t)isr_ipi_resched, 0x8E, 0);
+    idt_set_gate(IPI_VECTOR_TLB, (uintptr_t)isr_ipi_tlb, 0x8E, 0);
+    idt_set_gate(IPI_VECTOR_CALL, (uintptr_t)isr_ipi_call, 0x8E, 0);
+    idt_set_gate(IPI_VECTOR_STOP, (uintptr_t)isr_ipi_stop, 0x8E, 0);
 
     /* Bind device vectors to their HAL-registered handlers. */
     hal_irq_register(0x20, timer_irq_wrapper, 0);
     hal_irq_register(0x21, kbd_irq_wrapper, 0);
     hal_irq_register(0x22, mouse_irq_wrapper, 0);
     hal_irq_register(0x24, serial_irq_wrapper, 0);
+    hal_irq_register(IPI_VECTOR_RESCHEDULE, smp_ipi_reschedule_handler, 0);
+    hal_irq_register(IPI_VECTOR_TLB, smp_ipi_tlb_handler, 0);
+    hal_irq_register(IPI_VECTOR_CALL, smp_ipi_call_handler, 0);
+    hal_irq_register(IPI_VECTOR_STOP, smp_ipi_stop_handler, 0);
+    idt_set_gate(0xFE, (uintptr_t)isr_apic_err, 0x8E, 0);
+    hal_irq_register(0xFE, apic_error_wrapper, 0);
 }

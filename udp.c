@@ -6,11 +6,15 @@
 #include "printk.h"
 #include "sched.h"
 #include "slab.h"
+#include "spinlock.h"
 
 #define UDP_EPHEMERAL_START 49152
 #define UDP_EPHEMERAL_END   65535
 
 static struct udp_sock g_udp_socks[UDP_SOCK_MAX];
+/* Table/queue lock (brief sections only; blocking waits run unlocked
+   and re-validate in_use under this lock at dequeue time). */
+static spinlock_t s_udp_lock = SPINLOCK_INIT;
 
 void udp_init(void)
 {
@@ -20,19 +24,23 @@ void udp_init(void)
 
 int udp_socket(void)
 {
+    unsigned long flags = spin_lock_irq(&s_udp_lock);
+    int found = -1;
     for (int i = 0; i < UDP_SOCK_MAX; i++)
     {
         if (!g_udp_socks[i].in_use)
         {
             memset(&g_udp_socks[i], 0, sizeof(g_udp_socks[i]));
             g_udp_socks[i].in_use = 1;
-            return i;
+            found = i;
+            break;
         }
     }
-    return -1;
+    spin_unlock_irq(&s_udp_lock, flags);
+    return found;
 }
 
-/* Allocate a free dynamic-range port, skipping ports already in use. */
+/* Allocate a free dynamic-range port. Caller holds s_udp_lock. */
 static uint16_t udp_ephemeral_port(void)
 {
     static uint16_t next = UDP_EPHEMERAL_START;
@@ -59,22 +67,32 @@ static uint16_t udp_ephemeral_port(void)
 
 int udp_bind(int sock, uint16_t port)
 {
-    if (sock < 0 || sock >= UDP_SOCK_MAX || !g_udp_socks[sock].in_use)
+    if (sock < 0 || sock >= UDP_SOCK_MAX)
         return -1;
-
+    unsigned long flags = spin_lock_irq(&s_udp_lock);
+    if (!g_udp_socks[sock].in_use)
+    {
+        spin_unlock_irq(&s_udp_lock, flags);
+        return -1;
+    }
     if (port == 0)
         port = udp_ephemeral_port();
     if (port == 0)
+    {
+        spin_unlock_irq(&s_udp_lock, flags);
         return -1;
-
-    /* Check for port conflict. */
+    }
     for (int i = 0; i < UDP_SOCK_MAX; i++)
     {
         if (i != sock && g_udp_socks[i].in_use &&
             g_udp_socks[i].local_port == port)
+        {
+            spin_unlock_irq(&s_udp_lock, flags);
             return -1;
+        }
     }
     g_udp_socks[sock].local_port = port;
+    spin_unlock_irq(&s_udp_lock, flags);
     return 0;
 }
 
@@ -87,12 +105,21 @@ static int udp_build_and_send(int sock, struct netdev *dev,
 {
     if (!dev || !buf || len == 0) return -1;
 
-    uint16_t sport = g_udp_socks[sock].local_port;
-    if (sport == 0)
+    uint16_t sport;
     {
-        sport = udp_ephemeral_port();
-        if (sport == 0) return -1;
-        g_udp_socks[sock].local_port = sport;
+        unsigned long f2 = spin_lock_irq(&s_udp_lock);
+        sport = g_udp_socks[sock].local_port;
+        if (sport == 0)
+        {
+            sport = udp_ephemeral_port();
+            if (sport == 0)
+            {
+                spin_unlock_irq(&s_udp_lock, f2);
+                return -1;
+            }
+            g_udp_socks[sock].local_port = sport;
+        }
+        spin_unlock_irq(&s_udp_lock, f2);
     }
 
     if (len > MBUF_DATA_SIZE - UDP_HDR_LEN)
@@ -191,11 +218,21 @@ int udp_recvfrom(int sock, void *buf, size_t max,
         sched_yield();
     }
 
-    /* Dequeue one packet. */
-    struct mbuf *m = us->rx_queue;
-    if (!m) return -1;
-    us->rx_queue = m->next;
-    us->rx_count--;
+    /* Dequeue one packet (under lock; payload copy runs unlocked own
+       the mbuf after this point). */
+    struct mbuf *m;
+    {
+        unsigned long f2 = spin_lock_irq(&s_udp_lock);
+        if (!us->in_use || !us->rx_queue)
+        {
+            spin_unlock_irq(&s_udp_lock, f2);
+            return -1;
+        }
+        m = us->rx_queue;
+        us->rx_queue = m->next;
+        us->rx_count--;
+        spin_unlock_irq(&s_udp_lock, f2);
+    }
 
     if (m->len < UDP_HDR_LEN) { mbuf_free(m); return -1; }
 
@@ -217,19 +254,24 @@ void udp_close(int sock)
 {
     if (sock < 0 || sock >= UDP_SOCK_MAX) return;
     struct udp_sock *us = &g_udp_socks[sock];
-    /* Free any queued packets. */
-    while (us->rx_queue)
+    struct mbuf *queue;
+    struct thread *waiter;
+    unsigned long flags = spin_lock_irq(&s_udp_lock);
+    queue = us->rx_queue;
+    us->rx_queue = 0;
+    us->rx_count = 0;
+    waiter = us->wait_recv;
+    us->wait_recv = 0;
+    us->in_use = 0;
+    spin_unlock_irq(&s_udp_lock, flags);
+    while (queue)
     {
-        struct mbuf *m = us->rx_queue;
-        us->rx_queue = m->next;
+        struct mbuf *m = queue;
+        queue = m->next;
         mbuf_free(m);
     }
-    if (us->wait_recv)
-    {
-        sched_wake(us->wait_recv);
-        us->wait_recv = 0;
-    }
-    us->in_use = 0;
+    if (waiter)
+        sched_wake(waiter);
 }
 
 void udp_rx(struct netdev *dev, ip4_addr_t src, ip4_addr_t dst, struct mbuf *m)
@@ -241,18 +283,22 @@ void udp_rx(struct netdev *dev, ip4_addr_t src, ip4_addr_t dst, struct mbuf *m)
     struct udp_hdr *uh = (struct udp_hdr *)(m->data + m->data_off);
     uint16_t dport = be16toh(uh->dport);
 
-    /* Find a socket bound to this port. */
+    /* Find a socket bound to this port and enqueue (under lock). */
+    struct thread *waiter = 0;
+    int delivered = 0;
+    unsigned long flags = spin_lock_irq(&s_udp_lock);
     for (int i = 0; i < UDP_SOCK_MAX; i++)
     {
         struct udp_sock *us = &g_udp_socks[i];
         if (us->in_use && us->local_port == dport)
         {
-            /* Record sender metadata for udp_recvfrom(). */
             m->rx_src_ip = (uint32_t)src;
             m->rx_src_port = be16toh(uh->sport);
             m->next = 0;
             if (!us->rx_queue)
+            {
                 us->rx_queue = m;
+            }
             else
             {
                 struct mbuf *tail = us->rx_queue;
@@ -260,13 +306,18 @@ void udp_rx(struct netdev *dev, ip4_addr_t src, ip4_addr_t dst, struct mbuf *m)
                 tail->next = m;
             }
             us->rx_count++;
-            if (us->wait_recv)
-            {
-                sched_wake(us->wait_recv);
-                us->wait_recv = 0;
-            }
-            return;
+            waiter = us->wait_recv;
+            us->wait_recv = 0;
+            delivered = 1;
+            break;
         }
+    }
+    spin_unlock_irq(&s_udp_lock, flags);
+    if (delivered)
+    {
+        if (waiter)
+            sched_wake(waiter);
+        return;
     }
     mbuf_free(m);
 }

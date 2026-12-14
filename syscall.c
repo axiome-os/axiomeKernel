@@ -32,14 +32,16 @@
 #include "drm/axw_dev.h"
 #include "devfs.h"
 #include "aluminium.h"
+#include "cpu.h"
 
 /* SEEK_* whence constants (must match userspace libc/syscall.h). */
 #define SEEK_SET 0
 #define SEEK_CUR 1
 #define SEEK_END 2
 
-uint64_t syscall_user_rsp;
-uint64_t current_kstack_top;
+/* Per-CPU syscall scratch (user rsp, saved uregs, kernel stack top) now
+   lives in struct cpu reached via the GS base (see cpu.h/syscall.S); no
+   shared globals remain on the syscall path. */
 
 /* Per-process program break (brk). Initialized after an ELF image is
    loaded; the exec paths set it to the top of the user stack. */
@@ -50,8 +52,6 @@ void syscall_set_frame(uint64_t *f)
     if (t)
         t->syscall_iret = f;
 }
-struct { uint64_t rip, rsp, rflags, rbx, rbp, r12, r13, r14, r15; } syscall_uregs;
-static uint8_t syscall_stack_page[262144] __attribute__((aligned(16)));
 
 /* ---- pipe / FIFO implementation (in-kernel buffered channel) ---- */
 
@@ -213,15 +213,16 @@ static uint64_t sys_exit(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uin
 static uint64_t sys_fork(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
-    return (uint64_t)fork_process(syscall_uregs.rip,
-                                  syscall_uregs.rsp,
-                                  syscall_uregs.rflags,
-                                  syscall_uregs.rbx,
-                                  syscall_uregs.rbp,
-                                  syscall_uregs.r12,
-                                  syscall_uregs.r13,
-                                  syscall_uregs.r14,
-                                  syscall_uregs.r15);
+    struct cpu_syscall_regs *u = &cpu_current()->uregs;
+    return (uint64_t)fork_process(u->rip,
+                                  u->rsp,
+                                  u->rflags,
+                                  u->rbx,
+                                  u->rbp,
+                                  u->r12,
+                                  u->r13,
+                                  u->r14,
+                                  u->r15);
 }
 
 static uint64_t sys_getpid(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
@@ -249,7 +250,7 @@ static uint64_t sys_waitpid(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, 
         {
             int st = z->exit_status;
             int zpid = z->pid;
-            sched_reap_zombie(z);
+            sched_free_zombie(z);
             if (status_out)
                 *status_out = st;
             return (uint64_t)zpid;
@@ -282,7 +283,7 @@ static uint64_t sys_waitpid_nb(uint64_t a1, uint64_t a2, uint64_t a3,
         {
             int st = z->exit_status;
             int zpid = z->pid;
-            sched_reap_zombie(z);
+            sched_free_zombie(z);
             if (status_out)
                 *status_out = st;
             return (uint64_t)zpid;
@@ -520,12 +521,17 @@ static uint64_t sys_write_pipe(struct vfs_file *f, const char *s, size_t len)
     if (f->node->type != VFS_PIPE_W)
         return (uint64_t)-EBADF;
     struct pipe *p = (struct pipe *)f->node->priv;
+    unsigned long pf = spin_lock_irq(&p->lock);
     if (p->count + len > p->cap)
     {
         size_t ncap = p->cap ? p->cap : 256;
         while (ncap < p->count + len) ncap *= 2;
         uint8_t *nb = kmalloc(ncap);
-        if (!nb) return 0;
+        if (!nb)
+        {
+            spin_unlock_irq(&p->lock, pf);
+            return 0;
+        }
         for (size_t i = 0; i < p->count; i++) nb[i] = p->buf[i];
         kfree(p->buf);
         p->buf = nb;
@@ -533,11 +539,11 @@ static uint64_t sys_write_pipe(struct vfs_file *f, const char *s, size_t len)
     }
     for (size_t i = 0; i < len; i++)
         p->buf[p->count++] = (uint8_t)s[i];
-    if (p->wait_reader)
-    {
-        sched_wake(p->wait_reader);
-        p->wait_reader = 0;
-    }
+    struct thread *wr = p->wait_reader;
+    p->wait_reader = 0;
+    spin_unlock_irq(&p->lock, pf);
+    if (wr)
+        sched_wake(wr);
     return len;
 }
 
@@ -580,22 +586,36 @@ static uint64_t sys_read(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uin
         if (f->node->type != VFS_PIPE_R)
             return (uint64_t)-EBADF;
         struct pipe *p = (struct pipe *)f->node->priv;
-        while (p->count == 0)
+        for (;;)
         {
-            if (f->flags & O_NONBLOCK)
-                return (uint64_t)-EAGAIN;
-            if (p->nwriters == 0)
-                return 0; /* EOF */
-            p->wait_reader = sched_current();
-            sched_suspend();
+            unsigned long pf = spin_lock_irq(&p->lock);
+            if (p->count == 0)
+            {
+                if (f->flags & O_NONBLOCK)
+                {
+                    spin_unlock_irq(&p->lock, pf);
+                    return (uint64_t)-EAGAIN;
+                }
+                if (p->nwriters == 0)
+                {
+                    spin_unlock_irq(&p->lock, pf);
+                    return 0; /* EOF */
+                }
+                p->wait_reader = sched_current();
+                sched_prepare_block();
+                spin_unlock_irq(&p->lock, pf);
+                sched_suspend_preblocked();
+                continue;
+            }
+            size_t r = (len < p->count) ? len : p->count;
+            for (size_t i = 0; i < r; i++)
+                buf[i] = p->buf[i];
+            for (size_t i = 0; i + r < p->count; i++)
+                p->buf[i] = p->buf[i + r];
+            p->count -= r;
+            spin_unlock_irq(&p->lock, pf);
+            return r;
         }
-        size_t r = (len < p->count) ? len : p->count;
-        for (size_t i = 0; i < r; i++)
-            buf[i] = p->buf[i];
-        for (size_t i = 0; i + r < p->count; i++)
-            p->buf[i] = p->buf[i + r];
-        p->count -= r;
-        return r;
     }
     /* AXW display protocol device */
     if (f->priv)
@@ -757,12 +777,20 @@ static uint64_t sys_open(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uin
         end->type = is_write ? VFS_PIPE_W : VFS_PIPE_R;
         end->priv = p;
         end->refcount = 1;
-        if (is_write) p->nwriters++; else p->nreaders++;
+        {
+            unsigned long pf = spin_lock_irq(&p->lock);
+            if (is_write) p->nwriters++; else p->nreaders++;
+            spin_unlock_irq(&p->lock, pf);
+        }
         vfs_release(n);
         int fd = fd_alloc(t);
         if (fd < 0)
         {
-            if (is_write) p->nwriters--; else p->nreaders--;
+            {
+                unsigned long pf = spin_lock_irq(&p->lock);
+                if (is_write) p->nwriters--; else p->nreaders--;
+                spin_unlock_irq(&p->lock, pf);
+            }
             kfree(end);
             return (uint64_t)-ENOMEM;
         }
@@ -793,12 +821,7 @@ static uint64_t sys_open(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uin
             return (uint64_t)-EACCES;
         }
         if (flags & O_TRUNC)
-        {
-            if (n->data) kfree(n->data);
-            n->data = 0;
-            n->size = 0;
-            n->cap = 0;
-        }
+            vfs_truncate(n);
     }
     else
     {
@@ -852,30 +875,39 @@ static uint64_t sys_close(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, ui
     {
         struct vnode *n = t->fds[fd].node;
         struct pipe *p = (struct pipe *)n->priv;
-        if (n->type == VFS_PIPE_R) p->nreaders--;
-        else p->nwriters--;
-        if (n->refcount > 0) n->refcount--;
-        if (n->refcount == 0) kfree(n);
-        if (p->shared)
+        struct thread *wake_t = 0;
+        int do_free = 0;
         {
-            if (p->dead && p->nreaders == 0 && p->nwriters == 0)
+            unsigned long pf = spin_lock_irq(&p->lock);
+            if (n->type == VFS_PIPE_R) p->nreaders--;
+            else p->nwriters--;
+            int both_zero = (p->nreaders == 0 && p->nwriters == 0);
+            if (p->shared)
             {
-                if (p->buf) kfree(p->buf);
-                kfree(p);
+                if (p->dead && both_zero)
+                    do_free = 1;
             }
-        }
-        else
-        {
-            if (p->nreaders == 0 && p->nwriters == 0)
+            else if (both_zero)
             {
-                if (p->buf) kfree(p->buf);
-                kfree(p);
+                do_free = 1;
             }
             else if (p->wait_reader)
             {
-                sched_wake(p->wait_reader);
+                wake_t = p->wait_reader;
                 p->wait_reader = 0;
             }
+            spin_unlock_irq(&p->lock, pf);
+        }
+        if (n->refcount > 0) n->refcount--;
+        if (n->refcount == 0) kfree(n);
+        if (do_free)
+        {
+            if (p->buf) kfree(p->buf);
+            kfree(p);
+        }
+        else if (wake_t)
+        {
+            sched_wake(wake_t);
         }
         t->fds[fd].used = 0;
         t->fds[fd].kind = FD_FREE;
@@ -1163,8 +1195,12 @@ static uint64_t sys_dup2(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uin
     else if (o->kind == FD_PIPE && o->node)
     {
         struct pipe *p = (struct pipe *)o->node->priv;
-        if (o->node->type == VFS_PIPE_R) p->nreaders++;
-        else p->nwriters++;
+        {
+            unsigned long pf = spin_lock_irq(&p->lock);
+            if (o->node->type == VFS_PIPE_R) p->nreaders++;
+            else p->nwriters++;
+            spin_unlock_irq(&p->lock, pf);
+        }
         o->node->refcount++;
     }
     return (uint64_t)newfd;
@@ -1374,7 +1410,7 @@ static uint64_t sys_execve(uint64_t a1, uint64_t a2, uint64_t a3,
     t->sig_pending = 0;
 
     if (sched_set_current_image(mmu, (void *)entry, (void *)stack_top,
-                                syscall_uregs.rflags, path) != 0)
+                                cpu_current()->uregs.rflags, path) != 0)
     {
         vmm_free_root(mmu);
         return (uint64_t)-EPERM;
@@ -2669,12 +2705,10 @@ uint64_t syscall_dispatch(uint64_t n, uint64_t a1, uint64_t a2, uint64_t a3,
     return ret;
 }
 
-void syscall_init(void)
+/* STAR/LSTAR/SFMASK are per-CPU MSRs: the BSP programs them in
+   syscall_init(), every AP programs them in its entry path. */
+void syscall_cpu_init(void)
 {
-    current_kstack_top = (uint64_t)syscall_stack_page + sizeof(syscall_stack_page);
-
-    tss_set_rsp0(current_kstack_top);
-
     uint64_t star = 0;
     star |= (uint64_t)0x18 << 32;
     star |= (uint64_t)0x10 << 48;
@@ -2685,6 +2719,16 @@ void syscall_init(void)
     __asm__ volatile("wrmsr" : : "a"((uint32_t)star), "d"((uint32_t)(star >> 32)), "c"(0xC0000081));
     __asm__ volatile("wrmsr" : : "a"((uint32_t)lstar), "d"((uint32_t)(lstar >> 32)), "c"(0xC0000082));
     __asm__ volatile("wrmsr" : : "a"((uint32_t)sfmask), "d"((uint32_t)(sfmask >> 32)), "c"(0xC0000084));
+}
 
-    printk("Syscall: MSRs configured (entry=0x%lx)\n", lstar);
+void syscall_init(void)
+{
+    /* Kernel stack for syscall entry comes from the current thread via
+       the per-CPU slot (cpu.kstack_top, maintained by context_switch);
+       the old shared 256 KiB syscall stack is gone. */
+    tss_set_rsp0(cpu_current()->kstack_top);
+    syscall_cpu_init();
+
+    printk("Syscall: MSRs configured (entry=0x%lx)\n",
+           (unsigned long)(uintptr_t)syscall_entry);
 }

@@ -47,6 +47,14 @@ struct mmu_root *mmu_clone_root(struct mmu_root *src);
 /* Release every user page table owned by a user address space. */
 void mmu_free_root(struct mmu_root *root);
 
+/* Return a frame to the PMM only after every online CPU has acked a TLB
+   shootdown generation at or past the unmap (quarantine, see mmu.c). */
+void mmu_free_frame_deferred(uint64_t phys);
+
+/* Reclaim quarantined frames whose shootdown generation every online
+   CPU has acked (retry path for large contiguous allocations). */
+void mmu_tlb_reap(void);
+
 /* Map/unmap one page. root == NULL means the kernel root. */
 int mmu_map(struct mmu_root *root, uint64_t virt, uint64_t phys, uint32_t flags);
 int mmu_unmap(struct mmu_root *root, uint64_t virt);

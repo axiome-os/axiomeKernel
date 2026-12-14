@@ -2,6 +2,7 @@
 #include "pmm.h"
 #include "vmm.h"
 #include "printk.h"
+#include "spinlock.h"
 
 #define SLAB_MIN_SHIFT 5
 #define SLAB_MAX_SHIFT 10
@@ -27,6 +28,13 @@ struct big_hdr {
     uint64_t npages;
     uint64_t phys_base;
 };
+
+/* IRQ-safe spinlock held across grow (which takes the MMU and PMM
+   locks): the consistent order is slab -> mmu -> pmm, and none of
+   those layers ever calls back into the slab. IRQ-off sections cannot
+   be timer-preempted mid-hold, which the async shootdown design relies
+   on (see docs/smp.md). */
+static spinlock_t s_slab_lock = SPINLOCK_INIT;
 
 static struct slab_header *slab_caches[SLAB_NUM];
 static int slab_sizes[SLAB_NUM];
@@ -93,7 +101,7 @@ void slab_init(void)
     printk("Slab: initialized %d caches (32..1024 bytes)\n", SLAB_NUM);
 }
 
-void *kmalloc(size_t size)
+static void *kmalloc_impl(size_t size)
 {
     if (size == 0)
         return 0;
@@ -108,7 +116,16 @@ void *kmalloc(size_t size)
         uint64_t npages = (data_off + size + PAGE_SIZE - 1) / PAGE_SIZE;
         uint64_t phys = (uint64_t)pmm_alloc_frames(npages);
         if (!phys)
-            return 0;
+        {
+            /* Deferred TLB-quarantined frames may be holding the
+               contiguous run this allocation needs; reclaim what is
+               acked and retry once (large file buffers such as the
+               /bin/init load depend on this). */
+            vmm_tlb_reap();
+            phys = (uint64_t)pmm_alloc_frames(npages);
+            if (!phys)
+                return 0;
+        }
         void *v = vmm_mmap_phys(phys, npages, MMU_WRITE);
         if (!v)
         {
@@ -143,7 +160,7 @@ void *kmalloc(size_t size)
     return obj;
 }
 
-void kfree(void *ptr)
+static void kfree_impl(void *ptr)
 {
     if (!ptr)
         return;
@@ -160,11 +177,29 @@ void kfree(void *ptr)
         uint64_t phys_base = h->phys_base;
         for (uint64_t i = 0; i < npages; i++)
             vmm_unmap_page(page_base + i * PAGE_SIZE);
-        pmm_free_frames((void *)(uintptr_t)phys_base, npages);
+        /* Frames must not be reused until every CPU has processed the
+           TLB shootdowns above; the MMU quarantine enforces that. */
+        for (uint64_t i = 0; i < npages; i++)
+            vmm_free_frame_deferred(phys_base + i * PAGE_SIZE);
         return;
     }
 
     *(void **)ptr = hdr->free_list;
     hdr->free_list = ptr;
     hdr->free_count++;
+}
+
+void *kmalloc(size_t size)
+{
+    unsigned long flags = spin_lock_irq(&s_slab_lock);
+    void *r = kmalloc_impl(size);
+    spin_unlock_irq(&s_slab_lock, flags);
+    return r;
+}
+
+void kfree(void *ptr)
+{
+    unsigned long flags = spin_lock_irq(&s_slab_lock);
+    kfree_impl(ptr);
+    spin_unlock_irq(&s_slab_lock, flags);
 }

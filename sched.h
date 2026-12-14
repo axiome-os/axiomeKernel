@@ -9,6 +9,7 @@
 
 /* Opaque address-space handle (defined by the arch MMU). */
 struct mmu_root;
+struct cpu;
 
 #define THREAD_QUANTUM 10
 #define THREAD_STACK_SIZE 32768
@@ -29,6 +30,13 @@ struct thread {
     int state;
     int priority;
     int quantum;
+    /* SMP placement (see sched.c): runqueue this thread is linked into,
+       affinity mask over logical CPU ids, and fair-scheduling vruntime. */
+    int cpu_id;
+    uint64_t affinity;
+    uint64_t vruntime;
+    uint64_t last_tick;  /* cpu->ticks at last switch-in (vruntime charging) */
+    struct thread *wait_next; /* sleeping-mutex waiter queue link */
     struct thread *next;
     struct thread *prev;
     uint8_t *stack_base;
@@ -96,15 +104,38 @@ int sched_set_current_image(struct mmu_root *mmu, void *rip, void *user_rsp,
 void sched_yield(void);
 void sched_exit(int status);
 void sched_suspend(void);
+/* Prepare to block without a lost-wakeup window: mark current BLOCKED
+   (under its rq lock), then sched_suspend_preblocked() switches away
+   only if still BLOCKED - a wake that raced in between flips state to
+   READY under the rq lock and the suspend becomes a no-op. Callers
+   register their wait pointer first (tty/pipe/mutex paths), with lock
+   order <their lock> -> rq consistent with the waker side. */
+void sched_prepare_block(void);
+void sched_suspend_preblocked(void);
 void sched_wake(struct thread *t);
 void sched_sleep_ns(uint64_t ns);
 void sched_tick(void);
 struct thread *sched_current(void);
 int sched_new_pid(void);
 
+/* SMP scheduler entry points. sched_ap_start creates the AP's idle
+   thread, marks it online, and switches to it (never returns).
+   sched_reschedule_check yields if an IPI set need_reschedule.
+   Affinity masks are over logical CPU ids; a mask with no online CPU
+   falls back to all online CPUs. Changing affinity of a RUNNING thread
+   takes effect at its next placement decision (documented in sched.c). */
+void sched_ap_start(struct cpu *cpu);
+void sched_reschedule_check(void);
+int sched_set_affinity(struct thread *t, uint64_t mask);
+uint64_t sched_get_affinity(struct thread *t);
+int sched_set_priority(struct thread *t, int priority);
+int sched_get_priority(struct thread *t);
+
 struct thread *sched_child_zombie(int parent_pid, int pid_filter);
 int sched_has_child(int parent_pid);
 void sched_reap_zombie(struct thread *z);
+/* sched_child_zombie claims (unlinks) its result; free it with this. */
+void sched_free_zombie(struct thread *z);
 struct thread *sched_find_by_pid(int pid);
 void sched_foreach(void (*fn)(struct thread *, void *), void *arg);
 

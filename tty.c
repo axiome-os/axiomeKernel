@@ -171,11 +171,14 @@ int tty_read_char_blocked(char *c)
             return 1;
         }
         tty_wait_read = self;
+        /* Mark BLOCKED while still holding tty_lock (lock order
+           tty -> rq, matching tty_input_char's wake path), then drop
+           the lock and suspend: if input raced in during the window,
+           the waker flips us READY under the rq lock and
+           sched_suspend_preblocked() returns immediately instead of
+           sleeping through a completed line. */
+        sched_prepare_block();
         spin_unlock_irq(&tty_lock, flags);
-        /* DIAGNOSTIC: busy-wait instead of suspending, to isolate the
-           sched_suspend-in-syscall path as the crash source. */
-        self->state = THREAD_READY;
-        sched_yield();
-        tty_wait_read = 0;
+        sched_suspend_preblocked();
     }
 }
