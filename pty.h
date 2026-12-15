@@ -32,4 +32,7 @@ long pty_write_slave(int idx, const void *buf, size_t len);
 /* ioctl routing (sys_ioctl). arg is the raw user pointer/value. */
 long pty_ioctl(int idx, int is_master, uint32_t op, void *arg);
 
+/* SYS_SETFG mirror for PTY session leaders; 1 when a slot matched. */
+int pty_setfg_from_shell(int caller_pid, int fg_pid);
+
 #endif

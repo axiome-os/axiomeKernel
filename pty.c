@@ -41,7 +41,8 @@ struct pty_slot {
     int last_out_cr;
     uint32_t iflag, oflag;
     uint16_t rows, cols;
-    int fg_pid;
+    int fg_pid;    /* current foreground pid for ISIG (^C) routing */
+    int shell_pid; /* session leader set via PTY_IOC_SETFG (master side) */
     struct thread *wait_slave_reader;
     struct thread *wait_master_reader;
 };
@@ -62,6 +63,7 @@ static void slot_reset(struct pty_slot *s)
     s->rows = 24;
     s->cols = 80;
     s->fg_pid = 0;
+    s->shell_pid = 0;
     s->wait_slave_reader = 0;
     s->wait_master_reader = 0;
 }
@@ -277,22 +279,24 @@ long pty_write_master(int idx, const void *buf, size_t len)
         {
             uint8_t b = p[i];
             done++;
+            /* ISIG is independent of canonical mode (POSIX): Ctrl-C
+               raises SIGINT on the foreground pid (or the blocked slave
+               reader) and is never delivered as a byte. Terminals run
+               raw+ISIG and do their own echo/editing. */
+            if (b == 3 && (s->iflag & PTY_IFLAG_ISIG))
+            {
+                if (s->fg_pid > 0)
+                    sig_target = sched_find_by_pid(s->fg_pid);
+                if (!sig_target)
+                {
+                    sig_target = s->wait_slave_reader;
+                    s->wait_slave_reader = 0;
+                }
+                s->line_len = 0;
+                continue;
+            }
             if (s->iflag & PTY_IFLAG_ICANON)
             {
-                if (b == 3 && (s->iflag & PTY_IFLAG_ISIG))
-                {
-                    /* Ctrl-C: SIGINT the foreground pid (or the blocked
-                       slave reader), swallow the byte. */
-                    if (s->fg_pid > 0)
-                        sig_target = sched_find_by_pid(s->fg_pid);
-                    if (!sig_target)
-                    {
-                        sig_target = s->wait_slave_reader;
-                        s->wait_slave_reader = 0;
-                    }
-                    s->line_len = 0;
-                    continue;
-                }
                 if (b == '\r' && (s->iflag & PTY_IFLAG_ICRNL))
                     b = '\n';
                 if (b == '\n')
@@ -494,12 +498,37 @@ long pty_ioctl(int idx, int is_master, uint32_t op, void *arg)
         {
             unsigned long f = spin_lock_irq(&s->lock);
             s->fg_pid = (int)(uintptr_t)arg;
+            s->shell_pid = (int)(uintptr_t)arg;
             spin_unlock_irq(&s->lock, f);
         }
         return 0;
     default:
         return -22;
     }
+}
+
+/* SYS_SETFG routing: a shell calls sys_setfg(child) around waitpid and
+ * sys_setfg(0) afterwards. If the caller is a PTY session leader (its
+ * pid was recorded via PTY_IOC_SETFG from the master side), mirror the
+ * foreground into its slot so ISIG ^C reaches the right process.
+ * Returns 1 when a slot matched. */
+int pty_setfg_from_shell(int caller_pid, int fg_pid)
+{
+    if (caller_pid <= 0)
+        return 0;
+    for (int i = 0; i < PTY_MAX_SLOTS; i++)
+    {
+        struct pty_slot *s = &g_ptys[i];
+        unsigned long f = spin_lock_irq(&s->lock);
+        if (s->shell_pid == caller_pid)
+        {
+            s->fg_pid = fg_pid > 0 ? fg_pid : caller_pid;
+            spin_unlock_irq(&s->lock, f);
+            return 1;
+        }
+        spin_unlock_irq(&s->lock, f);
+    }
+    return 0;
 }
 
 /* ---- device registration (/devices/ptmx, /devices/pts0..3) ---- */

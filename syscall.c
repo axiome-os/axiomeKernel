@@ -2815,6 +2815,11 @@ static uint64_t sys_setfg(uint64_t a1, uint64_t a2, uint64_t a3,
 {
     (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
     tty_set_fg((int)a1);
+    {
+        struct thread *t = sched_current();
+        if (t)
+            pty_setfg_from_shell(t->pid, (int)a1);
+    }
     return 0;
 }
 
