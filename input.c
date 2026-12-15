@@ -13,6 +13,7 @@
 #include "printk.h"
 #include "string.h"
 #include "spinlock.h"
+#include "sched.h"
 #include "framebuffer.h"
 #include <stddef.h>
 
@@ -22,6 +23,7 @@ static struct axinput_event g_queue[INPUT_DEPTH];
 static volatile int g_head, g_tail;
 static spinlock_t g_lock = SPINLOCK_INIT;
 static volatile int g_grabbed;
+static volatile int g_grab_owner_pid; /* pid holding the grab, 0 = none */
 
 static void input_push(struct axinput_event ev)
 {
@@ -35,13 +37,15 @@ static void input_push(struct axinput_event ev)
     spin_unlock_irq(&g_lock, flags);
 }
 
-void input_push_key(uint32_t code)
+void input_push_key(uint32_t code, uint32_t flags, uint32_t mods)
 {
     struct axinput_event ev;
     ev.type = AXINPUT_TYPE_KEY;
     ev.code = code;
     ev.dx = 0;
     ev.dy = 0;
+    ev.flags = flags;
+    ev.mods = mods;
     input_push(ev);
 }
 
@@ -52,7 +56,24 @@ void input_push_mouse(int dx, int dy, uint32_t buttons)
     ev.code = buttons;
     ev.dx = dx;
     ev.dy = dy;
+    ev.flags = 0;
+    ev.mods = 0;
     input_push(ev);
+}
+
+/* True when a grab owner pid is set and that process still exists. */
+static int grab_owner_alive(void)
+{
+    int pid = g_grab_owner_pid;
+    if (pid <= 0)
+        return 0;
+    return sched_find_by_pid(pid) != 0;
+}
+
+static int current_pid(void)
+{
+    struct thread *t = sched_current();
+    return t ? t->pid : 0;
 }
 
 int input_gui_grabbed(void)
@@ -66,6 +87,15 @@ static long input_read(struct device *d, uint64_t off, void *buf, size_t len)
     (void)off;
     if (len < sizeof(struct axinput_event))
         return 0;
+    /* While grabbed, only the owner reads the queue (a stray reader
+       would steal compositor events). A dead owner's grab lapses. */
+    if (g_grabbed && g_grab_owner_pid > 0 && current_pid() != g_grab_owner_pid)
+    {
+        if (grab_owner_alive())
+            return 0;
+        g_grabbed = 0;
+        g_grab_owner_pid = 0;
+    }
     size_t max = len / sizeof(struct axinput_event);
     struct axinput_event *out = (struct axinput_event *)buf;
     size_t got = 0;
@@ -88,8 +118,26 @@ static long input_write(struct device *d, uint64_t off, const void *buf,
         return -1;
     uint32_t v = *(const volatile uint32_t *)buf;
     int was = g_grabbed;
-    g_grabbed = (v != 0);
-    if (was && !g_grabbed)
+    int pid = current_pid();
+    if (v != 0)
+    {
+        /* Grab is owned: a second process cannot steal it while the
+           owner lives (evtest-style readers must grab under their own
+           pid only when the desktop is not running). */
+        if (g_grabbed && g_grab_owner_pid > 0 && g_grab_owner_pid != pid &&
+            grab_owner_alive())
+            return -1;
+        g_grabbed = 1;
+        g_grab_owner_pid = pid;
+        return (long)len;
+    }
+    /* Release: only the owner (or anyone when the owner is gone). */
+    if (g_grabbed && g_grab_owner_pid > 0 && g_grab_owner_pid != pid &&
+        grab_owner_alive())
+        return -1;
+    g_grabbed = 0;
+    g_grab_owner_pid = 0;
+    if (was)
     {
         /* Hand a clean text console back: the desktop's pixels are still in
            the staging buffer, and any stray glyphs queued mid-frame would

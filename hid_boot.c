@@ -4,6 +4,8 @@
 #include "printk.h"
 
 static uint8_t previous[6];
+static uint8_t prev_modifiers;
+static int hid_caps; /* CapsLock latch (usage 0x39 toggles on press) */
 
 static int key_present(const uint8_t keys[6], uint8_t key)
 {
@@ -13,13 +15,24 @@ static int key_present(const uint8_t keys[6], uint8_t key)
     return 0;
 }
 
-static int hid_key(uint8_t key, int shift)
+static uint32_t hid_mods(uint8_t modifiers, int caps)
+{
+    uint32_t m = 0;
+    if (modifiers & 0x22) m |= AXINPUT_MOD_SHIFT;
+    if (modifiers & 0x11) m |= AXINPUT_MOD_CTRL;
+    if (modifiers & 0x44) m |= AXINPUT_MOD_ALT;
+    if (modifiers & 0x88) m |= AXINPUT_MOD_META;
+    if (caps) m |= AXINPUT_MOD_CAPS;
+    return m;
+}
+
+static int hid_key(uint8_t key, int shift, int caps)
 {
     static const char digits[] = "1234567890";
     static const char shifted_digits[] = "!@#$%^&*()";
 
     if (key >= 0x04 && key <= 0x1d)
-        return (shift ? 'A' : 'a') + key - 0x04;
+        return ((shift ^ caps) ? 'A' : 'a') + key - 0x04;
     if (key >= 0x1e && key <= 0x27)
         return (shift ? shifted_digits : digits)[key - 0x1e];
 
@@ -56,23 +69,76 @@ static int hid_key(uint8_t key, int shift)
 
 void keyboard_hid_boot_report(uint8_t modifiers, const uint8_t keys[6])
 {
-    for (int i = 0; i < 6; i++)
+    static const struct { uint8_t bit; uint32_t code; } modkeys[] = {
+        { 0x01, AXINPUT_KEY_LCTRL }, { 0x10, AXINPUT_KEY_RCTRL },
+        { 0x02, AXINPUT_KEY_LSHIFT }, { 0x20, AXINPUT_KEY_RSHIFT },
+        { 0x04, AXINPUT_KEY_LALT }, { 0x40, AXINPUT_KEY_RALT },
+        { 0x08, AXINPUT_KEY_META }, { 0x80, AXINPUT_KEY_META },
+    };
+    int i;
+    for (i = 0; i < 6; i++)
         if (keys[i] >= 1 && keys[i] <= 3)
             return;
 
-    int shift = (modifiers & 0x22) != 0;
-    for (int i = 0; i < 6; i++) {
-        uint8_t key = keys[i];
-        if (key && !key_present(previous, key)) {
-            int c = hid_key(key, shift);
-            if (c)
+    {
+        int shift = (modifiers & 0x22) != 0;
+        int prev_shift = (prev_modifiers & 0x22) != 0;
+        uint32_t mods = hid_mods(modifiers, hid_caps);
+        /* Modifier bit transitions -> dedicated events. */
+        for (i = 0; i < (int)(sizeof(modkeys) / sizeof(modkeys[0])); i++)
+        {
+            int now = (modifiers & modkeys[i].bit) != 0;
+            int was = (prev_modifiers & modkeys[i].bit) != 0;
+            if (now != was)
+                input_push_key(modkeys[i].code,
+                               now ? AXINPUT_FLAG_PRESS : AXINPUT_FLAG_RELEASE,
+                               mods);
+        }
+        /* Presses: newly present usages. */
+        for (i = 0; i < 6; i++) {
+            uint8_t key = keys[i];
+            if (key == 0x39) /* CapsLock */
             {
-                input_push_key((uint32_t)c);
-                if (!input_gui_grabbed())
-                    tty_input_char(c);
+                if (!key_present(previous, key))
+                {
+                    hid_caps = !hid_caps;
+                    input_push_key(AXINPUT_KEY_CAPS, AXINPUT_FLAG_PRESS,
+                                   hid_mods(modifiers, hid_caps));
+                }
+                continue;
+            }
+            if (key && !key_present(previous, key)) {
+                int c = hid_key(key, shift, hid_caps);
+                if (c)
+                {
+                    input_push_key((uint32_t)c, AXINPUT_FLAG_PRESS, mods);
+                    if (!input_gui_grabbed())
+                    {
+                        int tc = c;
+                        if (mods & AXINPUT_MOD_CTRL)
+                        {
+                            if (tc >= 'a' && tc <= 'z') tc &= 0x1F;
+                            else if (tc >= 'A' && tc <= 'Z') tc &= 0x1F;
+                            else if (tc >= '@' && tc <= '_') tc &= 0x1F;
+                            else if (tc == '?') tc = 127;
+                        }
+                        tty_input_char(tc);
+                    }
+                }
+            }
+        }
+        /* Releases: usages that vanished since the previous report. */
+        for (i = 0; i < 6; i++) {
+            uint8_t key = previous[i];
+            if (key && !key_present(keys, key)) {
+                int c = hid_key(key, prev_shift, hid_caps);
+                if (c)
+                    input_push_key((uint32_t)c, AXINPUT_FLAG_RELEASE,
+                                   hid_mods(prev_modifiers, hid_caps));
             }
         }
     }
-    for (int i = 0; i < 6; i++)
+    prev_modifiers = modifiers;
+    for (i = 0; i < 6; i++)
         previous[i] = keys[i];
 }

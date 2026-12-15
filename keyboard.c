@@ -36,18 +36,56 @@ static int esc_state = ESC_STATE_IDLE;
 static int esc_buf[4];
 static int esc_idx = 0;
 
-/* PS/2 set-1 shift state + extended (0xE0) prefix. Releases arrive with
-   bit 7 set; the GUI input queue only reports presses. */
+/* PS/2 set-1 modifier state + extended (0xE0) prefix. Releases arrive
+   with bit 7 set and are reported to the GUI queue (the TTY stays
+   press-only). */
 static int kbd_shift;
+static int kbd_ctrl;
+static int kbd_alt;
+static int kbd_meta;
+static int kbd_caps;
 static int kbd_e0;
 
-/* Route one decoded key: always into the GUI input queue, and into the TTY
-   line discipline only while no desktop holds the grab. */
-static void kbd_emit(int c)
+static uint32_t kbd_mods(void)
 {
-    input_push_key((uint32_t)c);
+    uint32_t m = 0;
+    if (kbd_shift) m |= AXINPUT_MOD_SHIFT;
+    if (kbd_ctrl) m |= AXINPUT_MOD_CTRL;
+    if (kbd_alt) m |= AXINPUT_MOD_ALT;
+    if (kbd_meta) m |= AXINPUT_MOD_META;
+    if (kbd_caps) m |= AXINPUT_MOD_CAPS;
+    return m;
+}
+
+/* Report a key press/release to the GUI queue only. */
+static void kbd_push(int code, int pressed)
+{
+    input_push_key((uint32_t)code,
+                   pressed ? AXINPUT_FLAG_PRESS : AXINPUT_FLAG_RELEASE,
+                   kbd_mods());
+}
+
+/* Ctrl+key -> traditional control byte for the TTY line discipline
+   (Ctrl-C = 3, Ctrl-D = 4, ...). GUI consumers get the plain key plus
+   the MOD_CTRL bit and translate themselves. */
+static int tty_translate(int c, uint32_t mods)
+{
+    if (!(mods & AXINPUT_MOD_CTRL))
+        return c;
+    if (c >= 'a' && c <= 'z') return c & 0x1F;
+    if (c >= 'A' && c <= 'Z') return c & 0x1F;
+    if (c >= '@' && c <= '_') return c & 0x1F;
+    if (c == '?') return 127;
+    return c;
+}
+
+/* Route one decoded key press: always into the GUI input queue, and into
+   the TTY line discipline only while no desktop holds the grab. */
+static void kbd_emit(int c, uint32_t mods)
+{
+    input_push_key((uint32_t)c, AXINPUT_FLAG_PRESS, mods);
     if (!input_gui_grabbed())
-        tty_input_char(c);
+        tty_input_char(tty_translate(c, mods));
 }
 
 /* Shifted symbol for a scancode whose unshifted char is `base`. Letters are
@@ -84,7 +122,7 @@ static char kbd_shifted(uint8_t sc, char base)
     return base;
 }
 
-static void handle_escape(int c)
+static void handle_escape(int c, uint32_t mods)
 {
     switch (esc_state) {
     case ESC_STATE_IDLE:
@@ -92,7 +130,7 @@ static void handle_escape(int c)
             esc_state = ESC_STATE_ESC;
             esc_idx = 0;
         } else {
-            kbd_emit(c);
+            kbd_emit(c, mods);
         }
         break;
         
@@ -102,8 +140,8 @@ static void handle_escape(int c)
             esc_idx = 0;
         } else {
             esc_state = ESC_STATE_IDLE;
-            kbd_emit(27);
-            if (c >= 32 && c < 127) kbd_emit(c);
+            kbd_emit(27, mods);
+            if (c >= 32 && c < 127) kbd_emit(c, mods);
         }
         break;
         
@@ -112,42 +150,42 @@ static void handle_escape(int c)
             esc_buf[esc_idx++] = c;
             if (esc_idx >= 4) {
                 esc_state = ESC_STATE_IDLE;
-                kbd_emit(27);
+                kbd_emit(27, mods);
             }
         } else if (c >= 'A' && c <= 'D') {
             /* Arrow keys: [A, [B, [C, [D */
             esc_state = ESC_STATE_IDLE;
-            if (c == 'A') kbd_emit(TTY_KEY_UP);
-            else if (c == 'B') kbd_emit(TTY_KEY_DOWN);
-            else if (c == 'C') kbd_emit(TTY_KEY_RIGHT);
-            else if (c == 'D') kbd_emit(TTY_KEY_LEFT);
+            if (c == 'A') kbd_emit(TTY_KEY_UP, mods);
+            else if (c == 'B') kbd_emit(TTY_KEY_DOWN, mods);
+            else if (c == 'C') kbd_emit(TTY_KEY_RIGHT, mods);
+            else if (c == 'D') kbd_emit(TTY_KEY_LEFT, mods);
         } else if (c == 'H') {
             esc_state = ESC_STATE_IDLE;
-            kbd_emit(TTY_KEY_HOME);
+            kbd_emit(TTY_KEY_HOME, mods);
         } else if (c == 'F') {
             esc_state = ESC_STATE_IDLE;
-            kbd_emit(TTY_KEY_END);
+            kbd_emit(TTY_KEY_END, mods);
         } else if (c == '~') {
             /* Handle [1~, [3~, [4~, etc */
             esc_state = ESC_STATE_IDLE;
             if (esc_idx == 1 && esc_buf[0] == '1') {
-                kbd_emit(TTY_KEY_HOME);
+                kbd_emit(TTY_KEY_HOME, mods);
             } else if (esc_idx == 1 && esc_buf[0] == '3') {
-                kbd_emit(TTY_KEY_DELETE);
+                kbd_emit(TTY_KEY_DELETE, mods);
             } else if (esc_idx == 1 && esc_buf[0] == '4') {
-                kbd_emit(TTY_KEY_END);
+                kbd_emit(TTY_KEY_END, mods);
             } else if (esc_idx == 1 && esc_buf[0] == '5') {
-                kbd_emit(TTY_KEY_PGUP);
+                kbd_emit(TTY_KEY_PGUP, mods);
             } else if (esc_idx == 1 && esc_buf[0] == '6') {
-                kbd_emit(TTY_KEY_PGDN);
+                kbd_emit(TTY_KEY_PGDN, mods);
             }
         } else {
             esc_state = ESC_STATE_IDLE;
-            kbd_emit(27);
-            kbd_emit('[');
+            kbd_emit(27, mods);
+            kbd_emit('[', mods);
             for (int i = 0; i < esc_idx; i++)
-                kbd_emit(esc_buf[i]);
-            if (c >= 32 && c < 127) kbd_emit((char)c);
+                kbd_emit(esc_buf[i], mods);
+            if (c >= 32 && c < 127) kbd_emit((char)c, mods);
         }
         break;
     }
@@ -165,54 +203,126 @@ void keyboard_irq_handler(void)
             kbd_e0 = 1;
             return;
         }
-        /* Releases only update modifier state (GUI queue is press-only). */
-        if (scancode & 0x80)
         {
-            uint8_t rel = (uint8_t)(scancode & 0x7F);
-            if (!kbd_e0 && (rel == 0x2A || rel == 0x36))
-                kbd_shift = 0;
+            int pressed = !(scancode & 0x80);
+            uint8_t code = (uint8_t)(scancode & 0x7F);
+            int e0 = kbd_e0;
             kbd_e0 = 0;
-            return;
-        }
-        if (kbd_e0)
-        {
-            kbd_e0 = 0;
-            switch (scancode)
+            if (e0)
             {
-                case 0x48: kbd_emit(TTY_KEY_UP); break;
-                case 0x50: kbd_emit(TTY_KEY_DOWN); break;
-                case 0x4B: kbd_emit(TTY_KEY_LEFT); break;
-                case 0x4D: kbd_emit(TTY_KEY_RIGHT); break;
-                case 0x47: kbd_emit(TTY_KEY_HOME); break;
-                case 0x4F: kbd_emit(TTY_KEY_END); break;
-                case 0x49: kbd_emit(TTY_KEY_PGUP); break;
-                case 0x51: kbd_emit(TTY_KEY_PGDN); break;
-                case 0x52: kbd_emit(TTY_KEY_INSERT); break;
-                case 0x53: kbd_emit(TTY_KEY_DELETE); break;
-                default: break;
+                /* E0-prefixed keys: navigation cluster + right-side
+                   modifiers. Modifier state updates before the event so
+                   the snapshot reflects the new state on presses. */
+                switch (code)
+                {
+                    case 0x1D: /* Right Ctrl */
+                        kbd_ctrl = pressed;
+                        kbd_push(AXINPUT_KEY_RCTRL, pressed);
+                        break;
+                    case 0x38: /* Right Alt */
+                        kbd_alt = pressed;
+                        kbd_push(AXINPUT_KEY_RALT, pressed);
+                        break;
+                    case 0x5B: case 0x5C: /* Meta keys */
+                        kbd_meta = pressed;
+                        kbd_push(AXINPUT_KEY_META, pressed);
+                        break;
+                    case 0x48:
+                        if (pressed) kbd_emit(TTY_KEY_UP, kbd_mods());
+                        else kbd_push(TTY_KEY_UP, 0);
+                        break;
+                    case 0x50:
+                        if (pressed) kbd_emit(TTY_KEY_DOWN, kbd_mods());
+                        else kbd_push(TTY_KEY_DOWN, 0);
+                        break;
+                    case 0x4B:
+                        if (pressed) kbd_emit(TTY_KEY_LEFT, kbd_mods());
+                        else kbd_push(TTY_KEY_LEFT, 0);
+                        break;
+                    case 0x4D:
+                        if (pressed) kbd_emit(TTY_KEY_RIGHT, kbd_mods());
+                        else kbd_push(TTY_KEY_RIGHT, 0);
+                        break;
+                    case 0x47:
+                        if (pressed) kbd_emit(TTY_KEY_HOME, kbd_mods());
+                        else kbd_push(TTY_KEY_HOME, 0);
+                        break;
+                    case 0x4F:
+                        if (pressed) kbd_emit(TTY_KEY_END, kbd_mods());
+                        else kbd_push(TTY_KEY_END, 0);
+                        break;
+                    case 0x49:
+                        if (pressed) kbd_emit(TTY_KEY_PGUP, kbd_mods());
+                        else kbd_push(TTY_KEY_PGUP, 0);
+                        break;
+                    case 0x51:
+                        if (pressed) kbd_emit(TTY_KEY_PGDN, kbd_mods());
+                        else kbd_push(TTY_KEY_PGDN, 0);
+                        break;
+                    case 0x52:
+                        if (pressed) kbd_emit(TTY_KEY_INSERT, kbd_mods());
+                        else kbd_push(TTY_KEY_INSERT, 0);
+                        break;
+                    case 0x53:
+                        if (pressed) kbd_emit(TTY_KEY_DELETE, kbd_mods());
+                        else kbd_push(TTY_KEY_DELETE, 0);
+                        break;
+                    default: break;
+                }
+                return;
             }
-            return;
-        }
-        /* Modifier presses. */
-        if (scancode == 0x2A || scancode == 0x36)
-        {
-            kbd_shift = 1;
-            return;
-        }
-        if (scancode < 0x80)
-        {
-            char c = scancode_ansi[scancode];
-            if (c && kbd_shift)
-                c = kbd_shifted(scancode, c);
-            if (c) {
-                /* Handle escape sequences in the keyboard driver */
+            /* Non-extended modifiers (state first, then the event). */
+            if (code == 0x2A || code == 0x36) /* L/R Shift */
+            {
+                kbd_shift = pressed;
+                kbd_push(code == 0x2A ? AXINPUT_KEY_LSHIFT : AXINPUT_KEY_RSHIFT,
+                         pressed);
+                return;
+            }
+            if (code == 0x1D) /* Left Ctrl */
+            {
+                kbd_ctrl = pressed;
+                kbd_push(AXINPUT_KEY_LCTRL, pressed);
+                return;
+            }
+            if (code == 0x38) /* Left Alt */
+            {
+                kbd_alt = pressed;
+                kbd_push(AXINPUT_KEY_LALT, pressed);
+                return;
+            }
+            if (code == 0x3A) /* Caps Lock: toggle on press only */
+            {
+                if (pressed)
+                    kbd_caps = !kbd_caps;
+                kbd_push(AXINPUT_KEY_CAPS, pressed);
+                return;
+            }
+            {
+                char c = scancode_ansi[code];
+                if (!c)
+                    return;
+                if (kbd_shift)
+                    c = kbd_shifted(code, c);
+                else if (kbd_caps && c >= 'a' && c <= 'z')
+                    c = (char)(c - 'a' + 'A');
+                if (!pressed)
+                {
+                    /* Releases go to the GUI queue only; the TTY line
+                       discipline never sees them. */
+                    kbd_push((unsigned char)c, 0);
+                    return;
+                }
                 if (c == 27) {
+                    /* Swallowed until the next char disambiguates a
+                       leading escape sequence (existing TTY behaviour);
+                       the release still reaches the GUI queue above. */
                     esc_state = ESC_STATE_ESC;
                     esc_idx = 0;
                 } else if (esc_state != ESC_STATE_IDLE) {
-                    handle_escape(c);
+                    handle_escape((unsigned char)c, kbd_mods());
                 } else {
-                    kbd_emit(c);
+                    kbd_emit((unsigned char)c, kbd_mods());
                 }
             }
         }
