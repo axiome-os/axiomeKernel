@@ -2548,6 +2548,21 @@ static uint64_t sys_shm_attach(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a
     uint64_t va = SHM_BASE + (uint64_t)(o->id - 1) * SHM_SLOT;
     uint64_t phys = (uint64_t)o->phys;
     uint64_t new_pages = 0;
+    /* Slot ids are reused after destroy, and this VA may still be mapped
+       to the PREVIOUS segment's frames in this process (destroy drops
+       the kernel refcount but not other processes' page tables, and a
+       re-attach in the same process idempotence-skips below). That made
+       compositors/clients read and write the wrong physical pages after
+       every allocation-cycle reuse: stale pixels from the previous
+       window, and vertically sheared content when the new segment had
+       a different width (old frames read with the new pitch). If the
+       existing mapping's phys differs from this segment's, unmap the
+       range so the loop below remaps it to the right frames. */
+    {
+        uint64_t cur = vmm_virt_to_phys_in(t->mmu, va);
+        if (cur != 0 && (cur & ~(uint64_t)0xFFF) != (phys & ~(uint64_t)0xFFF))
+            vmm_unmap_range_in(t->mmu, va, o->pages);
+    }
     for (uint64_t p = 0; p < o->pages; p++)
     {
         uint64_t vaddr = va + p * PAGE_SIZE;
