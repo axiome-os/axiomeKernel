@@ -10,6 +10,7 @@
 #include "oom_policy.h"
 #include "signal.h"
 #include "bugcheck/bugcheck.h"
+#include "lockdebug.h"
 
 /* Watchdog thread: heartbeat stall, per-CPU tick stall, hung-task scan.
  * Warn-only unless the matching *.panic=1 knob is set -- a false
@@ -360,8 +361,11 @@ static void watchdog_main(void *arg)
             struct hung_hit hit;
             memset(&hit, 0, sizeof(hit));
             sched_foreach(hung_scan_cb, &hit);
-            if (hit.t)
+            if (hit.t) {
+                lockdebug_check_mutex_cycle(hit.t);
                 hung_report(&hit, clock_mono_ns());
+            }
+            lockdebug_check(clock_mono_ns());
             oom_scan();
         }
     }

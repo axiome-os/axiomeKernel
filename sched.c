@@ -12,6 +12,7 @@
 #include "cpu.h"
 #include "smp.h"
 #include "spinlock.h"
+#include "lockdebug.h"
 
 void context_switch(uint64_t *old_rsp, uint64_t new_rsp, uint64_t new_kstack_top);
 extern void user_iret_stub(void);
@@ -1057,6 +1058,7 @@ void sched_exit(int status)
 
     self->state = THREAD_ZOMBIE;
     self->exit_status = status;
+    lockdebug_thread_exit(self);
     thread_close_fds(self);
     klog("Sched: '%s' (pid=%d) exiting status=%d\n", self->name, self->pid, status);
 

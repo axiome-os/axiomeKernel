@@ -85,6 +85,7 @@ struct thread {
     uint64_t blocked_since_ns;
     const char *blocked_on;
     uint64_t blocked_warned_since;
+    void *blocked_lock; /* mutex_t* while queued on a mutex (lockdebug) */
 
     /* Per-process security context (user rank system). */
     uid_t uid;          /* real uid */

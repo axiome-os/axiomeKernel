@@ -16,7 +16,7 @@
  * (vector 0, code 0x1000) rather than the user-signal path. */
 
 enum bugtest_mode { BUGTEST_NONE = 0, BUGTEST_PANIC, BUGTEST_DIV0, BUGTEST_WARN,
-                    BUGTEST_HUNG };
+                    BUGTEST_HUNG, BUGTEST_LOCKCYCLE };
 
 static enum bugtest_mode parse_mode(const char *cmdline)
 {
@@ -43,6 +43,8 @@ static enum bugtest_mode parse_mode(const char *cmdline)
                 return BUGTEST_WARN;
             if (vlen == 4 && strncmp(v, "hung", 4) == 0)
                 return BUGTEST_HUNG;
+            if (vlen == 9 && strncmp(v, "lockcycle", 9) == 0)
+                return BUGTEST_LOCKCYCLE;
             return BUGTEST_NONE;
         }
     }
@@ -53,6 +55,23 @@ static void bugtest_main(void *arg)
 {
     enum bugtest_mode mode = (enum bugtest_mode)(uintptr_t)arg;
     sched_sleep_ns(3000000000ULL);
+    if (mode == BUGTEST_LOCKCYCLE) {
+        /* Deliberate lock-order inversion (debug=1 lockdep-lite):
+         * A->B then B->A. The second nesting must warn about the cycle.
+         * Everything is released again; the boot otherwise continues. */
+        static spinlock_t lock_a = SPINLOCK_INIT;
+        static spinlock_t lock_b = SPINLOCK_INIT;
+        spin_lock(&lock_a);
+        spin_lock(&lock_b);
+        spin_unlock(&lock_b);
+        spin_unlock(&lock_a);
+        spin_lock(&lock_b);
+        spin_lock(&lock_a);
+        spin_unlock(&lock_a);
+        spin_unlock(&lock_b);
+        printk("bugtest: lockcycle sequences done\n");
+        sched_exit(0);
+    }
     if (mode == BUGTEST_HUNG) {
         /* Deliberate self-deadlock: blocks on its own mutex forever.
          * The hung-task detector (warn-only by default) should flag

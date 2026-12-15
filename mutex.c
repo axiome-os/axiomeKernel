@@ -14,6 +14,7 @@ void mutex_lock(mutex_t *m)
         if (!m->owner)
         {
             m->owner = me;
+            me->blocked_lock = 0;
             spin_unlock_irq(&m->lock, flags);
             return;
         }
@@ -30,6 +31,7 @@ void mutex_lock(mutex_t *m)
             continue; /* unreachable pre-scheduler; never block */
 
         me->blocked_on = "mutex";
+        me->blocked_lock = m;
         sched_prepare_block();
         sched_suspend_preblocked();
     }
