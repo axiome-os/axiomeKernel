@@ -73,6 +73,10 @@ void bugcheck_fatal(uint32_t code, const char *msg, const char *subsystem,
                     const char *component) __attribute__((noreturn));
 void bugcheck_from_exception(struct isr_frame *frame, const char *name)
     __attribute__((noreturn));
+/* Same, with an explicit bugcheck code (e.g. AX_BUGCHECK_MEMORY_ERROR
+ * for a machine check instead of the generic per-vector code). */
+void bugcheck_from_exception_ex(struct isr_frame *frame, const char *name,
+                                uint32_t code) __attribute__((noreturn));
 
 /* Diagnostics (diagnostics.c / serial.c). */
 void bugcheck_serial_report(const struct bugcheck_ctx *ctx);

@@ -60,6 +60,16 @@ public:
         return v;
     }
 
+    void write_cr(int n, uint64_t v) override
+    {
+        switch (n) {
+        case 0: __asm__ volatile("mov %0, %%cr0" : : "r"(v) : "memory"); break;
+        case 3: __asm__ volatile("mov %0, %%cr3" : : "r"(v) : "memory"); break;
+        case 4: __asm__ volatile("mov %0, %%cr4" : : "r"(v) : "memory"); break;
+        default: break;
+        }
+    }
+
     void tlb_flush(void) override
     {
         __asm__ volatile("mov %%cr3, %%rax; mov %%rax, %%cr3" ::: "rax", "memory");

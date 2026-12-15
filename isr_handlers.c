@@ -15,6 +15,7 @@
 #include "smp.h"
 #include "bugcheck/bugcheck.h"
 #include "bugcheck/fault_classify.h"
+#include "mce.h"
 
 void isr_handler(struct isr_frame *frame)
 {
@@ -35,6 +36,17 @@ void isr_handler(struct isr_frame *frame)
         int in_ustack = 0;
         if (frame->int_no == 14 && user && cur)
             in_ustack = cr2 >= cur->ustack_base && cr2 < cur->ustack_top;
+
+        /* Machine checks get MCA decoding first (corrected errors and
+         * poisoned user pages resume/kill-thread; only kernel-owned
+         * uncorrectable errors bugcheck, with the MCE code). */
+        if (frame->int_no == 18 && mce_enabled())
+        {
+            if (mce_handle(frame) == MCE_RESUME)
+                return;
+            bugcheck_from_exception_ex(frame, "Machine Check",
+                                       AX_BUGCHECK_MEMORY_ERROR);
+        }
 
         struct fault_decision dec = fault_classify((int)frame->int_no, user,
                                                    in_ustack, cur != 0);

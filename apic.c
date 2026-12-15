@@ -1,6 +1,7 @@
 #include "apic.h"
 #include "printk.h"
 #include "hal/cshim.h"
+#include "mce.h"
 
 #define IA32_APIC_BASE_MSR 0x1B
 #define IA32_TSC_DEADLINE_MSR 0x6E0
@@ -342,6 +343,9 @@ void apic_cpu_init(struct cpu *cpu)
     (void)apic_read(APIC_OFFSET_SPURIOUS);
 
     apic_program_timer(cpu);
+
+    /* Per-CPU machine-check enable (no-op without MCA). */
+    mce_cpu_init(cpu);
 }
 
 void apic_init(void)

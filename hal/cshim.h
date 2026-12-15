@@ -43,6 +43,7 @@ unsigned long hal_cpu_save_irq(void);
 void     hal_cpu_restore_irq(unsigned long flags);
 uint64_t hal_cpu_fault_address(void);
 uint64_t hal_cpu_read_cr(int n);
+void     hal_cpu_write_cr(int n, uint64_t v);
 void     hal_cpu_tlb_flush(void);
 void     hal_cpu_memory_barrier(void);
 

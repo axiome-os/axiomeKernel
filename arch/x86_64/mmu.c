@@ -810,6 +810,47 @@ uint64_t mmu_user_frame_count(struct mmu_root *root)
     return n;
 }
 
+static uint64_t find_virt_level(uint64_t *tbl, int level, uint64_t virt_prefix,
+                                uint64_t phys)
+{
+    for (int i = 0; i < 512; i++) {
+        uint64_t e = tbl[i];
+        if (!(e & X86_PTE_PRESENT) || !(e & X86_PTE_USER))
+            continue;
+        uint64_t base = virt_prefix | ((uint64_t)i << (12 + 9 * (level - 1)));
+        if (level > 1 && (e & X86_PTE_HUGE)) {
+            uint64_t span = 1ULL << (12 + 9 * (level - 1));
+            uint64_t p = e & X86_PTE_ADDR_MASK;
+            /* Huge-entry phys bases carry the huge mask via ADDR_MASK --
+             * bits above the leaf size are part of the address except
+             * the level's own range bits, which the phys encodes too. */
+            if (phys >= p && phys < p + span)
+                return base + (phys - p);
+            continue;
+        }
+        if (level > 1) {
+            uint64_t *next = (uint64_t *)(uintptr_t)(e & X86_PTE_ADDR_MASK);
+            uint64_t r = find_virt_level(next, level - 1, base, phys);
+            if (r)
+                return r;
+        } else {
+            if ((e & X86_PTE_ADDR_MASK) == (phys & ~0xFFFULL))
+                return base;
+        }
+    }
+    return 0;
+}
+
+uint64_t mmu_find_virt_for_phys(struct mmu_root *root, uint64_t phys)
+{
+    if (!root || root == kernel_root)
+        return 0;
+    unsigned long s_mmu_flags = spin_lock_irq(&s_mmu_lock);
+    uint64_t r = find_virt_level(root->entry, 4, 0, phys & ~0xFFFULL);
+    spin_unlock_irq(&s_mmu_lock, s_mmu_flags);
+    return r;
+}
+
 void *mmu_map_framebuffer(uintptr_t phys, size_t size)
 {
     /* The GOP framebuffer lives behind PCIe: WB/WT caching turns every

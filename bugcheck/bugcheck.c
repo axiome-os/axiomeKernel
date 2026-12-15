@@ -166,7 +166,13 @@ void bugcheck_fatal(uint32_t code, const char *msg, const char *subsystem,
 
 void bugcheck_from_exception(struct isr_frame *frame, const char *name)
 {
-    uint32_t code = bugcheck_code_for_vector((int)frame->int_no);
+    bugcheck_from_exception_ex(
+        frame, name, bugcheck_code_for_vector((int)frame->int_no));
+}
+
+void bugcheck_from_exception_ex(struct isr_frame *frame, const char *name,
+                                uint32_t code)
+{
     if (!bc_claim())
         bc_secondary_fault(code);
 

@@ -21,6 +21,7 @@ static spinlock_t s_pmm_lock = SPINLOCK_INIT;
 static volatile int s_oom_pending;
 
 static uint8_t *bitmap;
+static uint8_t *poison_bitmap; /* bad frames (MCE offlining), parallel to bitmap */
 static uint64_t total_frames;
 static uint64_t free_frames;
 static uint64_t next_hint;
@@ -38,6 +39,18 @@ static inline void bm_clear(uint64_t frame)
 static inline int bm_test(uint64_t frame)
 {
     return (bitmap[frame >> 3] >> (frame & 7)) & 1;
+}
+
+static inline int poison_test(uint64_t frame)
+{
+    return poison_bitmap &&
+           ((poison_bitmap[frame >> 3] >> (frame & 7)) & 1);
+}
+
+static inline void poison_set(uint64_t frame)
+{
+    if (poison_bitmap)
+        poison_bitmap[frame >> 3] |= (1 << (frame & 7));
 }
 
 static void mark_used(uint64_t base, uint64_t length)
@@ -77,11 +90,15 @@ void pmm_init(void)
     bitmap = (uint8_t *)(bitmap_phys + KERNEL_VIRT_BASE);
 
     uint64_t bitmap_bytes = (total_frames + 7) >> 3;
+    uint64_t poison_bytes = bitmap_bytes;
+    poison_bitmap = bitmap + bitmap_bytes;
     printk("PMM: max=0x%lx frames=%lu bitmap=%p (%lu bytes)\n",
            mmap_max_addr, total_frames, bitmap, bitmap_bytes);
 
     for (uint64_t i = 0; i < bitmap_bytes; i++)
         bitmap[i] = 0xFF;
+    for (uint64_t i = 0; i < poison_bytes; i++)
+        poison_bitmap[i] = 0;
     free_frames = 0;
 
     for (int i = 0; i < kernel_mmap.count; i++)
@@ -91,7 +108,7 @@ void pmm_init(void)
     }
 
     uintptr_t kernel_start = 0x200000;
-    uintptr_t kernel_end = bitmap_phys + bitmap_bytes;
+    uintptr_t kernel_end = bitmap_phys + bitmap_bytes + poison_bytes;
     mark_used(kernel_start, kernel_end - kernel_start);
 
     bm_set(0);
@@ -238,7 +255,9 @@ static void *pmm_alloc_frames_high_impl(uint64_t count, uint64_t max_phys)
 static void pmm_free_frame_impl(void *addr)
 {
     uint64_t frame = (uint64_t)addr >> PAGE_SHIFT;
-    if (frame < total_frames && bm_test(frame))
+    /* Poisoned frames stay marked used forever: freeing one must not
+     * make bad RAM allocatable again (MCE offlining). */
+    if (frame < total_frames && bm_test(frame) && !poison_test(frame))
     {
         bm_clear(frame);
         free_frames++;
@@ -251,7 +270,7 @@ static void pmm_free_frames_impl(void *addr, uint64_t count)
     for (uint64_t i = 0; i < count; i++)
     {
         uint64_t f = start + i;
-        if (f < total_frames && bm_test(f))
+        if (f < total_frames && bm_test(f) && !poison_test(f))
         {
             bm_clear(f);
             free_frames++;
@@ -349,6 +368,39 @@ uint64_t pmm_free_count(void)
 int pmm_oom_pending(void)
 {
     return s_oom_pending;
+}
+
+int pmm_mark_bad_frame(uint64_t phys)
+{
+    uint64_t frame = phys >> PAGE_SHIFT;
+    if ((phys & (PAGE_SIZE - 1)) != 0 || frame >= total_frames)
+        return -1;
+    unsigned long pmm_flags = spin_lock_irq(&s_pmm_lock);
+    int was_free = !bm_test(frame);
+    poison_set(frame);
+    if (was_free) {
+        bm_set(frame);
+        free_frames--;
+    }
+    spin_unlock_irq(&s_pmm_lock, pmm_flags);
+    return was_free;
+}
+
+int pmm_frame_is_bad(uint64_t phys)
+{
+    uint64_t frame = phys >> PAGE_SHIFT;
+    return frame < total_frames && poison_test(frame);
+}
+
+int pmm_frame_is_free(uint64_t phys)
+{
+    uint64_t frame = phys >> PAGE_SHIFT;
+    if (frame >= total_frames)
+        return 0;
+    unsigned long pmm_flags = spin_lock_irq(&s_pmm_lock);
+    int r = !bm_test(frame);
+    spin_unlock_irq(&s_pmm_lock, pmm_flags);
+    return r;
 }
 
 void pmm_oom_clear(void)

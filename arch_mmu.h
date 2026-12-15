@@ -87,6 +87,10 @@ void mmu_switch(struct mmu_root *root);
  * pressure). Kernel root / NULL yields 0. */
 uint64_t mmu_user_frame_count(struct mmu_root *root);
 
+/* Virtual address at which `phys` (page-aligned) is mapped by `root`
+ * (user mappings only), or 0 if unmapped. For MCE owner lookup. */
+uint64_t mmu_find_virt_for_phys(struct mmu_root *root, uint64_t phys);
+
 /* Map a physical region (typically the linear framebuffer) so it is usable
    from kernel context; returns a kernel virtual address. */
 void *mmu_map_framebuffer(uintptr_t phys, size_t size);

@@ -13,6 +13,7 @@
 #include "debugmode.h"
 #include "bugcheck/bugcheck.h"
 #include "arch_mmu.h"
+#include "mce.h"
 
 static void pcpy(char *dst, const char *src, size_t max)
 {
@@ -216,6 +217,14 @@ static size_t proc_render(struct proc_node *pn, char *buf, size_t cap)
         pnum(buf, &pos, (long)bugcheck_warn_count());
         pmem(buf, &pos, "\noom_kills:\t");
         pnum(buf, &pos, (long)watchdog_oom_kills());
+        pmem(buf, &pos, "\nmce_enabled:\t");
+        pnum(buf, &pos, mce_enabled());
+        pmem(buf, &pos, "\nmce_corrected:\t");
+        pnum(buf, &pos, (long)mce_corrected_count());
+        pmem(buf, &pos, "\nmce_poisoned:\t");
+        pnum(buf, &pos, (long)mce_poisoned_count());
+        pmem(buf, &pos, "\nmce_uncorrectable:\t");
+        pnum(buf, &pos, (long)mce_uncorrectable_count());
         pmem(buf, &pos, "\n");
     }
     else if (pn->kind == PROC_MEMINFO)

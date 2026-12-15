@@ -22,4 +22,12 @@ uint64_t pmm_total_frames(void);
 int  pmm_oom_pending(void);
 void pmm_oom_clear(void);
 
+/* Bad-page offlining for machine checks: poison a frame so it is never
+ * handed out again (it stays marked used through free). Returns 1 if
+ * the frame was free (now quarantined by us), 0 if it was allocated,
+ * -1 for an out-of-range/invalid address. */
+int pmm_mark_bad_frame(uint64_t phys);
+int pmm_frame_is_bad(uint64_t phys);
+int pmm_frame_is_free(uint64_t phys);
+
 #endif
