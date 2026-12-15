@@ -2513,6 +2513,10 @@ static uint64_t sys_shm_create(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a
     if (!phys)
         return (uint64_t)-ENOMEM;
     __builtin_memset(&g_shm[s], 0, sizeof(g_shm[s]));
+    /* Zero the data: PMM frames are recycled, and a fresh segment must
+       not inherit a previous client's pixels (stale window contents
+       showing through in newly created surfaces before first draw). */
+    __builtin_memset(phys, 0, (size_t)pages * PAGE_SIZE);
     g_shm[s].used = 1;
     /* The id is the slot index + 1, so a freed slot's id is reused by
        the next create (VA = SHM_BASE + (id - 1) * SHM_SLOT stays valid). */
