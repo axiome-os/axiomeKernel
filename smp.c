@@ -516,6 +516,7 @@ void smp_ipi_stop_handler(void *ctx, void *frame)
 {
     (void)ctx;
     (void)frame;
+    __atomic_store_n(&cpu_current()->bugcheck_ack, 1, __ATOMIC_RELEASE);
     apic_eoi();
     __asm__ volatile("cli");
     for (;;)

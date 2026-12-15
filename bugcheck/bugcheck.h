@@ -1,0 +1,100 @@
+#ifndef AXIOME_BUGCHECK_H
+#define AXIOME_BUGCHECK_H
+
+#include <stddef.h>
+#include <stdint.h>
+#include "bc_format.h"
+#include "idt.h"
+
+/* AxiomeOS kernel bugcheck subsystem.
+ *
+ * Terminal failure handling for unrecoverable kernel errors. The serial
+ * report is always emitted in full (debug=0 only simplifies the on-screen
+ * display). Nothing on this path allocates, locks, schedules, or touches
+ * VFS/the normal console: the faulting context may have any of those
+ * wedged. See docs/bugcheck.md. */
+
+/* Software bugcheck codes (wire-visible on screen and serial). Exception
+ * codes are AX_BUGCHECK_EXCEPTION_BASE + vector, see below. */
+#define AX_BUGCHECK_PANIC          0x00000001u
+#define AX_BUGCHECK_ASSERT         0x00000002u
+#define AX_BUGCHECK_OOM_KERNEL     0x00000010u
+#define AX_BUGCHECK_WATCHDOG       0x00000020u
+#define AX_BUGCHECK_HUNG_TASK      0x00000021u
+#define AX_BUGCHECK_MEMORY_ERROR   0x00000030u
+#define AX_BUGCHECK_LOCK_TIMEOUT   0x00000040u
+#define AX_BUGCHECK_STACK_OVERFLOW 0x00000050u
+
+#define AX_BUGCHECK_EXCEPTION_BASE 0x00001000u
+
+static inline uint32_t bugcheck_code_for_vector(int vector)
+{
+    return AX_BUGCHECK_EXCEPTION_BASE + (uint32_t)(vector & 0xFF);
+}
+
+#define BUGCHECK_MAX_FRAMES 32
+
+/* Everything the serial report and (later) the on-screen renderer need,
+ * captured into static storage at entry. No pointers into possibly
+ * corrupt kernel structures survive capture except validated copies. */
+struct bugcheck_ctx {
+    uint32_t code;
+    int      vector;          /* -1 for software bugchecks */
+    uint64_t err_code;
+    int      from_exception;
+    int      user_mode;
+    int      skip_stack_walk; /* e.g. double fault on the IST stack */
+
+    uint64_t rip, rsp, rbp, rflags, cs, ss;
+    uint64_t rax, rcx, rdx, rbx, rsi, rdi;
+    uint64_t r8, r9, r10, r11, r12, r13, r14, r15;
+
+    uint64_t cr0, cr2, cr3, cr4;
+    uint64_t fault_addr;
+
+    uint32_t cpu_id;
+    uint32_t apic_id;
+    uint64_t tsc;
+    int      preempt_count;
+
+    int  pid;                 /* -1 when unknown */
+    char thread_name[16];
+
+    char message[128];
+    char subsystem[32];
+    char component[32];
+
+    uint64_t stack_frames[BUGCHECK_MAX_FRAMES];
+    int      nr_stack_frames;
+};
+
+/* Terminal entry points. Never return. */
+void bugcheck_fatal(uint32_t code, const char *msg, const char *subsystem,
+                    const char *component) __attribute__((noreturn));
+void bugcheck_from_exception(struct isr_frame *frame, const char *name)
+    __attribute__((noreturn));
+
+/* Diagnostics (diagnostics.c / serial.c). */
+void bugcheck_serial_report(const struct bugcheck_ctx *ctx);
+void bugcheck_serial_putc(void *arg, char c);
+int  bugcheck_active(void);
+const struct bugcheck_ctx *bugcheck_last_ctx(void);
+
+const char *bugcheck_exception_name(int vector);
+
+/* capture.c */
+void bugcheck_capture_common(struct bugcheck_ctx *ctx);
+void bugcheck_capture_frame(struct bugcheck_ctx *ctx, const struct isr_frame *f);
+void bugcheck_copy_text(char *dst, size_t cap, const char *src);
+
+/* Emergency renderer (renderer.c, PR3). Weak no-op until then. */
+void bugcheck_render_screen(const struct bugcheck_ctx *ctx);
+
+/* Fatal assertion (always-on; renders via bugcheck). */
+#define BUG_ON(cond)                                                        \
+    do {                                                                    \
+        if (cond)                                                           \
+            bugcheck_fatal(AX_BUGCHECK_ASSERT, #cond, "kernel", __func__);  \
+    } while (0)
+
+#endif /* AXIOME_BUGCHECK_H */

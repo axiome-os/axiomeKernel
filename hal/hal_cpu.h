@@ -30,6 +30,10 @@ public:
        faults). 0 if the architecture tracks faults differently. */
     virtual uint64_t fault_address(void) = 0;
 
+    /* Read a control register by number (x86: 0, 2, 3, 4). Used by the
+       bugcheck capture path; 0 for unsupported. */
+    virtual uint64_t read_cr(int n) = 0;
+
     /* Invalidate the entire translation lookaside buffer. */
     virtual void tlb_flush(void) = 0;
 

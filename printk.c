@@ -7,6 +7,7 @@
 #include "vfs.h"
 #include "spinlock.h"
 #include "hal/cshim.h"
+#include "bugcheck/bugcheck.h"
 
 /* In-memory ring buffer of every byte emitted by the kernel (both printk and
    klog). Serves as the early-boot buffer (before VFS is up) and is replayed to
@@ -334,16 +335,31 @@ void klog_flush(void)
     flush_to_file();
 }
 
+void klog_ring_snapshot(char *dst, size_t cap, size_t *len_out)
+{
+    if (!dst || cap == 0) {
+        if (len_out)
+            *len_out = 0;
+        return;
+    }
+    /* Lockless: bugcheck calls this after other CPUs are stopped (or
+     * solo), and tolerates a torn tail. */
+    size_t prod = klog_prod;
+    size_t avail = prod > KLOG_RING ? KLOG_RING : prod;
+    size_t n = avail < cap ? avail : cap;
+    size_t start = prod - n;
+    for (size_t i = 0; i < n; i++)
+        dst[i] = klog_ring[(start + i) & (KLOG_RING - 1)];
+    if (len_out)
+        *len_out = n;
+}
+
 void kernel_panic(const char *msg)
 {
-    hal_cpu_irq_disable();
-    /* A panic must be visible even when normal kernel logs are serial-only. */
-    kernel_debug_force_fb(1);
-    printk("\n*** KERNEL PANIC ***\n%s\n", msg ? msg : "(no message)");
-    klog("\n*** KERNEL PANIC ***\n%s\n", msg ? msg : "(no message)");
-    /* Best-effort persistence: flush the ring to the log file before
-       halting (may block on a wedged storage device; panic is terminal). */
-    flush_to_file();
-    for (;;)
-        hal_cpu_halt();
+    /* The bugcheck subsystem owns the terminal sequence now: capture,
+     * serial report (bypassing the printk lock below), screen, halt.
+     * The old body printed twice and flushed the ring to the log file
+     * under the VFS mutex -- both unsafe from arbitrary fault contexts. */
+    bugcheck_fatal(AX_BUGCHECK_PANIC, msg ? msg : "(no message)", "kernel",
+                   "kernel_panic");
 }

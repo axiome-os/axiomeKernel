@@ -61,6 +61,7 @@ extern "C" void hal_cpu_irq_disable(void) { hal::cpu().irq_disable(); }
 extern "C" unsigned long hal_cpu_save_irq(void) { return hal::cpu().save_and_disable_irqs(); }
 extern "C" void hal_cpu_restore_irq(unsigned long flags) { hal::cpu().restore_irqs(flags); }
 extern "C" uint64_t hal_cpu_fault_address(void) { return hal::cpu().fault_address(); }
+extern "C" uint64_t hal_cpu_read_cr(int n) { return hal::cpu().read_cr(n); }
 extern "C" void hal_cpu_tlb_flush(void) { hal::cpu().tlb_flush(); }
 extern "C" void hal_cpu_memory_barrier(void) { hal::cpu().memory_barrier(); }
 

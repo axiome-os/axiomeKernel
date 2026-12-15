@@ -47,6 +47,19 @@ public:
         return cr2;
     }
 
+    uint64_t read_cr(int n) override
+    {
+        uint64_t v = 0;
+        switch (n) {
+        case 0: __asm__ volatile("mov %%cr0, %0" : "=r"(v)); break;
+        case 2: __asm__ volatile("mov %%cr2, %0" : "=r"(v)); break;
+        case 3: __asm__ volatile("mov %%cr3, %0" : "=r"(v)); break;
+        case 4: __asm__ volatile("mov %%cr4, %0" : "=r"(v)); break;
+        default: break;
+        }
+        return v;
+    }
+
     void tlb_flush(void) override
     {
         __asm__ volatile("mov %%cr3, %%rax; mov %%rax, %%cr3" ::: "rax", "memory");

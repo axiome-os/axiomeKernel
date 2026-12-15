@@ -104,6 +104,7 @@ struct cpu {
     volatile uint64_t tlb_pending_len; /* pages; ~0 = full flush */
     volatile uint64_t tlb_seq;      /* seqlock for the pending tuple */
     struct thread *fpu_owner;       /* thread whose FPU state is live */
+    volatile uint64_t bugcheck_ack; /* set by the IPI stop handler (bugcheck) */
 } __attribute__((aligned(64)));
 
 /* Make the GDT/TSS load path in tss.c and the trampoline agree: the TSS

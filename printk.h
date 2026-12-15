@@ -1,10 +1,13 @@
 #ifndef AXIOME_PRINTK_H
 #define AXIOME_PRINTK_H
 
+#include <stddef.h>
+
 void printk(const char *fmt, ...);
 
-/* Unrecoverable fatal error: print the message and halt the CPU. */
-void kernel_panic(const char *msg);
+/* Unrecoverable fatal error: enters the bugcheck subsystem (serial
+ * report, screen, halt). Never returns. */
+void kernel_panic(const char *msg) __attribute__((noreturn));
 
 /* Like printk, but suppressed on the framebuffer (serial + kernel log only).
    Use for noisy chatter (e.g. scheduler bookkeeping) that must not disturb the
@@ -20,5 +23,11 @@ void klog_init_late(void);
 
 /* Flush any ring-buffered log bytes that have not yet reached the file. */
 void klog_flush(void);
+
+/* Copy the most recent bytes of the in-memory log ring into dst (oldest
+ * first), for the bugcheck post-mortem dump. Lockless by design: the
+ * caller is in a fatal context where s_printk_lock may be held. A torn
+ * tail under concurrent writes is acceptable there. */
+void klog_ring_snapshot(char *dst, size_t cap, size_t *len_out);
 
 #endif

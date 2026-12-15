@@ -13,31 +13,27 @@
 #include "hal/cshim.h"
 #include "cpu.h"
 #include "smp.h"
+#include "bugcheck/bugcheck.h"
 
-static const char *exception_names[] = {
-    [0]  = "Divide Error",
-    [1]  = "Debug",
-    [2]  = "NMI",
-    [3]  = "Breakpoint",
-    [4]  = "Overflow",
-    [5]  = "Bound Range",
-    [6]  = "Invalid Opcode",
-    [7]  = "Device Not Available",
-    [8]  = "Double Fault",
-    [9]  = "Coprocessor Segment",
-    [10] = "Invalid TSS",
-    [11] = "Segment Not Present",
-    [12] = "Stack Segment",
-    [13] = "General Protection",
-    [14] = "Page Fault",
-    [15] = "(reserved 15)",
-    [16] = "x87 FPU Error",
-    [17] = "Alignment Check",
-    [18] = "Machine Check",
-    [19] = "SIMD FPU",
-    [20] = "Virtualization",
-    [21] = "Control Protection",
-};
+/* User-mode exception -> exit status (128 + signal). PR2 replaces this
+ * table with real signal delivery (handler rewrite); the statuses match
+ * what signal death produces today. */
+static int user_fault_exit_status(uint64_t vec)
+{
+    switch (vec) {
+    case 0:  return 128 + SIGFPE;   /* Divide Error */
+    case 1:  return 128 + SIGTRAP;  /* Debug */
+    case 3:  return 128 + SIGTRAP;  /* Breakpoint */
+    case 4:  return 128 + SIGFPE;   /* Overflow */
+    case 5:  return 128 + SIGILL;   /* Bound Range */
+    case 6:  return 128 + SIGILL;   /* Invalid Opcode */
+    case 14: return 128 + SIGSEGV;  /* Page Fault */
+    case 16: return 128 + SIGFPE;   /* x87 FPU Error */
+    case 17: return 128 + SIGBUS;   /* Alignment Check */
+    case 19: return 128 + SIGILL;   /* SIMD FPU */
+    default: return 128 + SIGSEGV;  /* #GP and anything else user-visible */
+    }
+}
 
 void isr_handler(struct isr_frame *frame)
 {
@@ -80,35 +76,26 @@ void isr_handler(struct isr_frame *frame)
             }
         }
 
-        /* Vectors 22-31 have no names (array holds 0-21): guard the index
-           so the printk below cannot dereference out-of-bounds garbage. */
-        const char *name = "(unknown)";
-        if (frame->int_no < sizeof(exception_names) / sizeof(exception_names[0]) &&
-            exception_names[frame->int_no])
-            name = exception_names[frame->int_no];
-
-        printk("\n!!! EXCEPTION: %s (%d)\n", name, frame->int_no);
-        printk("    err_code=0x%lx  RIP=0x%lx  CS=0x%lx  RFLAGS=0x%lx\n",
-               frame->err_code, frame->rip, frame->cs, frame->rflags);
-        printk("    RSP=0x%lx  SS=0x%lx\n", frame->rsp, frame->ss);
-
-        if (frame->int_no == 14)
         {
-            unsigned long cr2 = (unsigned long)hal_cpu_fault_address();
             int user = (frame->cs & 3) != 0;
-            printk("!!! PAGE FAULT @0x%lx ec=0x%lx (user=%d) RIP=0x%lx CR3=0x%lx cur=%s\n",
-                   cr2, frame->err_code, user, frame->rip,
-                   (unsigned long)vmm_current_root(),
-                   sched_current() ? sched_current()->name : "?");
-            if (user)
-                sched_exit(139);
+            const char *name = bugcheck_exception_name((int)frame->int_no);
+
+            if (user && sched_current())
+            {
+                /* User-mode fault in a live thread: kill only that thread
+                 * (PR2 adds handler delivery). sched_exit never returns. */
+                printk("\n!!! EXCEPTION: %s (%d) user RIP=0x%lx err=0x%lx cur=%s\n",
+                       name, (int)frame->int_no, frame->rip, frame->err_code,
+                       sched_current()->name);
+                sched_exit(user_fault_exit_status(frame->int_no));
+            }
+
+            /* Kernel-mode fault (or a user frame with no live thread):
+             * unrecoverable. The bugcheck subsystem captures the frame,
+             * emits the full serial report, stops the other CPUs in a
+             * bounded wait, and halts. Never returns. */
+            bugcheck_from_exception(frame, name);
         }
-
-        if (frame->int_no == 8)
-            printk("    *** DOUBLE FAULT (Trying to dump state) ***\n");
-
-        while (1)
-            hal_cpu_halt();
     }
     else if (frame->int_no >= 0x20)
     {
