@@ -136,6 +136,12 @@ struct drm_mode_dirtyfb {
     uint32_t clipping;
     uint32_t num_clips;
     uint32_t clips_ptr;          /* array of {x1,y1,x2,y2} */
+    /* Explicit damage rect (used when num_clips == 0 or clips_ptr is
+       NULL). When both forms are present the clips array wins. */
+    uint32_t x;
+    uint32_t y;
+    uint32_t w;
+    uint32_t h;
 };
 
 /* ---- GET_PLANES: plane list on the device ---- */

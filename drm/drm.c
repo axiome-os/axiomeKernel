@@ -263,27 +263,80 @@ static long drm_ioctl_page_flip(struct drm_file *file, void *arg)
 
 static long drm_ioctl_dirtyfb(struct drm_file *file, void *arg)
 {
-    (void)file;
     struct drm_mode_dirtyfb *df = (struct drm_mode_dirtyfb *)arg;
+    struct drm_framebuffer *fb;
+    struct drm_gem_object *gem;
+    uint32_t x, y, w, h, pitch;
+    uint8_t *src_px, *dest;
+    int is_virtio;
     if (!df || !g_drm_dev)
         return -1;
-    struct drm_framebuffer *fb = 0;
-    for (int i = 0; i < g_drm_dev->num_fbs; i++)
-    {
-        if (g_drm_dev->fbs[i].id == df->fb_id)
-        {
-            fb = &g_drm_dev->fbs[i];
-            break;
-        }
-    }
-    if (!fb)
+    fb = drm_fb_resolve(file, df->fb_id);
+    if (!fb || !fb->gem || !fb->gem->phys)
         return -1;
-    /* Simple: mark whole fb dirty */
+    gem = fb->gem;
+    x = df->x;
+    y = df->y;
+    w = df->w;
+    h = df->h;
+    if (df->num_clips > 0 && df->clips_ptr)
+    {
+        /* First clip wins: {x1, y1, x2, y2} in user memory. */
+        uint32_t clip[4];
+        if (copy_from_user(clip, (void *)(uintptr_t)df->clips_ptr,
+                           sizeof(clip)) < 0)
+            return -1;
+        x = clip[0];
+        y = clip[1];
+        w = clip[2] >= clip[0] ? clip[2] - clip[0] : 0;
+        h = clip[3] >= clip[1] ? clip[3] - clip[1] : 0;
+    }
+    if (w == 0 || h == 0)
+    {
+        /* Legacy callers with no rect: whole framebuffer. */
+        x = 0;
+        y = 0;
+        w = fb->width;
+        h = fb->height;
+    }
+    if (x >= fb->width || y >= fb->height)
+        return 0;
+    if (x + w > fb->width)
+        w = fb->width - x;
+    if (y + h > fb->height)
+        h = fb->height - y;
+    if (w == 0 || h == 0)
+        return 0;
+    /* Copy only the damaged rows GEM -> scanout (same dest selection
+       as page-flip). This is the fast path for cursor moves, typing
+       and other small updates: no full-frame memcpy per flip. */
+    pitch = fb->pitch ? fb->pitch : fb->width * 4;
+    src_px = (uint8_t *)(uintptr_t)gem->phys;
+    is_virtio = gfx_active() && gfx_active_name() &&
+                strcmp(gfx_active_name(), "virtio-gpu") == 0;
+    dest = (uint8_t *)fb_addr();
+    if (is_virtio)
+    {
+        void *vbase = gfx_cpu_base();
+        if (vbase)
+            dest = (uint8_t *)vbase;
+    }
+    if (!dest)
+        return -1;
+    for (uint32_t row = 0; row < h; row++)
+    {
+        uint8_t *srow = src_px + (size_t)(y + row) * pitch + (size_t)x * 4;
+        uint8_t *drow = dest + (size_t)(y + row) * pitch + (size_t)x * 4;
+        __builtin_memcpy(drow, srow, (size_t)w * 4);
+    }
+    __asm__ volatile("sfence" ::: "memory");
+    if (is_virtio)
+        gfx_present_rect(x, y, w, h);
     fb->dirty = 1;
-    fb->dirty_x = 0;
-    fb->dirty_y = 0;
-    fb->dirty_w = fb->width;
-    fb->dirty_h = fb->height;
+    fb->dirty_x = x;
+    fb->dirty_y = y;
+    fb->dirty_w = w;
+    fb->dirty_h = h;
     return 0;
 }
 
