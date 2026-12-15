@@ -26,4 +26,8 @@ int kernel_watchdog_panic(void);
 int kernel_hungtask_timeout_sec(void);
 int kernel_hungtask_panic(void);
 
+/* OOM killer knobs (oom.kill=1 default on, oom.panic=0). */
+int kernel_oom_enabled(void);
+int kernel_oom_panic(void);
+
 #endif /* AXIOME_DEBUGMODE_H */

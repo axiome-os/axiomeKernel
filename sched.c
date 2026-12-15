@@ -1201,6 +1201,21 @@ int sched_protected_kill(struct thread *victim, struct thread *killer)
     return 0; /* unreachable */
 }
 
+int sched_kill_thread(struct thread *victim, int sig)
+{
+    if (!victim || sig < 1 || sig >= NSIG)
+        return -EINVAL;
+    if (sched_is_protected(victim))
+        return -EPERM;
+    victim->sig_pending |= (1ULL << sig);
+    if (victim->state == THREAD_BLOCKED)
+        sched_wake(victim);
+    struct cpu *me = cpu_current();
+    if (me && victim->cpu_id >= 0 && (uint32_t)victim->cpu_id != me->id)
+        smp_send_reschedule((uint32_t)victim->cpu_id);
+    return 0;
+}
+
 /* If the userspace init process died, reap its zombie and respawn it.
    The atomic exchange ensures exactly one CPU performs the respawn. */
 static void sched_check_init(void)

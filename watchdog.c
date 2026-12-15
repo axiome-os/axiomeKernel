@@ -6,6 +6,9 @@
 #include "printk.h"
 #include "string.h"
 #include "arch_mmu.h"
+#include "pmm.h"
+#include "oom_policy.h"
+#include "signal.h"
 #include "bugcheck/bugcheck.h"
 
 /* Watchdog thread: heartbeat stall, per-CPU tick stall, hung-task scan.
@@ -17,6 +20,7 @@
 static volatile uint64_t s_hb_seq;
 static unsigned long s_stall_warnings;
 static unsigned long s_hung_warnings;
+static unsigned long s_oom_kills;
 
 void watchdog_heartbeat(void)
 {
@@ -31,6 +35,11 @@ unsigned long watchdog_stall_warnings(void)
 unsigned long watchdog_hung_warnings(void)
 {
     return s_hung_warnings;
+}
+
+unsigned long watchdog_oom_kills(void)
+{
+    return s_oom_kills;
 }
 
 uint64_t watchdog_heartbeat_seq(void)
@@ -178,6 +187,96 @@ static void hung_report(struct hung_hit *hit, uint64_t now)
     }
 }
 
+/* ---- OOM scan ----
+ * Runs only under pressure (allocations failing and/or free frames
+ * below 10%). No swap exists, so the only reclaim beyond the TLB
+ * quarantine reap (done in the slab big-alloc path) is killing the
+ * largest eligible user thread (oom_policy.h). One victim per scan;
+ * if pressure persists the next scan picks the next largest. */
+
+struct oom_scan {
+    struct thread *best_t;
+    struct oom_candidate best;
+    char best_name[16];
+};
+
+static void oom_scan_cb(struct thread *t, void *arg)
+{
+    struct oom_scan *scan = (struct oom_scan *)arg;
+    struct oom_candidate c;
+    c.pid = t->pid;
+    c.rss_frames = t->mmu ? mmu_user_frame_count(t->mmu) : 0;
+    c.is_kernel_thread = (t->mmu == 0 || t->mmu == mmu_kernel_root());
+    c.is_protected = sched_is_protected(t);
+    c.is_system_role = (t->role == ROLE_SYSTEM);
+    if (!oom_eligible(&c))
+        return;
+    if (scan->best_t && c.rss_frames <= scan->best.rss_frames)
+        return;
+    scan->best_t = t;
+    scan->best = c;
+    size_t i = 0;
+    while (i < sizeof(scan->best_name) - 1 && t->name[i]) {
+        scan->best_name[i] = t->name[i];
+        i++;
+    }
+    scan->best_name[i] = '\0';
+}
+
+static void oom_scan(void)
+{
+    if (!kernel_oom_enabled())
+        return;
+    uint64_t total = pmm_total_frames();
+    uint64_t free_frames = pmm_free_count();
+    if (total == 0)
+        return;
+    int pending = pmm_oom_pending();
+    int critical = free_frames * 100 < total * 2;
+    int low = free_frames * 100 < total * 10;
+    static int s_no_victim_warned;
+    if (!pending && !critical) {
+        s_no_victim_warned = 0; /* pressure episode over: re-arm warning */
+        return;
+    }
+    if (pending && !low) {
+        /* Transient (likely contiguous-run) failure above the low-water
+         * mark: one quarantine reap is the cheap reclaim. */
+        mmu_tlb_reap();
+        pmm_oom_clear();
+        return;
+    }
+
+    struct oom_scan scan;
+    memset(&scan, 0, sizeof(scan));
+    sched_foreach(oom_scan_cb, &scan);
+    if (!scan.best_t) {
+        if (!s_no_victim_warned) {
+            s_no_victim_warned = 1;
+            printk("\nWARNING: oom: pressure (free %lu/%lu frames) but no "
+                   "eligible victim\n",
+                   (unsigned long)free_frames, (unsigned long)total);
+        }
+        pmm_oom_clear();
+        if (critical && kernel_oom_panic())
+            bugcheck_fatal(AX_BUGCHECK_OOM_KERNEL,
+                           "oom with no eligible victim", "watchdog", "oom");
+        return;
+    }
+    printk("\nWARNING: oom: killing '%s' pid=%d rss=%lu KiB "
+           "(free %lu/%lu frames)\n",
+           scan.best_name, scan.best.pid,
+           (unsigned long)(scan.best.rss_frames * 4),
+           (unsigned long)free_frames, (unsigned long)total);
+    int r = sched_kill_thread(scan.best_t, SIGKILL);
+    if (r == 0) {
+        s_oom_kills++;
+        pmm_oom_clear();
+    } else {
+        printk("oom: kill of pid=%d failed (%d)\n", scan.best.pid, r);
+    }
+}
+
 /* ---- main loop ---- */
 
 static uint64_t s_prev_ticks[AX_MAX_CPUS];
@@ -257,12 +356,13 @@ static void watchdog_main(void *arg)
 
         check_cpu_ticks(now, timeout_ns);
 
-        if ((++scans % 10) == 0) { /* hung scan every ~5 s */
+        if ((++scans % 10) == 0) { /* hung + OOM scans every ~5 s */
             struct hung_hit hit;
             memset(&hit, 0, sizeof(hit));
             sched_foreach(hung_scan_cb, &hit);
             if (hit.t)
                 hung_report(&hit, clock_mono_ns());
+            oom_scan();
         }
     }
 }

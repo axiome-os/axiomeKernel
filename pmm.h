@@ -16,4 +16,10 @@ void pmm_free_frames(void *addr, uint64_t count);
 uint64_t pmm_free_count(void);
 uint64_t pmm_total_frames(void);
 
+/* Set whenever a frame allocation fails; the watchdog OOM scan consumes
+ * (and clears) it. Allocation callers still see NULL/-ENOMEM as before --
+ * this flag only wakes the killer, it never blocks the allocator. */
+int  pmm_oom_pending(void);
+void pmm_oom_clear(void);
+
 #endif

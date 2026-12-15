@@ -17,6 +17,9 @@ extern uint64_t mmap_max_addr;
    frames (existing discipline). */
 static spinlock_t s_pmm_lock = SPINLOCK_INIT;
 
+/* OOM wakeup for the watchdog killer (see pmm_oom_pending). */
+static volatile int s_oom_pending;
+
 static uint8_t *bitmap;
 static uint64_t total_frames;
 static uint64_t free_frames;
@@ -273,6 +276,8 @@ void *pmm_alloc_frame(void)
     unsigned long pmm_flags = spin_lock_irq(&s_pmm_lock);
     void *r = pmm_alloc_frame_impl();
     spin_unlock_irq(&s_pmm_lock, pmm_flags);
+    if (!r)
+        s_oom_pending = 1;
     return r;
 }
 
@@ -281,6 +286,8 @@ void *pmm_alloc_frames(uint64_t count)
     unsigned long pmm_flags = spin_lock_irq(&s_pmm_lock);
     void *r = pmm_alloc_frames_impl(count);
     spin_unlock_irq(&s_pmm_lock, pmm_flags);
+    if (!r && count)
+        s_oom_pending = 1;
     return r;
 }
 
@@ -289,6 +296,8 @@ void *pmm_alloc_frames_below(uint64_t count, uint64_t max_phys)
     unsigned long pmm_flags = spin_lock_irq(&s_pmm_lock);
     void *r = pmm_alloc_frames_below_impl(count, max_phys);
     spin_unlock_irq(&s_pmm_lock, pmm_flags);
+    if (!r && count)
+        s_oom_pending = 1;
     return r;
 }
 
@@ -297,6 +306,8 @@ void *pmm_alloc_frames_dma32(uint64_t count)
     unsigned long pmm_flags = spin_lock_irq(&s_pmm_lock);
     void *r = pmm_alloc_frames_dma32_impl(count);
     spin_unlock_irq(&s_pmm_lock, pmm_flags);
+    if (!r && count)
+        s_oom_pending = 1;
     return r;
 }
 
@@ -305,6 +316,8 @@ void *pmm_alloc_frames_high(uint64_t count, uint64_t max_phys)
     unsigned long pmm_flags = spin_lock_irq(&s_pmm_lock);
     void *r = pmm_alloc_frames_high_impl(count, max_phys);
     spin_unlock_irq(&s_pmm_lock, pmm_flags);
+    if (!r && count)
+        s_oom_pending = 1;
     return r;
 }
 
@@ -328,4 +341,17 @@ uint64_t pmm_free_count(void)
     uint64_t r = pmm_free_count_impl();
     spin_unlock_irq(&s_pmm_lock, pmm_flags);
     return r;
+}
+
+/* OOM wakeup for the watchdog killer thread. Set locklessly from the
+ * allocation wrappers above (successful allocations don't touch it, so
+ * the common path stays one predictable branch). */
+int pmm_oom_pending(void)
+{
+    return s_oom_pending;
+}
+
+void pmm_oom_clear(void)
+{
+    s_oom_pending = 0;
 }

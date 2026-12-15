@@ -12,6 +12,7 @@
 #include "watchdog.h"
 #include "debugmode.h"
 #include "bugcheck/bugcheck.h"
+#include "arch_mmu.h"
 
 static void pcpy(char *dst, const char *src, size_t max)
 {
@@ -101,6 +102,8 @@ static size_t proc_render(struct proc_node *pn, char *buf, size_t cap)
         pmem(buf, &pos, ")\nName:\t");
         for (int i = 0; t->name[i] && pos < cap - 1; i++)
             buf[pos++] = t->name[i];
+        pmem(buf, &pos, "\nVmRSSKiB:\t");
+        pnum(buf, &pos, (long)(mmu_user_frame_count(t->mmu) * 4));
         pmem(buf, &pos, "\n");
         /* Watchdog/hung-task visibility for blocked threads. */
         if (t->state == 2 /* THREAD_BLOCKED */) {
@@ -211,6 +214,8 @@ static size_t proc_render(struct proc_node *pn, char *buf, size_t cap)
         pnum(buf, &pos, (long)watchdog_hung_warnings());
         pmem(buf, &pos, "\nwarn_count:\t");
         pnum(buf, &pos, (long)bugcheck_warn_count());
+        pmem(buf, &pos, "\noom_kills:\t");
+        pnum(buf, &pos, (long)watchdog_oom_kills());
         pmem(buf, &pos, "\n");
     }
     else if (pn->kind == PROC_MEMINFO)

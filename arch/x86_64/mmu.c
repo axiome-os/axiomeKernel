@@ -772,6 +772,44 @@ void mmu_switch(struct mmu_root *root)
     cpu_current()->loaded_root = root;
 }
 
+/* On-demand resident-set walk for OOM scoring (see arch_mmu.h). Walks
+ * only present user branches; holds s_mmu_lock like every other walk. */
+static uint64_t count_user_level(uint64_t *tbl, int level)
+{
+    uint64_t total = 0;
+    for (int i = 0; i < 512; i++) {
+        uint64_t e = tbl[i];
+        if (!(e & X86_PTE_PRESENT) || !(e & X86_PTE_USER))
+            continue;
+        if (level > 1) {
+            if (e & X86_PTE_HUGE) {
+                /* PD huge (level 2) covers 512 frames; PDP huge covers
+                 * 512*512. Order: level here is the table's level, so a
+                 * huge entry at level 3 is 1 GiB, at level 2 is 2 MiB. */
+                total += (level == 3) ? (512ULL * 512ULL) : 512ULL;
+                continue;
+            }
+            uint64_t *next = (uint64_t *)(uintptr_t)(e & X86_PTE_ADDR_MASK);
+            total += count_user_level(next, level - 1);
+        } else {
+            if (e & X86_PTE_SHARED)
+                continue; /* SHM-owned, not charged to this process */
+            total++;
+        }
+    }
+    return total;
+}
+
+uint64_t mmu_user_frame_count(struct mmu_root *root)
+{
+    if (!root || root == kernel_root)
+        return 0;
+    unsigned long s_mmu_flags = spin_lock_irq(&s_mmu_lock);
+    uint64_t n = count_user_level(root->entry, 4);
+    spin_unlock_irq(&s_mmu_lock, s_mmu_flags);
+    return n;
+}
+
 void *mmu_map_framebuffer(uintptr_t phys, size_t size)
 {
     /* The GOP framebuffer lives behind PCIe: WB/WT caching turns every

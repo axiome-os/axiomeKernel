@@ -81,6 +81,12 @@ int mmu_protect(struct mmu_root *root, uint64_t virt, uint32_t flags);
 /* Activate an address space on the current CPU. */
 void mmu_switch(struct mmu_root *root);
 
+/* Resident user frames mapped by `root` (present user leaf PTEs; huge
+ * pages counted in 4 KiB frames; SHM-shared frames excluded). Computed
+ * by walking the tables -- callers use it sparingly (OOM scoring under
+ * pressure). Kernel root / NULL yields 0. */
+uint64_t mmu_user_frame_count(struct mmu_root *root);
+
 /* Map a physical region (typically the linear framebuffer) so it is usable
    from kernel context; returns a kernel virtual address. */
 void *mmu_map_framebuffer(uintptr_t phys, size_t size);

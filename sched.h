@@ -103,6 +103,11 @@ void sched_init(void);
 void sched_mark_init(struct thread *t);
 void kernel_respawn_init(void);
 int sched_protected_kill(struct thread *victim, struct thread *killer);
+/* Kernel-internal signal delivery (OOM killer): post the signal, wake a
+ * blocked victim, and IPI-reschedule a victim running on another CPU so
+ * delivery happens promptly at its next boundary. Returns 0 or -EPERM
+ * for protected threads (never panics, unlike sched_protected_kill). */
+int sched_kill_thread(struct thread *victim, int sig);
 int sched_is_protected(struct thread *t);
 struct thread *sched_spawn(void (*func)(void*), void *arg, const char *name);
 struct thread *sched_spawn_user_in(struct mmu_root *mmu, void *rip, void *user_rsp,

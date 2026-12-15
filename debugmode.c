@@ -8,6 +8,8 @@ static int g_watchdog_timeout_sec = 30;
 static int g_watchdog_panic;
 static int g_hungtask_timeout_sec = 120;
 static int g_hungtask_panic;
+static int g_oom_enabled = 1;
+static int g_oom_panic;
 
 static int parse_uint(const char *s, int def)
 {
@@ -70,6 +72,8 @@ void kernel_debug_init(const char *cmdline)
     g_watchdog_panic = 0;
     g_hungtask_timeout_sec = 120;
     g_hungtask_panic = 0;
+    g_oom_enabled = 1;
+    g_oom_panic = 0;
     if (!p)
         return;
 
@@ -110,6 +114,10 @@ void kernel_debug_init(const char *cmdline)
                 g_hungtask_timeout_sec = parse_uint(value, 120);
             else if (token_is(tok, "hungtask.panic", 0, 0))
                 g_hungtask_panic = bool_value(value, 0);
+            else if (token_is(tok, "oom.kill", 0, 0))
+                g_oom_enabled = bool_value(value, 1);
+            else if (token_is(tok, "oom.panic", 0, 0))
+                g_oom_panic = bool_value(value, 0);
         } else {
             if (token_is(tok, "debug", "debugon", 0))
                 g_debug = 1;
@@ -164,4 +172,14 @@ int kernel_hungtask_timeout_sec(void)
 int kernel_hungtask_panic(void)
 {
     return g_hungtask_panic;
+}
+
+int kernel_oom_enabled(void)
+{
+    return g_oom_enabled;
+}
+
+int kernel_oom_panic(void)
+{
+    return g_oom_panic;
 }
