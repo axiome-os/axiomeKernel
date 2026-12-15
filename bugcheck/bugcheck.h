@@ -87,8 +87,12 @@ void bugcheck_capture_common(struct bugcheck_ctx *ctx);
 void bugcheck_capture_frame(struct bugcheck_ctx *ctx, const struct isr_frame *f);
 void bugcheck_copy_text(char *dst, size_t cap, const char *src);
 
-/* Emergency renderer (renderer.c, PR3). Weak no-op until then. */
+/* Emergency renderer (renderer.c). Runs after the serial report. */
 void bugcheck_render_screen(const struct bugcheck_ctx *ctx);
+
+/* Debug self-test trigger (`bugtest=` cmdline, debug=1 only): spawns a
+ * thread that deliberately faults after a delay. See selftest.c. */
+void bugcheck_selftest_start(const char *cmdline);
 
 /* Fatal assertion (always-on; renders via bugcheck). */
 #define BUG_ON(cond)                                                        \

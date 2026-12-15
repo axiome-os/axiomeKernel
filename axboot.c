@@ -126,7 +126,7 @@ void axboot_parse(struct axboot_info *info)
 
         fb_init((uintptr_t)info->fb_addr, info->fb_width,
                 info->fb_height, info->fb_pitch,
-                (uint8_t)info->fb_bpp, 1);
+                (uint8_t)info->fb_bpp, (uint8_t)info->fb_pixel_format);
     }
     else
     {

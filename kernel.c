@@ -42,6 +42,7 @@
 #include "xhci.h"
 #include "cpu.h"
 #include "smp.h"
+#include "bugcheck/bugcheck.h"
 
 void axboot_parse(struct axboot_info *info);
 void isr_init(void);
@@ -199,6 +200,10 @@ void kmain(struct axboot_info *info)
     apic_calibrate_post_irq();
 
     sched_init();
+
+    /* Deliberate-fault self-test for bugcheck verification. Opt-in via
+     * the bugtest= cmdline token only (see bugcheck/selftest.c). */
+    bugcheck_selftest_start(info ? info->cmdline : 0);
 
     syscall_init();
 

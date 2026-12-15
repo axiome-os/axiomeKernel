@@ -109,6 +109,8 @@ int fb_active(void)
 uint32_t fb_width(void)  { return fb.width; }
 uint32_t fb_height(void) { return fb.height; }
 uint32_t fb_pitch(void)  { return fb.pitch; }
+uint8_t  fb_bpp(void)    { return fb.bpp; }
+uint8_t  fb_pixel_format(void) { return fb.type; }
 volatile void *fb_addr(void) { return fb.addr; }
 uint8_t *fb_back_buffer_for_gfx(void) { return fb.back_buffer; }
 

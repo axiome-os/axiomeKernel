@@ -459,6 +459,12 @@ extern "C" int gfx_flip(uint32_t resource_id)
     return gfx::display_manager().flip(resource_id) ? 0 : -1;
 }
 
+extern "C" uint32_t gfx_fb_resource_id(void)
+{
+    gfx::IDisplay *d = gfx::display_manager().active();
+    return d ? d->fb_resource_id() : 0;
+}
+
 extern "C" int gfx_caps(uint64_t *out_bits)
 {
     if (!out_bits) return -1;

@@ -73,6 +73,7 @@ void gfx_fill_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h,
 void gfx_present(void);
 int gfx_present_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h);
 int gfx_flip(uint32_t resource_id);
+uint32_t gfx_fb_resource_id(void);
 int gfx_mode(uint32_t *w, uint32_t *h, uint32_t *pitch, uint32_t *bpp);
 void *gfx_cpu_base(void);
 /* Caps query (capability flags). Returns 0 on success. */

@@ -39,6 +39,9 @@ public:
     /* Page-flip: make `resource_id` the new scanout without a CPU blit.
        Returns false when the backend cannot flip (falls back to present()). */
     virtual bool flip(uint32_t resource_id) { (void)resource_id; return false; }
+    /* Resource with CPU-writable backing (virtio-gpu), 0 if none. The
+       bugcheck renderer uses it to reclaim the scanout. */
+    virtual uint32_t fb_resource_id() const { return 0; }
     /* Optional extended primitives: default CPU fallback (manager implements). */
     virtual bool present_rect(const GfxRect &r) { (void)r; present(); return true; }
     virtual void alpha_blend(const GfxRect &r, uint32_t rgb, uint8_t alpha) { (void)r; (void)rgb; (void)alpha; }

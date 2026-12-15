@@ -38,6 +38,9 @@ void fb_mark_dirty(uint32_t x, uint32_t y, uint32_t w, uint32_t h);
 uint32_t fb_width(void);
 uint32_t fb_height(void);
 uint32_t fb_pitch(void);
+uint8_t  fb_bpp(void);
+/* axboot pixel format (AXB_PF_*): 0 = red byte first, 1 = blue first. */
+uint8_t  fb_pixel_format(void);
 volatile void *fb_addr(void);
 
 /* CPU-visible staging buffer for the gfx abstraction (GopDisplay) and the

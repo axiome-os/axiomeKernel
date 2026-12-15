@@ -19,13 +19,6 @@
 static struct bugcheck_ctx s_ctx;
 static volatile int s_active;
 
-/* Emergency screen renderer. Strong definition replaces this weak stub
- * in PR3 (renderer.c). */
-__attribute__((weak)) void bugcheck_render_screen(const struct bugcheck_ctx *ctx)
-{
-    (void)ctx;
-}
-
 int bugcheck_active(void)
 {
     return s_active;
@@ -43,6 +36,7 @@ static uint64_t bc_rdtsc(void)
     return ((uint64_t)hi << 32) | lo;
 }
 
+static void bc_halt_forever(void) __attribute__((noreturn));
 static void bc_halt_forever(void)
 {
     hal_cpu_irq_disable();

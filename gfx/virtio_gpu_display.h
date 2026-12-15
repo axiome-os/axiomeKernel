@@ -23,6 +23,7 @@ public:
                uint32_t src_pitch_px) override;
     void present() override;
     bool flip(uint32_t resource_id) override;
+    uint32_t fb_resource_id() const override { return fb_resource_id_; }
     bool present_rect(const GfxRect &r) override;
     void *cpu_base() override { return fb_; }
     uint32_t fb_width() const override { return cur_.width; }

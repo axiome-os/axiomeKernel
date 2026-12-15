@@ -55,7 +55,8 @@ C_SRCS += modules/sata.c modules/nvme.c modules/virtio_net.c
 C_SRCS += drm/drm.c drm/kms.c drm/gem.c drm/gop_drm.c drm/axw_dev.c
 # Bugcheck subsystem: terminal failure handling (serial-first, no alloc/locks).
 C_SRCS += bugcheck/bugcheck.c bugcheck/capture.c bugcheck/bc_format.c \
-          bugcheck/diagnostics.c bugcheck/serial.c
+          bugcheck/diagnostics.c bugcheck/serial.c bugcheck/framebuffer.c \
+          bugcheck/renderer.c bugcheck/selftest.c
 $(BUILD_DIR)/drm/drm.o $(BUILD_DIR)/drm/kms.o $(BUILD_DIR)/drm/gem.o $(BUILD_DIR)/drm/gop_drm.o $(BUILD_DIR)/drm/axw_dev.o: CFLAGS += -Idrm
 $(BUILD_DIR)/modules/sata.o $(BUILD_DIR)/modules/nvme.o $(BUILD_DIR)/modules/virtio_net.o: CFLAGS += -DAXIOME_BUILTIN_DRIVER
 CXX_SRCS := $(wildcard hal/*.cpp) $(wildcard arch/x86_64/hal/*.cpp) $(wildcard gfx/*.cpp)
