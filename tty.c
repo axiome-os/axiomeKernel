@@ -200,6 +200,8 @@ int tty_read_char_blocked(char *c)
            the waker flips us READY under the rq lock and
            sched_suspend_preblocked() returns immediately instead of
            sleeping through a completed line. */
+        if (self)
+            self->blocked_on = "tty-read";
         sched_prepare_block();
         spin_unlock_irq(&tty_lock, flags);
         sched_suspend_preblocked();

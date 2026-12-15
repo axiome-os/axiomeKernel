@@ -16,4 +16,14 @@ void kernel_debug_force_fb(int on);
    even when debug mode is off. */
 int  kernel_splash_enabled(void);
 
+/* Watchdog / hung-task knobs (watchdog=, watchdog.timeout=, watchdog.panic=,
+ * hungtask.timeout=, hungtask.panic=). Defaults: watchdog on, 30 s
+ * heartbeat timeout warn-only; hung-task 120 s warn-only. Panic variants
+ * are opt-in (hungtask.panic=1, watchdog.panic=1). */
+int kernel_watchdog_enabled(void);
+int kernel_watchdog_timeout_sec(void);
+int kernel_watchdog_panic(void);
+int kernel_hungtask_timeout_sec(void);
+int kernel_hungtask_panic(void);
+
 #endif /* AXIOME_DEBUGMODE_H */

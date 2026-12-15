@@ -1,0 +1,282 @@
+#include "watchdog.h"
+#include "debugmode.h"
+#include "clock.h"
+#include "cpu.h"
+#include "sched.h"
+#include "printk.h"
+#include "string.h"
+#include "arch_mmu.h"
+#include "bugcheck/bugcheck.h"
+
+/* Watchdog thread: heartbeat stall, per-CPU tick stall, hung-task scan.
+ * Warn-only unless the matching *.panic=1 knob is set -- a false
+ * positive that bugchecks a healthy box is worse than a missed warning.
+ * This thread itself must never block indefinitely on the things it
+ * checks: it only reads atomics/thread snapshots and sleeps on a timer. */
+
+static volatile uint64_t s_hb_seq;
+static unsigned long s_stall_warnings;
+static unsigned long s_hung_warnings;
+
+void watchdog_heartbeat(void)
+{
+    __atomic_add_fetch(&s_hb_seq, 1, __ATOMIC_RELAXED);
+}
+
+unsigned long watchdog_stall_warnings(void)
+{
+    return s_stall_warnings;
+}
+
+unsigned long watchdog_hung_warnings(void)
+{
+    return s_hung_warnings;
+}
+
+uint64_t watchdog_heartbeat_seq(void)
+{
+    return __atomic_load_n(&s_hb_seq, __ATOMIC_RELAXED);
+}
+
+/* ---- helpers ---- */
+
+static int reason_is(const char *r, const char *want)
+{
+    return r && strcmp(r, want) == 0;
+}
+
+static int name_is(const struct thread *t, const char *want)
+{
+    size_t i = 0;
+    while (want[i] && t->name[i] == want[i])
+        i++;
+    return want[i] == '\0' && t->name[i] == '\0';
+}
+
+static int is_kernel_thread(const struct thread *t)
+{
+    return t->mmu != 0 && t->mmu == mmu_kernel_root();
+}
+
+/* Interruptible I/O waits legitimately block forever (a daemon reading
+ * a tty/pipe). Only uninterruptible kernel waits are hung candidates:
+ * mutex contention (any thread), and generic kernel waits by kernel
+ * threads. User threads parked in kernel-suspend on IPC/pipes are
+ * normal and excluded. */
+static int hung_candidate(const struct thread *t, uint64_t now,
+                          uint64_t timeout_ns)
+{
+    if (t->state != THREAD_BLOCKED)
+        return 0;
+    if (t->sleep_deadline_ns != 0)
+        return 0; /* timed sleep, not hung */
+    uint64_t since = t->blocked_since_ns;
+    if (since == 0 || since > now || now - since < timeout_ns)
+        return 0;
+    if (t->blocked_warned_since == since)
+        return 0; /* already warned for this blocking episode */
+    if (name_is(t, "fbflush") || name_is(t, "watchdog") ||
+        name_is(t, "idle"))
+        return 0;
+    const char *r = t->blocked_on;
+    if (!r)
+        return 0;
+    if (reason_is(r, "sleep") || reason_is(r, "tty-read") ||
+        reason_is(r, "pty") || reason_is(r, "pipe-read") ||
+        reason_is(r, "pipe-write") || reason_is(r, "fbflush"))
+        return 0;
+    if (reason_is(r, "mutex"))
+        return 1;
+    if ((reason_is(r, "kernel-suspend") || reason_is(r, "kernel-wait")) &&
+        is_kernel_thread(t))
+        return 1;
+    return 0;
+}
+
+struct hung_hit {
+    struct thread *t;
+    int pid;
+    char name[16];
+    const char *reason;
+    uint64_t since;
+    uint64_t rsp;
+    uint64_t stack_base;
+};
+
+static void hung_scan_cb(struct thread *t, void *arg)
+{
+    struct hung_hit *hit = (struct hung_hit *)arg;
+    if (hit->t)
+        return; /* one per scan; the warned_since stamp rotates the rest */
+    /* Re-read the clock per thread: the scan itself may take a while on
+     * a loaded system, and stale `now` only delays detection by one cycle. */
+    if (!hung_candidate(t, clock_mono_ns(),
+                        (uint64_t)kernel_hungtask_timeout_sec() * 1000000000ULL))
+        return;
+    hit->t = t;
+    hit->pid = t->pid;
+    size_t i = 0;
+    while (i < sizeof(hit->name) - 1 && t->name[i]) {
+        hit->name[i] = t->name[i];
+        i++;
+    }
+    hit->name[i] = '\0';
+    hit->reason = t->blocked_on;
+    hit->since = t->blocked_since_ns;
+    hit->rsp = t->rsp;
+    hit->stack_base = (uint64_t)(uintptr_t)t->stack_base;
+}
+
+struct msg_sink {
+    char *buf;
+    size_t cap;
+    size_t len;
+};
+
+static void msg_putc(void *arg, char c)
+{
+    struct msg_sink *s = (struct msg_sink *)arg;
+    if (s->len + 1 < s->cap) {
+        s->buf[s->len++] = c;
+        s->buf[s->len] = '\0';
+    }
+}
+
+static void hung_report(struct hung_hit *hit, uint64_t now)
+{
+    unsigned long secs = (unsigned long)((now - hit->since) / 1000000000ULL);
+    hit->t->blocked_warned_since = hit->since;
+    s_hung_warnings++;
+    printk("\nWARNING: hung task '%s' pid=%d blocked on %s for %lu s\n",
+           hit->name, hit->pid, hit->reason ? hit->reason : "?", secs);
+
+    if (hit->stack_base && hit->rsp) {
+        uint64_t frames[BUGCHECK_MAX_FRAMES];
+        int n = bugcheck_walk_stack_window(
+            0, 0, hit->rsp, hit->stack_base,
+            hit->stack_base + THREAD_STACK_SIZE, frames,
+            BUGCHECK_MAX_FRAMES);
+        for (int i = 0; i < n; i++) {
+            uint64_t off = 0;
+            const char *sym = bugcheck_symbol_at(frames[i], &off);
+            if (sym)
+                printk("  #%d %p %s+0x%lx\n", i,
+                       (void *)(uintptr_t)frames[i], sym, (unsigned long)off);
+            else
+                printk("  #%d %p\n", i, (void *)(uintptr_t)frames[i]);
+        }
+    }
+
+    if (kernel_hungtask_panic()) {
+        char msg[112];
+        struct msg_sink sink = { msg, sizeof(msg), 0 };
+        msg[0] = '\0';
+        bc_format(msg_putc, &sink, "hung task '%s' pid=%d on %s for %lu s",
+                  hit->name, hit->pid,
+                  hit->reason ? hit->reason : "?", secs);
+        bugcheck_fatal(AX_BUGCHECK_HUNG_TASK, msg, "watchdog", "hungtask");
+    }
+}
+
+/* ---- main loop ---- */
+
+static uint64_t s_prev_ticks[AX_MAX_CPUS];
+static uint64_t s_cpu_progress_ns[AX_MAX_CPUS];
+static int s_cpu_stalled[AX_MAX_CPUS];
+static int s_cpu_init_done;
+
+static void check_cpu_ticks(uint64_t now, uint64_t timeout_ns)
+{
+    uint32_t n = cpu_count();
+    if (!s_cpu_init_done) {
+        for (uint32_t i = 0; i < n && i < AX_MAX_CPUS; i++) {
+            s_prev_ticks[i] = g_cpus[i].ticks;
+            s_cpu_progress_ns[i] = now;
+        }
+        s_cpu_init_done = 1;
+        return;
+    }
+    for (uint32_t i = 0; i < n && i < AX_MAX_CPUS; i++) {
+        if (!cpu_is_online(i))
+            continue;
+        uint64_t ticks = g_cpus[i].ticks;
+        if (ticks != s_prev_ticks[i]) {
+            s_prev_ticks[i] = ticks;
+            s_cpu_progress_ns[i] = now;
+            s_cpu_stalled[i] = 0;
+            continue;
+        }
+        if (!s_cpu_stalled[i] && now - s_cpu_progress_ns[i] >= timeout_ns) {
+            s_cpu_stalled[i] = 1;
+            s_stall_warnings++;
+            printk("\nWARNING: watchdog: cpu%u timer ticks stalled "
+                   "(no tick for %lu s)\n",
+                   (unsigned)i,
+                   (unsigned long)((now - s_cpu_progress_ns[i]) / 1000000000ULL));
+            if (kernel_watchdog_panic())
+                bugcheck_fatal(AX_BUGCHECK_WATCHDOG,
+                               "per-CPU tick stall", "watchdog", "cpu-tick");
+        }
+    }
+}
+
+static void watchdog_main(void *arg)
+{
+    (void)arg;
+    uint64_t timeout_ns =
+        (uint64_t)kernel_watchdog_timeout_sec() * 1000000000ULL;
+    if (timeout_ns == 0)
+        timeout_ns = 30000000000ULL;
+
+    uint64_t last_hb_seq = watchdog_heartbeat_seq();
+    uint64_t hb_change_ns = clock_mono_ns();
+    int hb_stalled = 0;
+    unsigned scans = 0;
+
+    for (;;) {
+        sched_sleep_ns(500000000ULL);
+        uint64_t now = clock_mono_ns();
+
+        uint64_t seq = watchdog_heartbeat_seq();
+        if (seq != last_hb_seq) {
+            last_hb_seq = seq;
+            hb_change_ns = now;
+            hb_stalled = 0;
+        } else if (!hb_stalled && now - hb_change_ns >= timeout_ns) {
+            hb_stalled = 1;
+            s_stall_warnings++;
+            printk("\nWARNING: watchdog: main-loop heartbeat stalled "
+                   "(seq %lu unchanged for %lu s)\n",
+                   (unsigned long)seq,
+                   (unsigned long)((now - hb_change_ns) / 1000000000ULL));
+            if (kernel_watchdog_panic())
+                bugcheck_fatal(AX_BUGCHECK_WATCHDOG,
+                               "main-loop heartbeat stall", "watchdog",
+                               "heartbeat");
+        }
+
+        check_cpu_ticks(now, timeout_ns);
+
+        if ((++scans % 10) == 0) { /* hung scan every ~5 s */
+            struct hung_hit hit;
+            memset(&hit, 0, sizeof(hit));
+            sched_foreach(hung_scan_cb, &hit);
+            if (hit.t)
+                hung_report(&hit, clock_mono_ns());
+        }
+    }
+}
+
+void watchdog_start(void)
+{
+    if (!kernel_watchdog_enabled()) {
+        printk("watchdog: disabled via cmdline\n");
+        return;
+    }
+    if (!sched_spawn(watchdog_main, 0, "watchdog")) {
+        printk("watchdog: failed to spawn thread\n");
+        return;
+    }
+    printk("watchdog: heartbeat %ds, hungtask %ds (warn-only unless .panic=1)\n",
+           kernel_watchdog_timeout_sec(), kernel_hungtask_timeout_sec());
+}

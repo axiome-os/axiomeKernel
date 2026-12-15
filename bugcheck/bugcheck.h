@@ -123,5 +123,10 @@ int         bugcheck_addr_in_text(uint64_t addr);
 const char *bugcheck_subsystem_of(const char *symbol);
 int bugcheck_walk_stack(uint64_t rip, uint64_t rbp, uint64_t rsp,
                         uint64_t *frames_out, int max_frames);
+/* Same walk inside an explicit stack window [lo,hi) -- for tracing a
+ * blocked thread other than the current one (watchdog hung-task). */
+int bugcheck_walk_stack_window(uint64_t rip, uint64_t rbp, uint64_t rsp,
+                               uint64_t lo, uint64_t hi,
+                               uint64_t *frames_out, int max_frames);
 
 #endif /* AXIOME_BUGCHECK_H */

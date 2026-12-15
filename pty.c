@@ -237,6 +237,7 @@ long pty_read_master(int idx, void *buf, size_t len, int nonblock)
             return -11; /* EAGAIN */
         }
         s->wait_master_reader = me;
+        me->blocked_on = "pty";
         sched_prepare_block();
         spin_unlock_irq(&s->lock, f);
         sched_suspend_preblocked();
@@ -284,6 +285,7 @@ long pty_read_slave(int idx, void *buf, size_t len, int nonblock)
             return -11; /* EAGAIN */
         }
         s->wait_slave_reader = me;
+        me->blocked_on = "pty";
         sched_prepare_block();
         spin_unlock_irq(&s->lock, f);
         sched_suspend_preblocked();

@@ -3,6 +3,27 @@
 static int g_debug;
 static int g_splash = 1;
 static int g_force_fb;
+static int g_watchdog_enabled = 1;
+static int g_watchdog_timeout_sec = 30;
+static int g_watchdog_panic;
+static int g_hungtask_timeout_sec = 120;
+static int g_hungtask_panic;
+
+static int parse_uint(const char *s, int def)
+{
+    if (!s || !*s)
+        return def;
+    int v = 0;
+    int any = 0;
+    while (*s >= '0' && *s <= '9') {
+        v = v * 10 + (*s - '0');
+        s++;
+        any = 1;
+        if (v > 100000)
+            break;
+    }
+    return any ? v : def;
+}
 
 static int token_is(const char *s, const char *a, const char *b,
                     const char *c)
@@ -44,6 +65,11 @@ void kernel_debug_init(const char *cmdline)
     g_debug = 0;
     g_splash = 1;
     g_force_fb = 0;
+    g_watchdog_enabled = 1;
+    g_watchdog_timeout_sec = 30;
+    g_watchdog_panic = 0;
+    g_hungtask_timeout_sec = 120;
+    g_hungtask_panic = 0;
     if (!p)
         return;
 
@@ -74,6 +100,16 @@ void kernel_debug_init(const char *cmdline)
                 g_debug = bool_value(value, 1);
             else if (token_is(tok, "splash", 0, 0))
                 g_splash = bool_value(value, 1);
+            else if (token_is(tok, "watchdog", 0, 0))
+                g_watchdog_enabled = bool_value(value, 1);
+            else if (token_is(tok, "watchdog.timeout", 0, 0))
+                g_watchdog_timeout_sec = parse_uint(value, 30);
+            else if (token_is(tok, "watchdog.panic", 0, 0))
+                g_watchdog_panic = bool_value(value, 0);
+            else if (token_is(tok, "hungtask.timeout", 0, 0))
+                g_hungtask_timeout_sec = parse_uint(value, 120);
+            else if (token_is(tok, "hungtask.panic", 0, 0))
+                g_hungtask_panic = bool_value(value, 0);
         } else {
             if (token_is(tok, "debug", "debugon", 0))
                 g_debug = 1;
@@ -103,4 +139,29 @@ void kernel_debug_force_fb(int on)
 int kernel_splash_enabled(void)
 {
     return g_splash;
+}
+
+int kernel_watchdog_enabled(void)
+{
+    return g_watchdog_enabled;
+}
+
+int kernel_watchdog_timeout_sec(void)
+{
+    return g_watchdog_timeout_sec;
+}
+
+int kernel_watchdog_panic(void)
+{
+    return g_watchdog_panic;
+}
+
+int kernel_hungtask_timeout_sec(void)
+{
+    return g_hungtask_timeout_sec;
+}
+
+int kernel_hungtask_panic(void)
+{
+    return g_hungtask_panic;
 }

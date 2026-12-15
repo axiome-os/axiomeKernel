@@ -29,6 +29,7 @@ void mutex_lock(mutex_t *m)
         if (me == (struct thread *)(uintptr_t)1)
             continue; /* unreachable pre-scheduler; never block */
 
+        me->blocked_on = "mutex";
         sched_prepare_block();
         sched_suspend_preblocked();
     }

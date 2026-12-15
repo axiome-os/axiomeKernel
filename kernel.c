@@ -43,6 +43,7 @@
 #include "cpu.h"
 #include "smp.h"
 #include "bugcheck/bugcheck.h"
+#include "watchdog.h"
 
 void axboot_parse(struct axboot_info *info);
 void isr_init(void);
@@ -317,9 +318,11 @@ void kmain(struct axboot_info *info)
         }
     }
     clock_init(boot_unix, tz_offset);
+    watchdog_start();
     klog_flush();
     sched_yield();    while (1)
     {
+        watchdog_heartbeat();
         softirq_poll();
         netdev_poll_all();
         xhci_poll();

@@ -433,6 +433,9 @@ static void fb_flush_main(void *arg)
         unsigned long flags = spin_lock_irq(&s_fb_state_lock);
         if (!s_flush_wanted)
         {
+            struct thread *self = sched_current();
+            if (self)
+                self->blocked_on = "fbflush";
             sched_prepare_block();
             spin_unlock_irq(&s_fb_state_lock, flags);
             sched_suspend_preblocked();

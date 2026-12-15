@@ -618,6 +618,8 @@ static uint64_t sys_write_pipe(struct vfs_file *f, const char *s, size_t len)
         }
         /* Full: block until a reader drains space (or closes). */
         p->wait_writer = sched_current();
+        if (p->wait_writer)
+            p->wait_writer->blocked_on = "pipe-write";
         sched_prepare_block();
         spin_unlock_irq(&p->lock, pf);
         sched_suspend_preblocked();
@@ -691,6 +693,8 @@ static uint64_t sys_read(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uin
                     return 0; /* EOF */
                 }
                 p->wait_reader = sched_current();
+                if (p->wait_reader)
+                    p->wait_reader->blocked_on = "pipe-read";
                 sched_prepare_block();
                 spin_unlock_irq(&p->lock, pf);
                 sched_suspend_preblocked();

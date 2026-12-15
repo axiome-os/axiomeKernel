@@ -78,6 +78,14 @@ struct thread {
        Zero means no active sleep.  Checked in sched_tick(). */
     uint64_t sleep_deadline_ns;
 
+    /* Blocked-state bookkeeping for the watchdog/hung-task detector:
+       when the thread entered BLOCKED, a static reason string ("mutex",
+       "tty-read", ...; NULL until first block), and the blocked_since
+       value already warned about (0 = not warned this episode). */
+    uint64_t blocked_since_ns;
+    const char *blocked_on;
+    uint64_t blocked_warned_since;
+
     /* Per-process security context (user rank system). */
     uid_t uid;          /* real uid */
     uid_t euid;         /* effective uid */

@@ -2,6 +2,7 @@
 #include "sched.h"
 #include "string.h"
 #include "printk.h"
+#include "mutex.h"
 
 /* Deliberate-fault trigger for QEMU/manual bugcheck verification:
  *
@@ -14,7 +15,8 @@
  * kernel thread, so div0 exercises the kernel-exception bugcheck path
  * (vector 0, code 0x1000) rather than the user-signal path. */
 
-enum bugtest_mode { BUGTEST_NONE = 0, BUGTEST_PANIC, BUGTEST_DIV0, BUGTEST_WARN };
+enum bugtest_mode { BUGTEST_NONE = 0, BUGTEST_PANIC, BUGTEST_DIV0, BUGTEST_WARN,
+                    BUGTEST_HUNG };
 
 static enum bugtest_mode parse_mode(const char *cmdline)
 {
@@ -39,6 +41,8 @@ static enum bugtest_mode parse_mode(const char *cmdline)
                 return BUGTEST_DIV0;
             if (vlen == 4 && strncmp(v, "warn", 4) == 0)
                 return BUGTEST_WARN;
+            if (vlen == 4 && strncmp(v, "hung", 4) == 0)
+                return BUGTEST_HUNG;
             return BUGTEST_NONE;
         }
     }
@@ -49,6 +53,15 @@ static void bugtest_main(void *arg)
 {
     enum bugtest_mode mode = (enum bugtest_mode)(uintptr_t)arg;
     sched_sleep_ns(3000000000ULL);
+    if (mode == BUGTEST_HUNG) {
+        /* Deliberate self-deadlock: blocks on its own mutex forever.
+         * The hung-task detector (warn-only by default) should flag
+         * this thread after hungtask.timeout; boot otherwise continues. */
+        static mutex_t self_deadlock = MUTEX_INIT;
+        mutex_lock(&self_deadlock);
+        mutex_lock(&self_deadlock);
+        sched_exit(0);
+    }
     if (mode == BUGTEST_WARN) {
         WARN_ON(1); /* deliberate: prints WARNING + trace, boot continues */
         sched_exit(0);

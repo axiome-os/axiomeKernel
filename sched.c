@@ -1118,6 +1118,8 @@ void sched_exit(int status)
     sched_switch_tail(cpu, self, next);
 }
 
+static void blocked_clear(struct thread *t);
+
 void sched_tick(void)
 {
     struct cpu *cpu = cpu_current();
@@ -1147,6 +1149,7 @@ void sched_tick(void)
                 now >= t->sleep_deadline_ns)
             {
                 t->sleep_deadline_ns = 0;
+                blocked_clear(t);
                 t->state = THREAD_READY;
             }
             t = t->next;
@@ -1271,12 +1274,32 @@ void sched_foreach(void (*fn)(struct thread *, void *), void *arg)
     kfree(list);
 }
 
+/* Blocked-state bookkeeping (watchdog/hung-task detector). Only the
+ * thread itself writes these fields; the watchdog thread reads them.
+ * Quiescent-state reads tolerate a torn/stale value -- the detector
+ * re-checks state under the same snapshot before acting. */
+static void blocked_stamp(struct thread *t, const char *def_reason)
+{
+    if (!t->blocked_since_ns)
+        t->blocked_since_ns = clock_mono_ns();
+    if (!t->blocked_on)
+        t->blocked_on = t->sleep_deadline_ns ? "sleep" : def_reason;
+}
+
+static void blocked_clear(struct thread *t)
+{
+    t->blocked_since_ns = 0;
+    t->blocked_on = 0;
+    t->blocked_warned_since = 0;
+}
+
 void sched_prepare_block(void)
 {
     struct cpu *cpu = cpu_current();
     struct thread *t = cpu ? cpu->current : 0;
     if (!t)
         return;
+    blocked_stamp(t, "kernel-wait");
     unsigned long flags = spin_lock_irq(&cpu->rq.lock);
     t->state = THREAD_BLOCKED;
     spin_unlock_irq(&cpu->rq.lock, flags);
@@ -1305,6 +1328,8 @@ static void sched_suspend_impl(int preblocked)
         hal_cpu_irq_enable();
         return;
     }
+    if (old->state != THREAD_BLOCKED)
+        blocked_stamp(old, "kernel-suspend");
     old->state = THREAD_BLOCKED;
     struct thread *next = rq_pick_locked(cpu, old);
     if (next)
@@ -1338,6 +1363,7 @@ static void sched_suspend_impl(int preblocked)
         if (old->sleep_deadline_ns != 0 &&
             clock_mono_ns() >= old->sleep_deadline_ns)
             old->sleep_deadline_ns = 0;
+        blocked_clear(old);
         old->state = THREAD_RUNNING;
         sched_charge(cpu, old);
         hal_cpu_irq_enable();
@@ -1387,6 +1413,7 @@ void sched_wake(struct thread *t)
     unsigned long flags = spin_lock_irq(&cpu->rq.lock);
     if (t->state == THREAD_BLOCKED)
     {
+        blocked_clear(t);
         t->state = THREAD_READY;
         /* Sleeper placement: never re-enter below the CPU's current
            min_vruntime, or a long sleeper would monopolize on wake. */

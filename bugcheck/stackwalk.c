@@ -56,15 +56,23 @@ static int in_window(uint64_t lo, uint64_t hi, uint64_t addr)
 int bugcheck_walk_stack(uint64_t rip, uint64_t rbp, uint64_t rsp,
                         uint64_t *frames_out, int max_frames)
 {
+    uint64_t lo, hi;
+    stack_window(rsp, &lo, &hi);
+    return bugcheck_walk_stack_window(rip, rbp, rsp, lo, hi, frames_out,
+                                      max_frames);
+}
+
+int bugcheck_walk_stack_window(uint64_t rip, uint64_t rbp, uint64_t rsp,
+                               uint64_t lo, uint64_t hi,
+                               uint64_t *frames_out, int max_frames)
+{
     if (!frames_out || max_frames <= 0)
         return 0;
     int n = 0;
     if (rip)
         frames_out[n++] = rip;
 
-    uint64_t lo, hi;
-    stack_window(rsp, &lo, &hi);
-    if (hi == 0)
+    if (hi == 0 || lo >= hi)
         return n;
 
     /* 1. Frame-pointer chain. */

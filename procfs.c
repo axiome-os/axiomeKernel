@@ -8,6 +8,10 @@
 #include "cpu.h"
 #include "smp.h"
 #include "framebuffer.h"
+#include "clock.h"
+#include "watchdog.h"
+#include "debugmode.h"
+#include "bugcheck/bugcheck.h"
 
 static void pcpy(char *dst, const char *src, size_t max)
 {
@@ -39,7 +43,8 @@ enum {
     PROC_STATUS,
     PROC_CMDLINE,
     PROC_MEMINFO,
-    PROC_SMP
+    PROC_SMP,
+    PROC_WATCHDOG
 };
 
 struct proc_node {
@@ -97,6 +102,21 @@ static size_t proc_render(struct proc_node *pn, char *buf, size_t cap)
         for (int i = 0; t->name[i] && pos < cap - 1; i++)
             buf[pos++] = t->name[i];
         pmem(buf, &pos, "\n");
+        /* Watchdog/hung-task visibility for blocked threads. */
+        if (t->state == 2 /* THREAD_BLOCKED */) {
+            uint64_t now = clock_mono_ns();
+            unsigned long blocked_s = 0;
+            if (t->blocked_since_ns && t->blocked_since_ns <= now)
+                blocked_s = (unsigned long)((now - t->blocked_since_ns) /
+                                            1000000000ULL);
+            pmem(buf, &pos, "BlockedOn:\t");
+            const char *rs = t->blocked_on ? t->blocked_on : "?";
+            for (int i = 0; rs[i] && pos < cap - 1; i++)
+                buf[pos++] = rs[i];
+            pmem(buf, &pos, "\nBlockedForSec:\t");
+            pnum(buf, &pos, (long)blocked_s);
+            pmem(buf, &pos, "\n");
+        }
     }
     else if (pn->kind == PROC_CMDLINE)
     {
@@ -175,6 +195,24 @@ static size_t proc_render(struct proc_node *pn, char *buf, size_t cap)
             pmem(buf, &pos, "\n");
         }
     }
+    else if (pn->kind == PROC_WATCHDOG)
+    {
+        pmem(buf, &pos, "enabled:\t");
+        pnum(buf, &pos, kernel_watchdog_enabled());
+        pmem(buf, &pos, "\nheartbeat_seq:\t");
+        pnum(buf, &pos, (long)watchdog_heartbeat_seq());
+        pmem(buf, &pos, "\nheartbeat_timeout_s:\t");
+        pnum(buf, &pos, kernel_watchdog_timeout_sec());
+        pmem(buf, &pos, "\nhungtask_timeout_s:\t");
+        pnum(buf, &pos, kernel_hungtask_timeout_sec());
+        pmem(buf, &pos, "\nstall_warnings:\t");
+        pnum(buf, &pos, (long)watchdog_stall_warnings());
+        pmem(buf, &pos, "\nhung_warnings:\t");
+        pnum(buf, &pos, (long)watchdog_hung_warnings());
+        pmem(buf, &pos, "\nwarn_count:\t");
+        pnum(buf, &pos, (long)bugcheck_warn_count());
+        pmem(buf, &pos, "\n");
+    }
     else if (pn->kind == PROC_MEMINFO)
     {
         uint64_t free = pmm_free_count();
@@ -247,6 +285,13 @@ static struct vnode *proc_lookup(struct vfs_super *sb, struct vnode *dir,
             else if (strcmp(comp, "smp") == 0)
             {
                 struct vnode *n = proc_new(PROC_SMP, 0, comp);
+                if (!n) return 0;
+                n->sb = sb;
+                return n;
+            }
+            else if (strcmp(comp, "watchdog") == 0)
+            {
+                struct vnode *n = proc_new(PROC_WATCHDOG, 0, comp);
                 if (!n) return 0;
                 n->sb = sb;
                 return n;
@@ -374,6 +419,12 @@ static int proc_list(struct vfs_super *sb, struct vnode *dir,
         {
             ents[count].type = DT_FILE;
             pcpy(ents[count].name, "meminfo", MAX_NAME);
+        }
+        count++;
+        if (count < max)
+        {
+            ents[count].type = DT_FILE;
+            pcpy(ents[count].name, "watchdog", MAX_NAME);
         }
         count++;
         if (count < max)
