@@ -74,4 +74,14 @@ void syscall_deliver_signals(void);
    make no syscalls (issue #30). `frame` is the raw isr_frame. */
 void kernel_deliver_signals_user(void *frame);
 
+/* Deliver a synchronous fault signal (SIGSEGV/SIGILL/...) arising from a
+ * CPU exception in thread `t`, rewriting the exception frame to the
+ * handler when one exists. Returns 1 if the signal was consumed (resume
+ * via iret), 0 if it is masked/blocked (caller should exit the thread).
+ * Default-disposition delivery exits the thread inside (never returns). */
+struct isr_frame;
+struct thread;
+int kernel_raise_fault_signal(struct thread *t, struct isr_frame *frame,
+                              int sig);
+
 #endif

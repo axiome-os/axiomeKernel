@@ -2356,6 +2356,39 @@ void syscall_deliver_signals(void)
     }
 }
 
+/* Synchronous fault delivery from a CPU exception frame. Forces exactly
+ * `sig` (other pending signals are preserved), builds the sigframe from
+ * the exception frame, and writes the rewritten context back so iretq
+ * resumes at the handler. Default disposition exits inside
+ * deliver_signal_ctx (128+sig); masked returns 0 for the caller to exit. */
+int kernel_raise_fault_signal(struct thread *t, struct isr_frame *frame, int sig)
+{
+    if (!t || !frame || sig < 1 || sig >= NSIG)
+        return 0;
+    uint64_t saved_pending = t->sig_pending;
+    t->sig_pending = (1ULL << sig);
+    struct sigframe ctx;
+    ctx.rax=frame->rax; ctx.rdi=frame->rdi; ctx.rsi=frame->rsi; ctx.rdx=frame->rdx;
+    ctx.r10=frame->r10; ctx.r8=frame->r8;   ctx.r9=frame->r9;   ctx.rbx=frame->rbx;
+    ctx.rbp=frame->rbp; ctx.r12=frame->r12; ctx.r13=frame->r13; ctx.r14=frame->r14;
+    ctx.r15=frame->r15;
+    ctx.rip=frame->rip; ctx.cs=frame->cs; ctx.rflags=frame->rflags;
+    ctx.rsp=frame->rsp; ctx.ss=frame->ss;
+    int consumed = deliver_signal_ctx(t, &ctx);
+    if (!consumed) {
+        t->sig_pending = saved_pending & ~((uint64_t)1 << sig);
+        return 0;
+    }
+    t->sig_pending |= saved_pending & ~((uint64_t)1 << sig);
+    frame->rax=ctx.rax; frame->rdi=ctx.rdi; frame->rsi=ctx.rsi; frame->rdx=ctx.rdx;
+    frame->r10=ctx.r10; frame->r8=ctx.r8;   frame->r9=ctx.r9;   frame->rbx=ctx.rbx;
+    frame->rbp=ctx.rbp; frame->r12=ctx.r12; frame->r13=ctx.r13; frame->r14=ctx.r14;
+    frame->r15=ctx.r15;
+    frame->rip=ctx.rip; frame->cs=ctx.cs; frame->rflags=ctx.rflags;
+    frame->rsp=ctx.rsp; frame->ss=ctx.ss;
+    return 1;
+}
+
 /* Deliver pending signals to the current thread when a device IRQ (the timer)
    interrupted it in user mode, so SIGINT/SIGKILL break a CPU-bound loop that
    makes no syscalls (issue #30). `ptr` is the raw isr_frame from isr.S. */

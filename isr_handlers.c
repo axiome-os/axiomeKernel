@@ -14,26 +14,7 @@
 #include "cpu.h"
 #include "smp.h"
 #include "bugcheck/bugcheck.h"
-
-/* User-mode exception -> exit status (128 + signal). PR2 replaces this
- * table with real signal delivery (handler rewrite); the statuses match
- * what signal death produces today. */
-static int user_fault_exit_status(uint64_t vec)
-{
-    switch (vec) {
-    case 0:  return 128 + SIGFPE;   /* Divide Error */
-    case 1:  return 128 + SIGTRAP;  /* Debug */
-    case 3:  return 128 + SIGTRAP;  /* Breakpoint */
-    case 4:  return 128 + SIGFPE;   /* Overflow */
-    case 5:  return 128 + SIGILL;   /* Bound Range */
-    case 6:  return 128 + SIGILL;   /* Invalid Opcode */
-    case 14: return 128 + SIGSEGV;  /* Page Fault */
-    case 16: return 128 + SIGFPE;   /* x87 FPU Error */
-    case 17: return 128 + SIGBUS;   /* Alignment Check */
-    case 19: return 128 + SIGILL;   /* SIMD FPU */
-    default: return 128 + SIGSEGV;  /* #GP and anything else user-visible */
-    }
-}
+#include "bugcheck/fault_classify.h"
 
 void isr_handler(struct isr_frame *frame)
 {
@@ -46,56 +27,61 @@ void isr_handler(struct isr_frame *frame)
     }
     if (frame->int_no < 32)
     {
-        /* Demand-paged user stack growth: handle page faults within the
-           user stack range silently, before any exception output. */
-        if (frame->int_no == 14)
+        int user = (frame->cs & 3) != 0;
+        struct thread *cur = sched_current();
+        unsigned long cr2 = (frame->int_no == 14)
+                                ? (unsigned long)hal_cpu_fault_address()
+                                : 0;
+        int in_ustack = 0;
+        if (frame->int_no == 14 && user && cur)
+            in_ustack = cr2 >= cur->ustack_base && cr2 < cur->ustack_top;
+
+        struct fault_decision dec = fault_classify((int)frame->int_no, user,
+                                                   in_ustack, cur != 0);
+        const char *name = bugcheck_exception_name((int)frame->int_no);
+
+        if (dec.action == FAULT_GROW_STACK)
         {
-            unsigned long cr2 = (unsigned long)hal_cpu_fault_address();
-            int user = (frame->cs & 3) != 0;
-            if (user)
+            /* Demand-paged user stack growth, silently. */
+            uint64_t page = cr2 & ~0xFFFULL;
+            uint64_t phys = (uint64_t)pmm_alloc_frame();
+            if (phys)
             {
-                struct thread *t = sched_current();
-                if (t && cr2 >= t->ustack_base && cr2 < t->ustack_top)
+                /* New stack pages must read as zero; the frame allocator
+                 * does not clear memory. The kernel runs identity-mapped,
+                 * so clear the physical frame. */
+                memset((void *)(uintptr_t)phys, 0, PAGE_SIZE);
+                if (vmm_map_page_in(cur->mmu, page, phys,
+                                    MMU_USER | MMU_WRITE | MMU_NX) == 0)
                 {
-                    uint64_t page = cr2 & ~0xFFFULL;
-                    uint64_t phys = (uint64_t)pmm_alloc_frame();
-                    if (phys)
-                    {
-                        /* New stack pages must read as zero; the frame
-                           allocator does not clear memory. The kernel runs
-                           identity-mapped, so clear the physical frame. */
-                        memset((void *)(uintptr_t)phys, 0, PAGE_SIZE);
-                        if (vmm_map_page_in(t->mmu, page, phys,
-                                            MMU_USER | MMU_WRITE | MMU_NX) == 0)
-                        {
-                            return;
-                        }
-                        pmm_free_frame((void *)phys);
-                    }
+                    return;
                 }
+                pmm_free_frame((void *)phys);
             }
+            /* Allocation/mapping failed: fall through to SIGSEGV. */
+            dec.action = FAULT_SIGNAL;
+            dec.signal = SIGSEGV;
         }
 
+        if (dec.action == FAULT_SIGNAL)
         {
-            int user = (frame->cs & 3) != 0;
-            const char *name = bugcheck_exception_name((int)frame->int_no);
-
-            if (user && sched_current())
-            {
-                /* User-mode fault in a live thread: kill only that thread
-                 * (PR2 adds handler delivery). sched_exit never returns. */
-                printk("\n!!! EXCEPTION: %s (%d) user RIP=0x%lx err=0x%lx cur=%s\n",
-                       name, (int)frame->int_no, frame->rip, frame->err_code,
-                       sched_current()->name);
-                sched_exit(user_fault_exit_status(frame->int_no));
-            }
-
-            /* Kernel-mode fault (or a user frame with no live thread):
-             * unrecoverable. The bugcheck subsystem captures the frame,
-             * emits the full serial report, stops the other CPUs in a
-             * bounded wait, and halts. Never returns. */
-            bugcheck_from_exception(frame, name);
+            /* User fault in a live thread: deliver the matching signal.
+             * A handler rewrites the frame and iret resumes there;
+             * default disposition exits inside the delivery helper;
+             * masked falls back to exit here. */
+            printk("\n!!! EXCEPTION: %s (%d) user sig=%d RIP=0x%lx err=0x%lx cur=%s\n",
+                   name, (int)frame->int_no, dec.signal, frame->rip,
+                   frame->err_code, cur ? cur->name : "?");
+            if (kernel_raise_fault_signal(cur, frame, dec.signal))
+                return;
+            sched_exit(128 + dec.signal);
         }
+
+        /* Kernel-mode fault (or a user frame with no live thread, or a
+         * system exception): unrecoverable. Bugcheck captures the frame,
+         * emits the full serial report, stops other CPUs in a bounded
+         * wait, and halts. Never returns. */
+        bugcheck_from_exception(frame, name);
     }
     else if (frame->int_no >= 0x20)
     {
