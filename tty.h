@@ -32,4 +32,8 @@ int  tty_read_char(char *c);   /* non-blocking; 1 if a char was read, 0 otherwis
    interrupted by a signal (e.g. Ctrl-C -> SIGINT, issue #30). */
 int  tty_read_char_blocked(char *c);
 
+/* Set the foreground process (shell child) that receives SIGINT on
+   Ctrl-C; 0 clears it (input goes to the blocked tty reader again). */
+void tty_set_fg(int pid);
+
 #endif

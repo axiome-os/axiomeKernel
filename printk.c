@@ -81,8 +81,15 @@ static void flush_to_file(void)
     size_t off = klog_off;
     spin_unlock_irq(&klog_lock, flags);
 
+    /* Take the VFS mutex for the write itself: this path bypasses the
+       VFS layer, so without it a klog append can interleave with a
+       user write on /boot at the FAT level (lock order VFS -> blk,
+       matching every other filesystem operation). Callers (boot,
+       idle loop, panic) never hold the VFS mutex. */
+    vfs_lock();
     size_t written = file->sb->ops->write(file->sb, file, off,
                                           klog_snapshot, pending);
+    vfs_unlock();
     if (written > pending)
         written = pending;
 

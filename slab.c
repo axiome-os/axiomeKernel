@@ -178,27 +178,21 @@ static void kfree_impl(void *ptr)
         /* One batched shootdown for the whole range (was one full-CR3
            IPI per page). Frames are quarantined until every CPU acks. */
         vmm_unmap_range(page_base, npages);
-        if (npages <= 64)
+        /* Chunked through a stack list: kfree holds s_slab_lock, so any
+           allocation here (the old >64-page kmalloc of the phys list)
+           re-acquired the same non-recursive spinlock with IRQs off and
+           deadlocked deterministically. The deferred-free list copies
+           entries into the quarantine synchronously, so batches of 64
+           from a stack array are exact (same frames, one contended
+           shootdown generation per chunk instead of one total). */
         {
             uint64_t phys_list[64];
-            for (uint64_t i = 0; i < npages; i++)
-                phys_list[i] = phys_base + i * PAGE_SIZE;
-            vmm_free_frames_deferred_list(0, phys_list, (size_t)npages);
-        }
-        else
-        {
-            uint64_t *phys_list = kmalloc(npages * sizeof(uint64_t));
-            if (phys_list)
+            for (uint64_t base = 0; base < npages; base += 64)
             {
-                for (uint64_t i = 0; i < npages; i++)
-                    phys_list[i] = phys_base + i * PAGE_SIZE;
-                vmm_free_frames_deferred_list(0, phys_list, (size_t)npages);
-                kfree(phys_list);
-            }
-            else
-            {
-                for (uint64_t i = 0; i < npages; i++)
-                    vmm_free_frame_deferred(phys_base + i * PAGE_SIZE);
+                uint64_t n = npages - base < 64 ? npages - base : 64;
+                for (uint64_t i = 0; i < n; i++)
+                    phys_list[i] = phys_base + (base + i) * PAGE_SIZE;
+                vmm_free_frames_deferred_list(0, phys_list, (size_t)n);
             }
         }
         return;

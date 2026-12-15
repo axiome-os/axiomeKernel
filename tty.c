@@ -20,6 +20,16 @@ static int  tty_ready;
    line completes or when Ctrl-C arrives (issue #28 / #30). */
 static struct thread *tty_wait_read;
 
+/* Foreground child pid set by the shell around waitpid: Ctrl-C signals
+   it instead of the (nonexistent) blocked reader, so a foreground
+   command like `cat /dev/urandom` can be interrupted. */
+static int tty_fg_pid;
+
+void tty_set_fg(int pid)
+{
+    tty_fg_pid = pid;
+}
+
 /* Escape sequence buffer for arrow keys - we send them as raw bytes to userspace */
 static char esc_buffer[16];
 static int esc_pos = 0;
@@ -57,15 +67,20 @@ void tty_input_char(int c)
        this tty) instead of buffering the byte (issue #30). */
     if (c == TTY_CTRL_C)
     {
-        struct thread *r = tty_wait_read;
-        if (sched_current() && sched_current()->pid)
-            r = sched_current();
+        /* Prefer the shell's foreground child (set around waitpid);
+           fall back to the blocked tty reader (shell at prompt). */
+        struct thread *r = 0;
+        if (tty_fg_pid > 0)
+            r = sched_find_by_pid(tty_fg_pid);
+        if (!r)
+            r = tty_wait_read;
         if (r && r != (struct thread *)0)
         {
             r->sig_pending |= (1ULL << SIGINT);
             sched_wake(r);
         }
-        tty_wait_read = 0;
+        if (r == tty_wait_read)
+            tty_wait_read = 0;
         spin_unlock_irq(&tty_lock, flags);
         return;
     }

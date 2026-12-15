@@ -453,11 +453,17 @@ void smp_ipi_reschedule_handler(void *ctx, void *frame)
     sched_reschedule_check();
 }
 
+uint64_t smp_tlb_shootdown_count(void)
+{
+    return __atomic_load_n(&s_tlb_generation, __ATOMIC_ACQUIRE);
+}
+
 void smp_ipi_tlb_handler(void *ctx, void *frame)
 {
     (void)ctx;
     (void)frame;
     struct cpu *c = cpu_current();
+    c->stats_ipi_tlb++;
     uint64_t gen, addr, len;
     for (;;)
     {

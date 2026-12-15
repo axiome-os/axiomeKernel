@@ -92,6 +92,7 @@ struct cpu {
     volatile uint64_t tlb_pending_gen; /* generation the next IPI must ack */
     uint64_t stats_ipi_resched;
     uint64_t stats_ipi_call;
+    uint64_t stats_ipi_tlb;
 
     uint32_t phys_core_id;
     uint32_t package_id;

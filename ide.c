@@ -1,6 +1,19 @@
 #include "ide.h"
 #include "io.h"
 #include "printk.h"
+#include "mutex.h"
+
+/* Serializes every block transfer. ATA PIO command sequences (register
+   setup + DRQ polling + data port) are not atomic: two CPUs (or a thread
+   plus the klog flush, which bypasses the VFS mutex) issuing transfers on
+   the same channel interleave port writes and corrupt both commands.
+   One global mutex because callers hold assorted copies of block_dev and
+   the ESP (FAT32) and root (AXFS2) share one physical channel anyway.
+   Lock order: VFS mutex -> this mutex; never the reverse (this layer
+   calls no VFS code). Sleepable: transfers poll for seconds under
+   emulation, and mutex_lock handles pre-scheduler boot via its sentinel
+   owner (all boot-time transfers are single-threaded and non-nested). */
+static mutex_t g_blk_lock = MUTEX_INIT;
 
 #define IDE_PRIMARY_BASE   0x1F0
 #define IDE_PRIMARY_CTRL   0x3F6
@@ -63,7 +76,7 @@ static int wait_drq(uint16_t base, uint16_t ctrl)
     return 0;
 }
 
-int blk_read(struct block_dev *bd, uint64_t lba, uint32_t count, void *buf)
+static int blk_read_unlocked(struct block_dev *bd, uint64_t lba, uint32_t count, void *buf)
 {
     if (!bd || !bd->present || count == 0)
         return -1;
@@ -82,30 +95,59 @@ int blk_read(struct block_dev *bd, uint64_t lba, uint32_t count, void *buf)
         if (chunk > 255) chunk = 255;
         chunk = count - done < 32 ? count - done : 32; /* multi-sector PIO: one command per 32 sectors instead of per sector (DRQ is still polled per sector) */
 
-        if (wait_ready(base, ctrl) != 0)
-            return -1;
-
-        uint8_t dh = 0xE0 | (bd->drive << 4) | ((lba >> 24) & 0x0F);
-        outb(base + REG_DRIVE, dh);
-        ata_delay_400ns(ctrl); /* settle after drive select */
-
-        outb(base + REG_SECCNT, (uint8_t)chunk);
-        outb(base + REG_LBALO, (uint8_t)(lba & 0xFF));
-        outb(base + REG_LBAMID, (uint8_t)((lba >> 8) & 0xFF));
-        outb(base + REG_LBAHI, (uint8_t)((lba >> 16) & 0xFF));
-        outb(base + REG_CMD, CMD_READ_SECTORS);
-
-        for (uint32_t i = 0; i < chunk; i++)
+        /* Bounded retry per chunk: under emulation a single poll budget
+           can expire transiently while the device is merely slow, and
+           callers treat a failed read as "not found" rather than
+           "retry" (a missed /bin/sh lookup at boot means no shell).
+           Reads are idempotent, so reissuing the chunk is exact. */
+        uint8_t *chunk_p = p;
+        uint32_t chunk_done = done;
+        int ok = 0;
+        for (int attempt = 0; attempt < 3 && !ok; attempt++)
         {
-            if (wait_drq(base, ctrl) != 0)
-                return -1;
-            insw(base + REG_DATA, p, 256);
-            p += 512;
-            done++;
+            p = chunk_p;
+            done = chunk_done;
+            if (wait_ready(base, ctrl) != 0)
+                continue;
+
+            uint8_t dh = 0xE0 | (bd->drive << 4) | ((lba >> 24) & 0x0F);
+            outb(base + REG_DRIVE, dh);
+            ata_delay_400ns(ctrl); /* settle after drive select */
+
+            outb(base + REG_SECCNT, (uint8_t)chunk);
+            outb(base + REG_LBALO, (uint8_t)(lba & 0xFF));
+            outb(base + REG_LBAMID, (uint8_t)((lba >> 8) & 0xFF));
+            outb(base + REG_LBAHI, (uint8_t)((lba >> 16) & 0xFF));
+            outb(base + REG_CMD, CMD_READ_SECTORS);
+
+            ok = 1;
+            for (uint32_t i = 0; i < chunk; i++)
+            {
+                if (wait_drq(base, ctrl) != 0)
+                {
+                    ok = 0;
+                    break;
+                }
+                insw(base + REG_DATA, p, 256);
+                p += 512;
+                done++;
+            }
         }
+        if (!ok)
+            return -1;
         lba += chunk;
     }
     return 0;
+}
+
+int blk_read(struct block_dev *bd, uint64_t lba, uint32_t count, void *buf)
+{
+    if (!bd || !bd->present || count == 0)
+        return -1;
+    mutex_lock(&g_blk_lock);
+    int r = blk_read_unlocked(bd, lba, count, buf);
+    mutex_unlock(&g_blk_lock);
+    return r;
 }
 
 static int identify_drive(int bus, int drive, uint64_t *total_sectors)
@@ -347,7 +389,7 @@ int ide_read_partitions(struct block_dev *bd, struct partition *parts, int max)
     return n;
 }
 
-int blk_flush(struct block_dev *bd)
+static int blk_flush_unlocked(struct block_dev *bd)
 {
     if (!bd || !bd->present)
         return -1;
@@ -361,7 +403,17 @@ int blk_flush(struct block_dev *bd)
     return 0;
 }
 
-int blk_write(struct block_dev *bd, uint64_t lba, uint32_t count, const void *buf)
+int blk_flush(struct block_dev *bd)
+{
+    if (!bd || !bd->present)
+        return -1;
+    mutex_lock(&g_blk_lock);
+    int r = blk_flush_unlocked(bd);
+    mutex_unlock(&g_blk_lock);
+    return r;
+}
+
+static int blk_write_unlocked(struct block_dev *bd, uint64_t lba, uint32_t count, const void *buf)
 {
     if (!bd || !bd->present || count == 0)
         return -1;
@@ -379,31 +431,57 @@ int blk_write(struct block_dev *bd, uint64_t lba, uint32_t count, const void *bu
         uint32_t chunk = count - done;
         if (chunk > 255) chunk = 255;
 
-        if (wait_ready(base, ctrl) != 0)
-            return -1;
-
-        uint8_t dh = 0xE0 | (bd->drive << 4) | ((lba >> 24) & 0x0F);
-        outb(base + REG_DRIVE, dh);
-        outb(base + REG_SECCNT, (uint8_t)chunk);
-        outb(base + REG_LBALO, (uint8_t)(lba & 0xFF));
-        outb(base + REG_LBAMID, (uint8_t)((lba >> 8) & 0xFF));
-        outb(base + REG_LBAHI, (uint8_t)((lba >> 16) & 0xFF));
-        outb(base + REG_CMD, CMD_WRITE_SECTORS);
-
-        for (uint32_t i = 0; i < chunk; i++)
+        /* Bounded per-chunk retry, as in blk_read_unlocked: same buffer
+           rewritten to the same LBAs, so a reissue is idempotent. The
+           ERR/timeout paths abandon the chunk and restart it whole. */
+        const uint8_t *chunk_p = p;
+        uint32_t chunk_done = done;
+        int ok = 0;
+        for (int attempt = 0; attempt < 3 && !ok; attempt++)
         {
-            uint8_t s;
-            uint64_t write_timeout = 30000000;
-            do {
-                s = inb(base + REG_STATUS);
-                if (s & ST_ERR) return -1;
-                if (write_timeout-- == 0) return -1;
-            } while ((s & ST_BSY) || !(s & ST_DRQ));
-            outsw(base + REG_DATA, p, 256);
-            p += 512;
-            done++;
+            p = chunk_p;
+            done = chunk_done;
+            if (wait_ready(base, ctrl) != 0)
+                continue;
+
+            uint8_t dh = 0xE0 | (bd->drive << 4) | ((lba >> 24) & 0x0F);
+            outb(base + REG_DRIVE, dh);
+            outb(base + REG_SECCNT, (uint8_t)chunk);
+            outb(base + REG_LBALO, (uint8_t)(lba & 0xFF));
+            outb(base + REG_LBAMID, (uint8_t)((lba >> 8) & 0xFF));
+            outb(base + REG_LBAHI, (uint8_t)((lba >> 16) & 0xFF));
+            outb(base + REG_CMD, CMD_WRITE_SECTORS);
+
+            ok = 1;
+            for (uint32_t i = 0; i < chunk; i++)
+            {
+                uint8_t s;
+                uint64_t write_timeout = 30000000;
+                do {
+                    s = inb(base + REG_STATUS);
+                    if (s & ST_ERR) { ok = 0; break; }
+                    if (write_timeout-- == 0) { ok = 0; break; }
+                } while ((s & ST_BSY) || !(s & ST_DRQ));
+                if (!ok)
+                    break;
+                outsw(base + REG_DATA, p, 256);
+                p += 512;
+                done++;
+            }
         }
+        if (!ok)
+            return -1;
         lba += chunk;
     }
     return 0;
+}
+
+int blk_write(struct block_dev *bd, uint64_t lba, uint32_t count, const void *buf)
+{
+    if (!bd || !bd->present || count == 0)
+        return -1;
+    mutex_lock(&g_blk_lock);
+    int r = blk_write_unlocked(bd, lba, count, buf);
+    mutex_unlock(&g_blk_lock);
+    return r;
 }

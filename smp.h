@@ -39,6 +39,8 @@ void smp_call_function(uint32_t cpu_id, smp_call_fn_t fn, void *arg);
 uint64_t smp_tlb_shootdown_for(void *root, uint64_t virt, uint64_t npages,
                                uint64_t *ack_mask_out);
 uint64_t smp_tlb_shootdown(void);
+/* Total shootdown generations issued (diagnostic counter for /proc/smp). */
+uint64_t smp_tlb_shootdown_count(void);
 /* Mask of online CPUs whose loaded CR3 root is `root`
    (all online CPUs for the kernel root / NULL). */
 uint64_t smp_cpus_with_root(void *root);

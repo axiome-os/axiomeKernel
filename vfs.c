@@ -361,6 +361,7 @@ static int ramfs_create(struct vfs_super *sb, const char *relpath, int type)
     {
         struct pipe *p = kmalloc(sizeof(*p));
         if (!p) { kfree(n); return -1; }
+        memset(p, 0, sizeof(*p)); /* zero the lock word: slab kmalloc does not zero */
         p->buf = kmalloc(256);
         if (!p->buf) { kfree(p); kfree(n); return -1; }
         p->cap = 256; p->count = 0;
@@ -588,25 +589,189 @@ long vfs_write(struct vnode *n, size_t off, const void *buf, size_t len)
     return r;
 }
 
+/* ---- read_file cache ----
+   Executables and shared libraries are re-read from disk on every
+   spawn (path probes, DYN loads), which dominated command latency
+   (~370 KB of uncached extent-walk reads per external command).
+   Cache immutable file contents (read-only superblocks only: AXFS2
+   has no write op, so contents cannot change under us) keyed by the
+   path as passed. Callers own their buffers: hits hand out a fresh
+   copy and the master copy is refcount-pinned while copying out,
+   evicted LRU only when unpinned. */
+#define VFS_FILECACHE_N 16
+#define VFS_FILECACHE_MAX_BYTES (4u * 1024 * 1024)
+#define VFS_FILECACHE_MAX_FILE (1024u * 1024)
+
+struct filecache_ent {
+    char path[256];
+    uint8_t *buf;
+    size_t size;
+    int refs;
+    uint64_t age;
+    int used;
+};
+static struct filecache_ent s_filecache[VFS_FILECACHE_N];
+static spinlock_t s_filecache_lock = SPINLOCK_INIT;
+static uint64_t s_filecache_age;
+static size_t s_filecache_bytes;
+
+static int filecache_get(const char *path, uint8_t **out, size_t *out_size)
+{
+    if (vstrlen(path) >= sizeof(s_filecache[0].path))
+        return 0;
+    uint8_t *master = 0;
+    size_t size = 0;
+    unsigned long fl = spin_lock_irq(&s_filecache_lock);
+    for (int i = 0; i < VFS_FILECACHE_N; i++)
+    {
+        struct filecache_ent *e = &s_filecache[i];
+        if (e->used && vstrcmp(e->path, path) == 0)
+        {
+            e->refs++;
+            e->age = ++s_filecache_age;
+            master = e->buf;
+            size = e->size;
+            break;
+        }
+    }
+    spin_unlock_irq(&s_filecache_lock, fl);
+    if (!master)
+        return 0;
+    uint8_t *buf = kmalloc(size);
+    if (!buf)
+    {
+        fl = spin_lock_irq(&s_filecache_lock);
+        for (int i = 0; i < VFS_FILECACHE_N; i++)
+            if (s_filecache[i].used && s_filecache[i].buf == master)
+                s_filecache[i].refs--;
+        spin_unlock_irq(&s_filecache_lock, fl);
+        return 0;
+    }
+    memcpy(buf, master, size);
+    fl = spin_lock_irq(&s_filecache_lock);
+    for (int i = 0; i < VFS_FILECACHE_N; i++)
+        if (s_filecache[i].used && s_filecache[i].buf == master)
+            s_filecache[i].refs--;
+    spin_unlock_irq(&s_filecache_lock, fl);
+    *out = buf;
+    *out_size = size;
+    return 1;
+}
+
+static void filecache_put(const char *path, const uint8_t *data, size_t size)
+{
+    if (size == 0 || size > VFS_FILECACHE_MAX_FILE ||
+        vstrlen(path) >= sizeof(s_filecache[0].path))
+        return;
+    uint8_t *copy = kmalloc(size);
+    if (!copy)
+        return;
+    memcpy(copy, data, size);
+
+    unsigned long fl = spin_lock_irq(&s_filecache_lock);
+    int slot = -1;
+    for (int i = 0; i < VFS_FILECACHE_N; i++)
+    {
+        struct filecache_ent *e = &s_filecache[i];
+        if (e->used && vstrcmp(e->path, path) == 0)
+        {
+            if (e->refs > 0) /* pinned by a concurrent hit copy-out */
+            {
+                spin_unlock_irq(&s_filecache_lock, fl);
+                kfree(copy);
+                return;
+            }
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0)
+    {
+        /* Evict LRU unpinned entries until the new file fits. */
+        while (s_filecache_bytes + size > VFS_FILECACHE_MAX_BYTES)
+        {
+            int victim = -1;
+            uint64_t oldest = UINT64_MAX;
+            for (int i = 0; i < VFS_FILECACHE_N; i++)
+            {
+                struct filecache_ent *e = &s_filecache[i];
+                if (e->used && e->refs == 0 && e->age < oldest)
+                {
+                    oldest = e->age;
+                    victim = i;
+                }
+            }
+            if (victim < 0)
+                break;
+            s_filecache_bytes -= s_filecache[victim].size;
+            kfree(s_filecache[victim].buf);
+            s_filecache[victim].buf = 0;
+            s_filecache[victim].used = 0;
+            if (slot < 0)
+                slot = victim;
+        }
+    }
+    if (slot < 0)
+    {
+        for (int i = 0; i < VFS_FILECACHE_N; i++)
+            if (!s_filecache[i].used) { slot = i; break; }
+    }
+    if (slot >= 0 && s_filecache_bytes + size <= VFS_FILECACHE_MAX_BYTES)
+    {
+        struct filecache_ent *e = &s_filecache[slot];
+        if (e->used)
+            s_filecache_bytes -= e->size;
+        if (e->buf)
+            kfree(e->buf);
+        vstrncpy(e->path, path, sizeof(e->path) - 1);
+        e->buf = copy;
+        e->size = size;
+        e->refs = 0;
+        e->age = ++s_filecache_age;
+        e->used = 1;
+        s_filecache_bytes += size;
+        copy = 0;
+    }
+    spin_unlock_irq(&s_filecache_lock, fl);
+    if (copy)
+        kfree(copy);
+}
+
 int vfs_read_file(const char *path, uint8_t **out_buf, size_t *out_size)
 {
+    uint8_t *cbuf = 0;
+    size_t csz = 0;
+    if (filecache_get(path, &cbuf, &csz))
+    {
+        *out_buf = cbuf;
+        *out_size = csz;
+        return 0;
+    }
     struct vnode *n = vfs_lookup(path, "/");
     if (!n || n->type != VFS_FILE)
     {
+        /* No print here: spawn path searches probe several candidate
+           paths by design and miss routinely. The zero-size / OOM /
+           short-read failures below are the anomalous ones. */
         if (n) vfs_release(n);
         return -1;
     }
+    /* Only immutable (read-only superblock) contents may be cached. */
+    int cacheable = (n->sb && n->sb->ops && !n->sb->ops->write);
     vfs_lock();
     size_t sz = n->size;
     vfs_unlock();
     if (sz == 0)
     {
+        printk("VFS: read_file '%s': zero size\n", path);
         vfs_release(n);
         return -1;
     }
     uint8_t *buf = kmalloc(sz);
     if (!buf)
     {
+        printk("VFS: read_file '%s': kmalloc(%lu) failed\n",
+               path, (unsigned long)sz);
         vfs_release(n);
         return -1;
     }
@@ -627,9 +792,13 @@ int vfs_read_file(const char *path, uint8_t **out_buf, size_t *out_size)
     vfs_release(n);
     if (done != sz)
     {
+        printk("VFS: read_file '%s': short read %lu of %lu bytes\n",
+               path, (unsigned long)done, (unsigned long)sz);
         kfree(buf);
         return -1;
     }
+    if (cacheable)
+        filecache_put(path, buf, sz);
     *out_buf = buf;
     *out_size = sz;
     return 0;

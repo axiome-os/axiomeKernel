@@ -110,7 +110,10 @@ static void rng_fill(void *buf, size_t len)
     while (len > 0)
     {
         if (g_block_pos >= 64)
+        {
             chacha20_next_block();
+            g_block_pos = 0;
+        }
         size_t n = 64 - g_block_pos;
         if (n > len)
             n = len;

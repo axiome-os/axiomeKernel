@@ -130,6 +130,8 @@ int sched_set_affinity(struct thread *t, uint64_t mask);
 uint64_t sched_get_affinity(struct thread *t);
 int sched_set_priority(struct thread *t, int priority);
 int sched_runnable_on(uint32_t cpu_id);
+/* Diagnostic counters (work-steal attempts/successes) for /proc/smp. */
+void sched_steal_stats(uint64_t *attempts, uint64_t *moved);
 /* Lazy FPU: ensure the current thread's FPU state is loaded in the
    hardware registers (used by the #NM handler and signal delivery),
    save live state to an area, restore live state from an area. */

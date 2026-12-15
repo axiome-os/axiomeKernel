@@ -6,6 +6,8 @@
 #include "string.h"
 #include <stddef.h>
 #include "cpu.h"
+#include "smp.h"
+#include "framebuffer.h"
 
 static void pcpy(char *dst, const char *src, size_t max)
 {
@@ -155,6 +157,21 @@ static size_t proc_render(struct proc_node *pn, char *buf, size_t cap)
             pnum(buf, &pos, (long)c->stats_ipi_resched);
             pmem(buf, &pos, " ipi_c=");
             pnum(buf, &pos, (long)c->stats_ipi_call);
+            pmem(buf, &pos, " ipi_t=");
+            pnum(buf, &pos, (long)c->stats_ipi_tlb);
+            pmem(buf, &pos, "\n");
+        }
+        {
+            uint64_t sa = 0, sm = 0;
+            sched_steal_stats(&sa, &sm);
+            pmem(buf, &pos, "tlb_shootdowns=");
+            pnum(buf, &pos, (long)smp_tlb_shootdown_count());
+            pmem(buf, &pos, " steal_try=");
+            pnum(buf, &pos, (long)sa);
+            pmem(buf, &pos, " steal_ok=");
+            pnum(buf, &pos, (long)sm);
+            pmem(buf, &pos, " fb_flushes=");
+            pnum(buf, &pos, (long)fb_flush_count());
             pmem(buf, &pos, "\n");
         }
     }

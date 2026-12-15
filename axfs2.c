@@ -22,6 +22,7 @@
 #include "slab.h"
 #include "printk.h"
 #include "string.h"
+#include "spinlock.h"
 
 #include "volume.h"
 #include "inode.h"
@@ -64,6 +65,73 @@ static int axfs2_io_flush(void *ctx)
 {
     struct axfs2_io *io = (struct axfs2_io *)ctx;
     return blk_flush(io->bd);
+}
+
+/* Metadata block cache: directory/extent index and leaf blocks are
+   re-read from disk on every file block resolution (axfs2_read walks
+   them per 4 KiB block), which made command/executable loads ~3x the
+   disk traffic of the data itself. 128-entry LRU keyed by (volume ctx,
+   block number); data blocks and the one-time inode-table scan stay
+   uncached. All AXFS2 ops run under the VFS mutex, but the cache is
+   spinlock-guarded anyway; disk IO happens outside the lock. */
+#define AXFS2_META_CACHE_N 128
+struct axfs2_meta_ent {
+    void *ctx;
+    uint64_t block;
+    uint8_t *data;
+    uint64_t age;
+    int used;
+};
+static struct axfs2_meta_ent s_meta_cache[AXFS2_META_CACHE_N];
+static spinlock_t s_meta_lock = SPINLOCK_INIT;
+static uint64_t s_meta_age;
+
+static int axfs2_meta_read(struct axfs2_volume *v, uint64_t block, void *buf)
+{
+    unsigned long fl = spin_lock_irq(&s_meta_lock);
+    for (int i = 0; i < AXFS2_META_CACHE_N; i++) {
+        struct axfs2_meta_ent *e = &s_meta_cache[i];
+        if (e->used && e->ctx == v->ctx && e->block == block) {
+            e->age = ++s_meta_age;
+            __builtin_memcpy(buf, e->data, AXFS2_BLOCK_SIZE);
+            spin_unlock_irq(&s_meta_lock, fl);
+            return 0;
+        }
+    }
+    spin_unlock_irq(&s_meta_lock, fl);
+
+    uint8_t *tmp = kmalloc(AXFS2_BLOCK_SIZE);
+    if (!tmp)
+        return axfs2_blk_read(v->ops, v->ctx, block, buf, AXFS2_BLOCK_SIZE);
+    if (axfs2_blk_read(v->ops, v->ctx, block, tmp, AXFS2_BLOCK_SIZE) != 0) {
+        kfree(tmp);
+        return -1;
+    }
+    __builtin_memcpy(buf, tmp, AXFS2_BLOCK_SIZE);
+
+    fl = spin_lock_irq(&s_meta_lock);
+    int slot = -1;
+    uint64_t oldest = UINT64_MAX;
+    for (int i = 0; i < AXFS2_META_CACHE_N; i++) {
+        struct axfs2_meta_ent *e = &s_meta_cache[i];
+        if (!e->used) { slot = i; break; }
+        if (e->age < oldest) { oldest = e->age; slot = i; }
+    }
+    if (slot >= 0) {
+        struct axfs2_meta_ent *e = &s_meta_cache[slot];
+        if (!e->data)
+            e->data = kmalloc(AXFS2_BLOCK_SIZE);
+        if (e->data) {
+            __builtin_memcpy(e->data, tmp, AXFS2_BLOCK_SIZE);
+            e->ctx = v->ctx;
+            e->block = block;
+            e->age = ++s_meta_age;
+            e->used = 1;
+        }
+    }
+    spin_unlock_irq(&s_meta_lock, fl);
+    kfree(tmp);
+    return 0;
 }
 
 /* Volume state plus the block I/O context. */
@@ -214,8 +282,7 @@ static int axfs2_dir_lookup_heap(struct axfs2_volume *v,
     uint8_t *idx_blk = kmalloc(AXFS2_BLOCK_SIZE);
     if (!idx_blk)
         return -1;
-    if (axfs2_blk_read(v->ops, v->ctx, root_block,
-                       idx_blk, AXFS2_BLOCK_SIZE) != 0) {
+    if (axfs2_meta_read(v, root_block, idx_blk) != 0) {
         kfree(idx_blk);
         return -1;
     }
@@ -240,8 +307,7 @@ static int axfs2_dir_lookup_heap(struct axfs2_volume *v,
             kfree(idx_blk);
             return -1;
         }
-        if (axfs2_blk_read(v->ops, v->ctx, lb,
-                           leaf_blk, AXFS2_BLOCK_SIZE) != 0) {
+        if (axfs2_meta_read(v, lb, leaf_blk) != 0) {
             kfree(leaf_blk);
             kfree(idx_blk);
             return -1;
@@ -263,8 +329,7 @@ static int axfs2_dir_lookup_heap(struct axfs2_volume *v,
         kfree(idx_blk);
         return -1;
     }
-    if (axfs2_blk_read(v->ops, v->ctx, leaf_block,
-                       leaf_blk, AXFS2_BLOCK_SIZE) != 0) {
+    if (axfs2_meta_read(v, leaf_block, leaf_blk) != 0) {
         kfree(leaf_blk);
         kfree(idx_blk);
         return -1;
@@ -307,8 +372,7 @@ static int axfs2_extent_block_to_phys(struct axfs2_volume *v,
     uint8_t *idx_blk = kmalloc(AXFS2_BLOCK_SIZE);
     if (!idx_blk)
         return -1;
-    if (axfs2_blk_read(v->ops, v->ctx, extent_root,
-                       idx_blk, AXFS2_BLOCK_SIZE) != 0) {
+    if (axfs2_meta_read(v, extent_root, idx_blk) != 0) {
         kfree(idx_blk);
         return -1;
     }
@@ -334,8 +398,7 @@ static int axfs2_extent_block_to_phys(struct axfs2_volume *v,
     if (!leaf_blk) {
         return -1;
     }
-    if (axfs2_blk_read(v->ops, v->ctx, leaf_block,
-                       leaf_blk, AXFS2_BLOCK_SIZE) != 0) {
+    if (axfs2_meta_read(v, leaf_block, leaf_blk) != 0) {
         kfree(leaf_blk);
         return -1;
     }
@@ -474,8 +537,7 @@ static int axfs2_list(struct vfs_super *sb, struct vnode *dir,
     uint8_t *idx_blk = kmalloc(AXFS2_BLOCK_SIZE);
     if (!idx_blk)
         return 0;
-    if (axfs2_blk_read(v->ops, v->ctx, root,
-                       idx_blk, AXFS2_BLOCK_SIZE) != 0) {
+    if (axfs2_meta_read(v, root, idx_blk) != 0) {
         kfree(idx_blk);
         return 0;
     }
@@ -499,8 +561,7 @@ static int axfs2_list(struct vfs_super *sb, struct vnode *dir,
         uint8_t *leaf_blk = kmalloc(AXFS2_BLOCK_SIZE);
         if (!leaf_blk)
             break;
-        if (axfs2_blk_read(v->ops, v->ctx, e->child,
-                           leaf_blk, AXFS2_BLOCK_SIZE) != 0) {
+        if (axfs2_meta_read(v, e->child, leaf_blk) != 0) {
             kfree(leaf_blk);
             continue;
         }

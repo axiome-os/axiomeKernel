@@ -36,6 +36,7 @@ struct pipe {
     int nreaders;
     int nwriters;
     struct thread *wait_reader;
+    struct thread *wait_writer; /* blocked on a full pipe (cap-bounded) */
     uint8_t shared;      /* 1 = owned by a FIFO inode; don't free on fd close */
     uint8_t dead;        /* FIFO unlinked while still open; free on last close */
 };

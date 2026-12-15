@@ -31,6 +31,18 @@ extern char bootstrap_stack_top;
    under its runqueue lock before the lock is dropped, so no other CPU
    can pick it in the window before the switch. */
 static spinlock_t s_sched_lock = SPINLOCK_INIT;
+/* Diagnostic counters for /proc/smp (steal scan cost accounting). */
+static uint64_t s_steal_attempts;
+static uint64_t s_steal_moved;
+
+void sched_steal_stats(uint64_t *attempts, uint64_t *moved)
+{
+    if (attempts)
+        *attempts = __atomic_load_n(&s_steal_attempts, __ATOMIC_RELAXED);
+    if (moved)
+        *moved = __atomic_load_n(&s_steal_moved, __ATOMIC_RELAXED);
+}
+
 static struct thread main_thread;
 static struct thread *s_zombie_head;
 static int s_next_pid = 1;
@@ -130,6 +142,7 @@ static void thread_close_fds(struct thread *t)
         {
             struct pipe *p = (struct pipe *)f->node->priv;
             struct thread *wake_t = 0;
+            struct thread *wake_w = 0;
             int do_free = 0;
             if (p)
             {
@@ -151,6 +164,11 @@ static void thread_close_fds(struct thread *t)
                     wake_t = p->wait_reader;
                     p->wait_reader = 0;
                 }
+                if (!do_free && p->nreaders == 0 && p->wait_writer)
+                {
+                    wake_w = p->wait_writer; /* writer now sees EPIPE */
+                    p->wait_writer = 0;
+                }
                 spin_unlock_irq(&p->lock, pf);
             }
             if (f->node->refcount > 0) f->node->refcount--;
@@ -160,9 +178,12 @@ static void thread_close_fds(struct thread *t)
                 if (p->buf) kfree(p->buf);
                 kfree(p);
             }
-            else if (wake_t)
+            else
             {
-                sched_wake(wake_t);
+                if (wake_t)
+                    sched_wake(wake_t);
+                if (wake_w)
+                    sched_wake(wake_w);
             }
         }
         f->used = 0;
@@ -440,9 +461,23 @@ static int sched_migrate(struct thread *t)
    before returning; without it (timer tick), it stays READY in the
    local queue and the next pick/yield consumes it. Plain locks
    throughout (callers are in IRQ-off context). */
+/* Per-CPU steal-scan backoff: switch-tail paths call sched_try_steal
+   whenever a CPU finds no local work, which for idle/yield loops means
+   every 1 ms tick on every idle CPU — a full all-runqueue scan under
+   s_sched_lock each time (measured ~11k scans/s at 12 CPUs, all failing
+   because ready work arrives via wakeup placement instead). Throttle
+   scans to at most one per 32 ticks per CPU; the periodic balancer
+   (every 256 ticks) and sched_wake placement are unaffected. */
+static uint64_t s_last_steal_tick[AX_MAX_CPUS];
+#define STEAL_BACKOFF_TICKS 32
+
 static struct thread *sched_steal_move(struct cpu *cpu, int mark_running,
                                         int min_advantage)
 {
+    if (cpu->ticks - s_last_steal_tick[cpu->id] < STEAL_BACKOFF_TICKS)
+        return 0;
+    s_last_steal_tick[cpu->id] = cpu->ticks;
+    __atomic_fetch_add(&s_steal_attempts, 1, __ATOMIC_RELAXED);
     uint32_t n = cpu_count();
     struct cpu *victim = 0;
     struct cpu *victim_ns = 0;
@@ -506,6 +541,7 @@ static struct thread *sched_steal_move(struct cpu *cpu, int mark_running,
             cand->vruntime = s_min_vruntime[cpu->id];
         rq_insert_locked(cpu, cand);
         cpu->migrations++;
+        __atomic_fetch_add(&s_steal_moved, 1, __ATOMIC_RELAXED);
         if (mark_running)
         {
             cand->state = THREAD_RUNNING;
@@ -953,7 +989,11 @@ void sched_yield(void)
     }
     spin_unlock(&cpu->rq.lock);
 
-    if (!next)
+    /* The idle thread yields every tick; scanning all runqueues for it
+       is pure waste (see STEAL_BACKOFF_TICKS). Wakeup placement and the
+       periodic balancer cover load movement; a busy thread's yield,
+       block or exit still steals immediately (subject to backoff). */
+    if (!next && old != cpu->idle)
         next = sched_try_steal(cpu); /* marks RUNNING/current itself */
 
     if (!next)

@@ -280,10 +280,18 @@ static void shift_rows_up(void)
     mark_dirty(0, 0, fb.width, fb.height);
 }
 
+static uint64_t s_fb_flush_count;
+
+uint64_t fb_flush_count(void)
+{
+    return __atomic_load_n(&s_fb_flush_count, __ATOMIC_RELAXED);
+}
+
 static void fb_flush_body(void)
 {
     if (!fb.present || !fb.back_buffer || !fb.dirty)
         return;
+    __atomic_fetch_add(&s_fb_flush_count, 1, __ATOMIC_RELAXED);
 
     /* Copy only the dirty rectangle: a full-screen copy per glyph would
        push megabytes over PCIe for every character. WC stores burst per

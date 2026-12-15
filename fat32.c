@@ -27,6 +27,14 @@ struct fat32_state {
     uint32_t mount_uid;
     uint32_t mount_gid;
     uint32_t mount_umask;
+    /* Read-chain resume cursor: (node, cluster index) -> cluster no.
+       Sequential readers (cat) would otherwise re-walk the FAT chain
+       from cluster 0 on every read call, O(n^2) on large files.
+       Invalidated by fat32_write on the same node. All fat32 ops run
+       under the VFS mutex, so no extra locking is needed. */
+    struct vnode *rd_node;
+    uint64_t rd_index;
+    uint32_t rd_cluster;
 };
 
 /* ---- tiny helpers ---- */
@@ -181,13 +189,20 @@ static int fat_find_in_dir(struct fat32_state *st, uint32_t dir_first,
 }
 
 /* Read `len` bytes starting at byte offset `off` from a cluster chain. */
-static size_t fat_read_chain(struct fat32_state *st, uint32_t first,
-                             size_t off, void *buf, size_t len)
+static size_t fat_read_chain(struct fat32_state *st, struct vnode *n,
+                             uint32_t first, size_t off, void *buf,
+                             size_t len)
 {
     uint32_t clus = first;
     size_t clus_bytes = (size_t)st->sec_per_clus * st->byts_per_sec;
     uint64_t skip = off / clus_bytes;
-    for (uint64_t i = 0; i < skip; i++)
+    uint64_t idx = 0;
+    if (st->rd_node == n && st->rd_index <= skip && st->rd_cluster >= 2)
+    {
+        clus = st->rd_cluster;
+        idx = st->rd_index;
+    }
+    for (; idx < skip; idx++)
     {
         clus = fat_next(st, clus);
         if (clus < 2 || clus >= 0x0FFFFFF8) return 0;
@@ -198,23 +213,38 @@ static size_t fat_read_chain(struct fat32_state *st, uint32_t first,
 
     while (done < len && clus >= 2 && clus < 0x0FFFFFF8)
     {
+        st->rd_node = n;
+        st->rd_index = idx;
+        st->rd_cluster = clus;
         uint64_t lba = (uint64_t)st->data_start + (uint64_t)(clus - 2) * st->sec_per_clus;
-        uint8_t *tmp = kmalloc(clus_bytes);
-        if (!tmp) return done;
-        if (fat_read_sectors(st, (uint32_t)lba, st->sec_per_clus, tmp) != 0)
-        {
-            kfree(tmp);
-            return done;
-        }
         size_t avail = clus_bytes - in_off;
         size_t chunk = len - done;
         if (chunk > avail) chunk = avail;
-        for (size_t i = 0; i < chunk; i++) p[done + i] = tmp[in_off + i];
+        if (in_off == 0 && chunk == clus_bytes)
+        {
+            /* Whole-cluster fast path: read straight into the caller
+               buffer, no bounce allocation. */
+            if (fat_read_sectors(st, (uint32_t)lba, st->sec_per_clus,
+                                 p + done) != 0)
+                return done;
+        }
+        else
+        {
+            uint8_t *tmp = kmalloc(clus_bytes);
+            if (!tmp) return done;
+            if (fat_read_sectors(st, (uint32_t)lba, st->sec_per_clus, tmp) != 0)
+            {
+                kfree(tmp);
+                return done;
+            }
+            __builtin_memcpy(p + done, tmp + in_off, chunk);
+            kfree(tmp);
+        }
         done += chunk;
         in_off = 0;
-        kfree(tmp);
         if (done >= len) break;
         clus = fat_next(st, clus);
+        idx++;
     }
     return done;
 }
@@ -293,7 +323,7 @@ static size_t fat32_read(struct vfs_super *sb, struct vnode *n, size_t off,
     if (off >= n->size) return 0;
     size_t avail = n->size - off;
     if (len > avail) len = avail;
-    return fat_read_chain(st, first, off, buf, len);
+    return fat_read_chain(st, n, first, off, buf, len);
 }
 
 static int fat32_list(struct vfs_super *sb, struct vnode *dir,
@@ -535,6 +565,8 @@ static size_t fat32_write(struct vfs_super *sb, struct vnode *n, size_t off,
     struct fat_inode *ino = (struct fat_inode *)n->priv;
     if (!ino || !buf)
         return 0;
+    if (st->rd_node == n)
+        st->rd_node = 0; /* writes may reallocate the chain */
     if (len == 0)
         return 0;
     if (off > n->size)

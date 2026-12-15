@@ -516,35 +516,78 @@ static uint64_t sys_mmap(uint64_t a1, uint64_t a2, uint64_t a3,
     return (uint64_t)vfs_mmap(f->node, off, virt, len, 0);
 }
 
+#ifndef EPIPE
+#define EPIPE 32
+#endif
+#ifndef EINTR
+#define EINTR 4
+#endif
+/* Bounded pipe capacity: writers block at the cap (backpressure)
+   instead of growing the buffer without limit — an infinite writer
+   (cat /dev/urandom) previously OOMed the kernel instead of
+   throttling to the reader's drain rate. */
+#define PIPE_MAX_CAP (64 * 1024)
+
 static uint64_t sys_write_pipe(struct vfs_file *f, const char *s, size_t len)
 {
     if (f->node->type != VFS_PIPE_W)
         return (uint64_t)-EBADF;
     struct pipe *p = (struct pipe *)f->node->priv;
-    unsigned long pf = spin_lock_irq(&p->lock);
-    if (p->count + len > p->cap)
+    if (len == 0)
+        return 0;
+    size_t total = 0;
+    for (;;)
     {
-        size_t ncap = p->cap ? p->cap : 256;
-        while (ncap < p->count + len) ncap *= 2;
-        uint8_t *nb = kmalloc(ncap);
-        if (!nb)
+        struct thread *me = sched_current();
+        if (me && (me->sig_pending & ~me->sig_mask))
+            return total ? (uint64_t)total : (uint64_t)-EINTR;
+        unsigned long pf = spin_lock_irq(&p->lock);
+        if (p->nreaders == 0)
         {
             spin_unlock_irq(&p->lock, pf);
-            return 0;
+            return total ? (uint64_t)total : (uint64_t)-EPIPE;
         }
-        for (size_t i = 0; i < p->count; i++) nb[i] = p->buf[i];
-        kfree(p->buf);
-        p->buf = nb;
-        p->cap = ncap;
+        if (p->count < PIPE_MAX_CAP)
+        {
+            if (p->count + len > p->cap)
+            {
+                size_t ncap = p->cap ? p->cap : 256;
+                while (ncap < p->count + len && ncap < PIPE_MAX_CAP) ncap *= 2;
+                if (ncap > PIPE_MAX_CAP) ncap = PIPE_MAX_CAP;
+                if (ncap > p->cap)
+                {
+                    uint8_t *nb = kmalloc(ncap);
+                    if (!nb)
+                    {
+                        spin_unlock_irq(&p->lock, pf);
+                        return total ? (uint64_t)total : 0;
+                    }
+                    for (size_t i = 0; i < p->count; i++) nb[i] = p->buf[i];
+                    kfree(p->buf);
+                    p->buf = nb;
+                    p->cap = ncap;
+                }
+            }
+            size_t space = p->cap - p->count;
+            size_t n = len - total < space ? len - total : space;
+            for (size_t i = 0; i < n; i++)
+                p->buf[p->count++] = (uint8_t)s[total + i];
+            total += n;
+            struct thread *wr = p->wait_reader;
+            p->wait_reader = 0;
+            spin_unlock_irq(&p->lock, pf);
+            if (wr)
+                sched_wake(wr);
+            if (total >= len)
+                return total;
+            continue; /* filled the pipe; block below on next pass */
+        }
+        /* Full: block until a reader drains space (or closes). */
+        p->wait_writer = sched_current();
+        sched_prepare_block();
+        spin_unlock_irq(&p->lock, pf);
+        sched_suspend_preblocked();
     }
-    for (size_t i = 0; i < len; i++)
-        p->buf[p->count++] = (uint8_t)s[i];
-    struct thread *wr = p->wait_reader;
-    p->wait_reader = 0;
-    spin_unlock_irq(&p->lock, pf);
-    if (wr)
-        sched_wake(wr);
-    return len;
 }
 
 static uint64_t sys_read(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
@@ -588,6 +631,9 @@ static uint64_t sys_read(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uin
         struct pipe *p = (struct pipe *)f->node->priv;
         for (;;)
         {
+            struct thread *me = sched_current();
+            if (me && (me->sig_pending & ~me->sig_mask))
+                return (uint64_t)-EINTR;
             unsigned long pf = spin_lock_irq(&p->lock);
             if (p->count == 0)
             {
@@ -613,7 +659,11 @@ static uint64_t sys_read(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uin
             for (size_t i = 0; i + r < p->count; i++)
                 p->buf[i] = p->buf[i + r];
             p->count -= r;
+            struct thread *ww = p->wait_writer; /* space freed below */
+            p->wait_writer = 0;
             spin_unlock_irq(&p->lock, pf);
+            if (ww)
+                sched_wake(ww);
             return r;
         }
     }
@@ -876,6 +926,7 @@ static uint64_t sys_close(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, ui
         struct vnode *n = t->fds[fd].node;
         struct pipe *p = (struct pipe *)n->priv;
         struct thread *wake_t = 0;
+        struct thread *wake_w = 0;
         int do_free = 0;
         {
             unsigned long pf = spin_lock_irq(&p->lock);
@@ -896,6 +947,11 @@ static uint64_t sys_close(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, ui
                 wake_t = p->wait_reader;
                 p->wait_reader = 0;
             }
+            if (!do_free && p->nreaders == 0 && p->wait_writer)
+            {
+                wake_w = p->wait_writer; /* writer now sees EPIPE */
+                p->wait_writer = 0;
+            }
             spin_unlock_irq(&p->lock, pf);
         }
         if (n->refcount > 0) n->refcount--;
@@ -905,9 +961,12 @@ static uint64_t sys_close(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, ui
             if (p->buf) kfree(p->buf);
             kfree(p);
         }
-        else if (wake_t)
+        else
         {
-            sched_wake(wake_t);
+            if (wake_t)
+                sched_wake(wake_t);
+            if (wake_w)
+                sched_wake(wake_w);
         }
         t->fds[fd].used = 0;
         t->fds[fd].kind = FD_FREE;
@@ -1216,6 +1275,11 @@ static uint64_t sys_pipe(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uin
     struct thread *t = sched_current();
     struct pipe *p = kmalloc(sizeof(*p));
     if (!p) return (uint64_t)-ENOMEM;
+    /* kmalloc does not zero slab objects: without this the lock word
+       keeps the slab free-list link and the first spin_lock on the pipe
+       wedges forever (first pipe from a fresh zero page only worked by
+       luck). */
+    memset(p, 0, sizeof(*p));
     p->buf = kmalloc(256);
     if (!p->buf) { kfree(p); return (uint64_t)-ENOMEM; }
     p->cap = 256;
@@ -2545,6 +2609,14 @@ static uint64_t sys_getrandom(uint64_t a1, uint64_t a2, uint64_t a3,
     return 0;
 }
 
+static uint64_t sys_setfg(uint64_t a1, uint64_t a2, uint64_t a3,
+                          uint64_t a4, uint64_t a5, uint64_t a6)
+{
+    (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
+    tty_set_fg((int)a1);
+    return 0;
+}
+
 static uint64_t sys_set_tls(uint64_t a1, uint64_t a2, uint64_t a3,
                             uint64_t a4, uint64_t a5, uint64_t a6)
 {
@@ -2704,6 +2776,7 @@ static syscall_fn syscall_table[] = {
     [SYS_BRK]          = sys_brk,
     [SYS_GETRANDOM]    = sys_getrandom,
     [SYS_SET_TLS]      = sys_set_tls,
+    [SYS_SETFG]        = sys_setfg,
 };
 
 /* ABI guard (issue #33): the table must cover every number defined in the

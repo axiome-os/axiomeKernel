@@ -15,6 +15,8 @@ void fb_write(const char *s);
 void fb_scroll(void);
 void fb_clear(void);
 void fb_flush(void);
+/* Diagnostic: number of fb_flush_body() executions (/proc/smp). */
+uint64_t fb_flush_count(void);
 /* Spawn the dedicated flush thread (after sched_init; flushes stay
    synchronous until it exists). */
 void fb_start_flush_thread(void);
