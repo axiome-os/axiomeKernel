@@ -7,6 +7,7 @@
 #include "string.h"
 #include "hal/cshim.h"
 #include "drm/axw_dev.h"
+#include "pty.h"
 #include "signal.h"
 #include "cpu.h"
 #include "smp.h"
@@ -95,7 +96,11 @@ static void thread_ref_fd(struct vfs_file *f)
     if (f->kind == FD_VNODE)
     {
         f->node->refcount++;
-        if (f->priv) axw_dev_ref_conn((int)(uintptr_t)f->priv - 1);
+        if (f->priv && PTY_PRIV_IS((uintptr_t)f->priv))
+            pty_ref(PTY_PRIV_INDEX((uintptr_t)f->priv),
+                    PTY_PRIV_IS_MASTER((uintptr_t)f->priv));
+        else if (f->priv)
+            axw_dev_ref_conn((int)(uintptr_t)f->priv - 1);
     }
     else if (f->kind == FD_PIPE)
     {
@@ -152,7 +157,16 @@ static void thread_close_fds(struct thread *t)
             continue;
         if (f->kind == FD_VNODE)
         {
-            if (f->priv) { axw_dev_close_conn((int)(uintptr_t)f->priv - 1); f->priv = 0; }
+            if (f->priv && PTY_PRIV_IS((uintptr_t)f->priv))
+            {
+                int pidx = PTY_PRIV_INDEX((uintptr_t)f->priv);
+                if (PTY_PRIV_IS_MASTER((uintptr_t)f->priv))
+                    pty_close_master(pidx);
+                else
+                    pty_close_slave(pidx);
+                f->priv = 0;
+            }
+            else if (f->priv) { axw_dev_close_conn((int)(uintptr_t)f->priv - 1); f->priv = 0; }
             vfs_release(f->node);
         }
         else if (f->kind == FD_PIPE && f->node)

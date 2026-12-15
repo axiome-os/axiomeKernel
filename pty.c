@@ -29,8 +29,8 @@
 
 struct pty_slot {
     int allocated;    /* claimed by a ptmx open */
-    int master_open;
-    int slave_open;
+    int master_refs;  /* open master fds (fork copies count) */
+    int slave_refs;   /* open slave fds (fork/dup copies count) */
     spinlock_t lock;
     uint8_t in[PTY_IN_CAP];     /* master -> slave (post-line-discipline) */
     int in_head, in_count;
@@ -78,14 +78,30 @@ int pty_alloc_master(void)
         {
             slot_reset(s);
             s->allocated = 1;
-            s->master_open = 1;
-            s->slave_open = 0;
+            s->master_refs = 1;
+            s->slave_refs = 0;
             spin_unlock_irq(&s->lock, f);
             return i;
         }
         spin_unlock_irq(&s->lock, f);
     }
     return -1;
+}
+
+void pty_ref(int idx, int is_master)
+{
+    struct pty_slot *s;
+    if (idx < 0 || idx >= PTY_MAX_SLOTS)
+        return;
+    s = &g_ptys[idx];
+    {
+        unsigned long f = spin_lock_irq(&s->lock);
+        if (is_master)
+            s->master_refs++;
+        else
+            s->slave_refs++;
+        spin_unlock_irq(&s->lock, f);
+    }
 }
 
 void pty_close_master(int idx)
@@ -97,10 +113,15 @@ void pty_close_master(int idx)
     s = &g_ptys[idx];
     {
         unsigned long f = spin_lock_irq(&s->lock);
-        s->master_open = 0;
-        s->allocated = 0;
-        wake = s->wait_slave_reader;
-        s->wait_slave_reader = 0;
+        if (s->master_refs > 0)
+            s->master_refs--;
+        if (s->master_refs == 0)
+        {
+            wake = s->wait_slave_reader;
+            s->wait_slave_reader = 0;
+            if (s->slave_refs == 0)
+                s->allocated = 0;
+        }
         spin_unlock_irq(&s->lock, f);
     }
     if (wake)
@@ -118,7 +139,7 @@ int pty_open_slave(int idx)
         unsigned long f = spin_lock_irq(&s->lock);
         ok = s->allocated;
         if (ok)
-            s->slave_open++;
+            s->slave_refs++;
         spin_unlock_irq(&s->lock, f);
     }
     return ok ? 0 : -1;
@@ -133,12 +154,14 @@ void pty_close_slave(int idx)
     s = &g_ptys[idx];
     {
         unsigned long f = spin_lock_irq(&s->lock);
-        if (s->slave_open > 0)
-            s->slave_open--;
-        if (s->slave_open == 0)
+        if (s->slave_refs > 0)
+            s->slave_refs--;
+        if (s->slave_refs == 0)
         {
             wake = s->wait_master_reader;
             s->wait_master_reader = 0;
+            if (s->master_refs == 0)
+                s->allocated = 0;
         }
         spin_unlock_irq(&s->lock, f);
     }
@@ -192,7 +215,7 @@ long pty_read_master(int idx, void *buf, size_t len, int nonblock)
             spin_unlock_irq(&s->lock, f);
             return (long)n;
         }
-        if (s->slave_open == 0 && !s->allocated)
+        if (s->slave_refs == 0)
         {
             spin_unlock_irq(&s->lock, f);
             return 0; /* EOF: slave gone */
@@ -230,7 +253,7 @@ long pty_read_slave(int idx, void *buf, size_t len, int nonblock)
             spin_unlock_irq(&s->lock, f);
             return (long)n;
         }
-        if (!s->master_open)
+        if (s->master_refs == 0)
         {
             spin_unlock_irq(&s->lock, f);
             return 0; /* EOF: master gone */
@@ -576,8 +599,8 @@ void pty_init(void)
         g_ptys[i].lock.locked = 0;
         slot_reset(&g_ptys[i]);
         g_ptys[i].allocated = 0;
-        g_ptys[i].master_open = 0;
-        g_ptys[i].slave_open = 0;
+        g_ptys[i].master_refs = 0;
+        g_ptys[i].slave_refs = 0;
     }
     pty_register("ptmx", 0);
     for (int i = 0; i < PTY_MAX_SLOTS; i++)

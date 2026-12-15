@@ -17,7 +17,8 @@
 
 void pty_init(void);
 
-/* Slot lifecycle (called from sys_open/sys_close). */
+/* Slot lifecycle (called from sys_open/sys_close/fork fd inheritance). */
+void pty_ref(int idx, int is_master);
 int pty_alloc_master(void);
 void pty_close_master(int idx);
 int pty_open_slave(int idx);
