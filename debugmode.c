@@ -10,6 +10,9 @@ static int g_hungtask_timeout_sec = 120;
 static int g_hungtask_panic;
 static int g_oom_enabled = 1;
 static int g_oom_panic;
+static int g_bugcheck_restart = 1;
+static int g_bugcheck_restart_delay_sec = 10;
+static int g_bugcheck_dump = 1;
 
 static int parse_uint(const char *s, int def)
 {
@@ -74,6 +77,9 @@ void kernel_debug_init(const char *cmdline)
     g_hungtask_panic = 0;
     g_oom_enabled = 1;
     g_oom_panic = 0;
+    g_bugcheck_restart = 1;
+    g_bugcheck_restart_delay_sec = 10;
+    g_bugcheck_dump = 1;
     if (!p)
         return;
 
@@ -118,6 +124,13 @@ void kernel_debug_init(const char *cmdline)
                 g_oom_enabled = bool_value(value, 1);
             else if (token_is(tok, "oom.panic", 0, 0))
                 g_oom_panic = bool_value(value, 0);
+            else if (token_is(tok, "bugcheck.restart", 0, 0))
+                g_bugcheck_restart = bool_value(value, 1);
+            else if (token_is(tok, "bugcheck.restart_delay", 0, 0)) {
+                int d = parse_uint(value, 10);
+                g_bugcheck_restart_delay_sec = d > 60 ? 60 : d;
+            } else if (token_is(tok, "bugcheck.dump", 0, 0))
+                g_bugcheck_dump = bool_value(value, 1);
         } else {
             if (token_is(tok, "debug", "debugon", 0))
                 g_debug = 1;
@@ -182,4 +195,19 @@ int kernel_oom_enabled(void)
 int kernel_oom_panic(void)
 {
     return g_oom_panic;
+}
+
+int kernel_bugcheck_restart(void)
+{
+    return g_bugcheck_restart;
+}
+
+int kernel_bugcheck_restart_delay_sec(void)
+{
+    return g_bugcheck_restart_delay_sec;
+}
+
+int kernel_bugcheck_dump(void)
+{
+    return g_bugcheck_dump;
 }

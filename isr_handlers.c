@@ -119,9 +119,16 @@ static void timer_irq_wrapper(void *ctx, void *frame)
     kernel_deliver_signals_user(frame);
     {
         struct thread *cur = sched_current();
-        if (cur && !cpu_preempt_disabled() &&
-            (cur->quantum <= 0 || cpu_current()->need_reschedule))
-            sched_yield();
+        if (cur && !cpu_preempt_disabled()) {
+            if (cur->state == THREAD_BLOCKED)
+                /* sched_tick parked the interrupted thread (CPU quota
+                 * exhaustion): switch away without sched_yield, which
+                 * would resurrect it to READY. Resumes here when the
+                 * sleeper wake makes it READY again. */
+                sched_suspend_preblocked();
+            else if (cur->quantum <= 0 || cpu_current()->need_reschedule)
+                sched_yield();
+        }
     }
 }
 

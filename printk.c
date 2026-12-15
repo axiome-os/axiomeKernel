@@ -335,6 +335,11 @@ void klog_flush(void)
     flush_to_file();
 }
 
+int klog_is_ready(void)
+{
+    return klog_ready;
+}
+
 void klog_ring_snapshot(char *dst, size_t cap, size_t *len_out)
 {
     if (!dst || cap == 0) {

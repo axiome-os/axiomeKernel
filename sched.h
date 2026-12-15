@@ -94,6 +94,17 @@ struct thread {
     uint64_t wd_deadline_ns;
     uint64_t wd_warned_deadline;
 
+    /* CPU/memory quotas (sys_setquota/sys_setmemlimit, self only).
+     * CPU: quota_used_ns charged per tick in sched_tick against
+     * quota_limit_ns per quota_period_ns window; exhaustion blocks
+     * until the window ends (sleeper mechanism). 0 = unlimited.
+     * Memory: mem_limit_frames caps resident user frames (mmap). */
+    uint64_t quota_limit_ns;
+    uint64_t quota_period_ns;
+    uint64_t quota_used_ns;
+    uint64_t quota_window_start_ns;
+    uint64_t mem_limit_frames;
+
     /* Per-process security context (user rank system). */
     uid_t uid;          /* real uid */
     uid_t euid;         /* effective uid */

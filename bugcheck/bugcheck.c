@@ -5,6 +5,8 @@
 #include "string.h"
 #include "arch_mmu.h"
 #include "hal/cshim.h"
+#include "acpi.h"
+#include "debugmode.h"
 
 /* Bugcheck entry point and terminal sequence.
  *
@@ -133,7 +135,38 @@ static void bugcheck_enter(void)
 
     bugcheck_serial_report(&s_ctx);
 
+    /* Crash dump to the axfs2 root before anything user-visible relies
+     * on the screen: best-effort (trylock-guarded inside). The write
+     * path may block on the block-device mutex, which is only safe with
+     * IRQs (and thus the scheduler/timer) live -- re-enable them for
+     * the dump window, then stop the world again. Other CPUs are
+     * already halted; threads on this CPU may run during dump sleeps,
+     * which is harmless: the captured context is static. */
+    bc_format(bugcheck_serial_putc, 0, "bugcheck: writing crash dump...\n");
+    hal_cpu_irq_enable();
+    bugcheck_dump_to_file(&s_ctx);
+    hal_cpu_irq_disable();
+
     bugcheck_render_screen(&s_ctx);
+
+    if (kernel_bugcheck_restart()) {
+        int delay = kernel_bugcheck_restart_delay_sec();
+        bc_format(bugcheck_serial_putc, 0,
+                  "bugcheck: system will restart in %d s\n", delay);
+        uint64_t hz = cpu_current()->tsc_hz ? cpu_current()->tsc_hz
+                                            : 2000000000ULL;
+        for (int sec = delay; sec > 0; sec--) {
+            uint64_t deadline = bc_rdtsc() + hz;
+            while ((int64_t)(bc_rdtsc() - deadline) < 0)
+                hal_cpu_pause();
+            if (sec > 1)
+                bc_format(bugcheck_serial_putc, 0,
+                          "bugcheck: restarting in %d s\n", sec - 1);
+        }
+        bc_format(bugcheck_serial_putc, 0,
+                  "bugcheck: restarting now\n");
+        acpi_reboot(); /* never returns on success paths */
+    }
 
     bc_halt_forever();
 }

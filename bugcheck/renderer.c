@@ -139,7 +139,12 @@ static void render_production(const struct bugcheck_ctx *ctx,
     bc_format(bc_text_putc, 0, "Error code: AX_BUGCHECK_0x%08X\n",
               (unsigned)ctx->code);
     s_text.fg = BC_COL_DIM;
-    bc_format(bc_text_putc, 0, "\nPlease restart your computer.\n");
+    if (kernel_bugcheck_restart())
+        bc_format(bc_text_putc, 0,
+                  "\nThis system will restart automatically.\n"
+                  "Crash diagnostics were saved to the system log.\n");
+    else
+        bc_format(bc_text_putc, 0, "\nPlease restart your computer.\n");
 }
 
 static void render_debug(const struct bugcheck_ctx *ctx, struct bc_surface *s)
@@ -213,7 +218,11 @@ static void render_debug(const struct bugcheck_ctx *ctx, struct bc_surface *s)
     s_text.fg = BC_COL_WHITE;
     bc_format(bc_text_putc, 0, "----------------------------------------\n");
     bc_format(bc_text_putc, 0, "Recovery: Unavailable\n");
-    bc_format(bc_text_putc, 0, "System State: HALTED\n\n");
+    bc_format(bc_text_putc, 0, "System State: HALTED\n");
+    if (kernel_bugcheck_restart())
+        bc_format(bc_text_putc, 0, "Restart: automatic in %d s (dump saved)\n",
+                  kernel_bugcheck_restart_delay_sec());
+    bc_format(bc_text_putc, 0, "\n");
     bc_format(bc_text_putc, 0, "The system cannot safely continue.\n");
 
     if (s_text.overflow) {

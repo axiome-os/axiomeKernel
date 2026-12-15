@@ -106,6 +106,20 @@ static size_t proc_render(struct proc_node *pn, char *buf, size_t cap)
         pmem(buf, &pos, "\nVmRSSKiB:\t");
         pnum(buf, &pos, (long)(mmu_user_frame_count(t->mmu) * 4));
         pmem(buf, &pos, "\n");
+        if (t->quota_period_ns) {
+            pmem(buf, &pos, "CpuQuotaUs:\t");
+            pnum(buf, &pos, (long)(t->quota_limit_ns / 1000));
+            pmem(buf, &pos, "\nCpuQuotaPeriodUs:\t");
+            pnum(buf, &pos, (long)(t->quota_period_ns / 1000));
+            pmem(buf, &pos, "\nCpuQuotaUsedUs:\t");
+            pnum(buf, &pos, (long)(t->quota_used_ns / 1000));
+            pmem(buf, &pos, "\n");
+        }
+        if (t->mem_limit_frames) {
+            pmem(buf, &pos, "MemLimitKiB:\t");
+            pnum(buf, &pos, (long)(t->mem_limit_frames * 4));
+            pmem(buf, &pos, "\n");
+        }
         /* Watchdog/hung-task visibility for blocked threads. */
         if (t->state == 2 /* THREAD_BLOCKED */) {
             uint64_t now = clock_mono_ns();

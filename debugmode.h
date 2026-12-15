@@ -30,4 +30,11 @@ int kernel_hungtask_panic(void);
 int kernel_oom_enabled(void);
 int kernel_oom_panic(void);
 
+/* Bugcheck restart knobs (bugcheck.restart=1 default on,
+ * bugcheck.restart_delay=<s> default 10, bugcheck.dump=1 default on).
+ * With restart on: dump -> screen -> notice delay -> acpi_reboot. */
+int kernel_bugcheck_restart(void);
+int kernel_bugcheck_restart_delay_sec(void);
+int kernel_bugcheck_dump(void);
+
 #endif /* AXIOME_DEBUGMODE_H */

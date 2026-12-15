@@ -186,6 +186,10 @@ int vfs_umount(const char *mountpoint);
 
 /* Resolve a (possibly relative) path into a vnode. Returns NULL if missing. */
 struct vnode *vfs_lookup(const char *path, const char *cwd);
+/* Locked variants for callers already holding vfs_lock (bugcheck dump
+ * acquires via vfs_trylock first, then must not re-block). */
+struct vnode *vfs_lookup_locked(const char *path, const char *cwd);
+int vfs_create_locked(const char *path, int type, const char *cwd);
 
 /* Rewrite a friendly alias (/bin, /home, /dev, /tmp) to its canonical
    PascalCase form in-place. Called from the central path resolvers. */
@@ -252,6 +256,7 @@ int vfs_list(const char *path, const char *cwd, struct vfs_dirent *ents, int max
 void vfs_release(struct vnode *n);
 void vfs_truncate(struct vnode *n);
 void vfs_lock(void);
+int vfs_trylock(void); /* 1 acquired, 0 contended (bugcheck dump path) */
 void vfs_unlock(void);
 
 /* Permission check for the current process against a vnode. Returns 0 if

@@ -80,6 +80,11 @@ void bugcheck_from_exception_ex(struct isr_frame *frame, const char *name,
 
 /* Diagnostics (diagnostics.c / serial.c). */
 void bugcheck_serial_report(const struct bugcheck_ctx *ctx);
+void bugcheck_report_to(const struct bugcheck_ctx *ctx, bc_putc_fn putc,
+                        void *arg);
+/* Crash dump to the axfs2 root (dump.c, PR10). Best-effort: returns
+ * bytes written, or a negative errno-style code if skipped/failed. */
+int bugcheck_dump_to_file(const struct bugcheck_ctx *ctx);
 void bugcheck_serial_putc(void *arg, char c);
 int  bugcheck_active(void);
 const struct bugcheck_ctx *bugcheck_last_ctx(void);

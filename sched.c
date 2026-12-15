@@ -1135,6 +1135,31 @@ void sched_tick(void)
        stay on their own CPU's runqueue, and every online CPU ticks, so
        no cross-CPU scan is needed here. */
     uint64_t now = clock_mono_ns();
+
+    /* CPU quota charging (sys_setquota): charge the interrupted thread
+     * for the time since the last tick on this CPU; on exhaustion park
+     * it until the window ends (the sleeper wake below picks it up).
+     * The timer wrapper's post-tick sched_yield performs the switch. */
+    if (cur && cur->quota_period_ns) {
+        if (cur->quota_window_start_ns == 0 ||
+            now - cur->quota_window_start_ns >= cur->quota_period_ns) {
+            cur->quota_window_start_ns = now;
+            cur->quota_used_ns = 0;
+        }
+        if (cpu->quota_last_ns && now > cpu->quota_last_ns)
+            cur->quota_used_ns += now - cpu->quota_last_ns;
+        cpu->quota_last_ns = now;
+        if (cur->quota_limit_ns &&
+            cur->quota_used_ns >= cur->quota_limit_ns) {
+            cur->blocked_on = "quota";
+            cur->sleep_deadline_ns =
+                cur->quota_window_start_ns + cur->quota_period_ns;
+            cur->quantum = 0; /* post-tick yield switches away now */
+            sched_prepare_block();
+        }
+    } else {
+        cpu->quota_last_ns = now;
+    }
     /* Trylock: if this CPU's interrupted thread holds the rq lock
        (plain-lock sections such as migration), spinning here with IF
        off would self-deadlock. Skipping one tick only delays sleeper

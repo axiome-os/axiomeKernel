@@ -36,6 +36,7 @@
 #include "devfs.h"
 #include "aluminium.h"
 #include "cpu.h"
+#include "arch_mmu.h"
 
 /* SEEK_* whence constants (must match userspace libc/syscall.h). */
 #define SEEK_SET 0
@@ -514,6 +515,11 @@ static uint64_t sys_mmap(uint64_t a1, uint64_t a2, uint64_t a3,
         if (virt < USERSPACE_BASE)
             return (uint64_t)-EFAULT;
         uint64_t npages = ((uint64_t)len + PAGE_SIZE - 1) / PAGE_SIZE;
+        if (t && t->mem_limit_frames) {
+            uint64_t cur = mmu_user_frame_count(t->mmu);
+            if (cur + npages > t->mem_limit_frames)
+                return (uint64_t)-ENOMEM;
+        }
         void *phys = pmm_alloc_frames(npages);
         if (!phys)
             return (uint64_t)-ENOMEM;
@@ -3450,6 +3456,44 @@ static uint64_t sys_watchdog_ping(uint64_t a1, uint64_t a2, uint64_t a3,
     return 0;
 }
 
+/* Resource quotas for the calling thread (PR10). CPU quota blocks the
+ * thread at window end in sched_tick; memory quota is enforced in
+ * sys_mmap against the walked resident set. 0 = unlimited. */
+static uint64_t sys_setquota(uint64_t a1, uint64_t a2, uint64_t a3,
+                             uint64_t a4, uint64_t a5, uint64_t a6)
+{
+    (void)a3; (void)a4; (void)a5; (void)a6;
+    struct thread *t = sched_current();
+    if (!t)
+        return (uint64_t)-EPERM;
+    if (a1 == 0) {
+        t->quota_limit_ns = 0;
+        t->quota_period_ns = 0;
+        t->quota_used_ns = 0;
+        t->quota_window_start_ns = 0;
+        return 0;
+    }
+    uint64_t period_ns = a2 ? a2 * 1000ULL : 1000000000ULL;
+    if (period_ns < 10000000ULL)
+        return (uint64_t)-EINVAL;
+    t->quota_limit_ns = a1 * 1000ULL;
+    t->quota_period_ns = period_ns;
+    t->quota_used_ns = 0;
+    t->quota_window_start_ns = clock_mono_ns();
+    return 0;
+}
+
+static uint64_t sys_setmemlimit(uint64_t a1, uint64_t a2, uint64_t a3,
+                                uint64_t a4, uint64_t a5, uint64_t a6)
+{
+    (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
+    struct thread *t = sched_current();
+    if (!t)
+        return (uint64_t)-EPERM;
+    t->mem_limit_frames = (a1 + 3) / 4; /* KiB -> 4 KiB frames; 0 = none */
+    return 0;
+}
+
 static syscall_fn syscall_table[] = {
     [SYS_PRINT]  = sys_print,
     [SYS_YIELD]  = sys_yield,
@@ -3564,6 +3608,8 @@ static syscall_fn syscall_table[] = {
     [SYS_SETTIME]      = sys_settime,
     [SYS_WATCHDOG_REGISTER] = sys_watchdog_register,
     [SYS_WATCHDOG_PING]     = sys_watchdog_ping,
+    [SYS_SETQUOTA]          = sys_setquota,
+    [SYS_SETMEMLIMIT]       = sys_setmemlimit,
 };
 
 /* ABI guard (issue #33): the table must cover every number defined in the

@@ -29,6 +29,11 @@ void bugcheck_serial_putc(void *arg, char c)
     hal_port_out8(base, (uint8_t)c);
 }
 
+/* Current report sink (serial normally; a memory buffer for dumps).
+ * Single-threaded by construction: bugcheck runs on one stopped CPU. */
+static bc_putc_fn s_putc;
+static void *s_arg;
+
 /* Dump the tail of the kernel log ring between markers. Lockless on
  * purpose: klog_ring_snapshot tolerates a torn tail, which is fine for
  * post-mortem logs and impossible to avoid without the (possibly held)
@@ -38,18 +43,18 @@ static void dump_log_ring(void)
     static char buf[8192];
     size_t len = 0;
     klog_ring_snapshot(buf, sizeof(buf), &len);
-    bc_format(bugcheck_serial_putc, 0, "--- kernel log tail (%lu bytes) ---\n",
+    bc_format(s_putc, s_arg, "--- kernel log tail (%lu bytes) ---\n",
               (unsigned long)len);
     for (size_t i = 0; i < len; i++)
-        bugcheck_serial_putc(0, buf[i]);
+        s_putc(s_arg, buf[i]);
     if (len == 0 || buf[len - 1] != '\n')
-        bugcheck_serial_putc(0, '\n');
-    bc_format(bugcheck_serial_putc, 0, "--- end kernel log tail ---\n");
+        s_putc(s_arg, '\n');
+    bc_format(s_putc, s_arg, "--- end kernel log tail ---\n");
 }
 
-void bugcheck_serial_report(const struct bugcheck_ctx *ctx)
+static void report_impl(const struct bugcheck_ctx *ctx)
 {
-    bc_format(bugcheck_serial_putc, 0,
+    bc_format(s_putc, s_arg,
               "\n"
               "============================================================\n"
               "AXIOME KERNEL BUGCHECK  code=0x%08X\n"
@@ -75,7 +80,7 @@ void bugcheck_serial_report(const struct bugcheck_ctx *ctx)
               (unsigned)ctx->cpu_id, (unsigned)ctx->apic_id,
               (unsigned long)ctx->tsc, ctx->preempt_count, ctx->pid,
               ctx->thread_name);
-    bc_format(bugcheck_serial_putc, 0,
+    bc_format(s_putc, s_arg,
               "RAX=0x%lx RCX=0x%lx RDX=0x%lx RBX=0x%lx\n"
               "RSI=0x%lx RDI=0x%lx RBP=0x%lx\n"
               "R8 =0x%lx R9 =0x%lx R10=0x%lx R11=0x%lx\n"
@@ -89,22 +94,37 @@ void bugcheck_serial_report(const struct bugcheck_ctx *ctx)
               (unsigned long)ctx->r13, (unsigned long)ctx->r14,
               (unsigned long)ctx->r15);
     if (ctx->nr_stack_frames > 0) {
-        bc_format(bugcheck_serial_putc, 0, "Stack trace:\n");
+        bc_format(s_putc, s_arg, "Stack trace:\n");
         for (int i = 0; i < ctx->nr_stack_frames; i++) {
             uint64_t off = 0;
             const char *sym = bugcheck_symbol_at(ctx->stack_frames[i], &off);
             if (sym)
-                bc_format(bugcheck_serial_putc, 0, "  #%d 0x%lx %s+0x%lx\n",
+                bc_format(s_putc, s_arg, "  #%d 0x%lx %s+0x%lx\n",
                           i, (unsigned long)ctx->stack_frames[i], sym,
                           (unsigned long)off);
             else
-                bc_format(bugcheck_serial_putc, 0, "  #%d 0x%lx\n", i,
+                bc_format(s_putc, s_arg, "  #%d 0x%lx\n", i,
                           (unsigned long)ctx->stack_frames[i]);
         }
     }
     dump_log_ring();
-    bc_format(bugcheck_serial_putc, 0,
+    bc_format(s_putc, s_arg,
               "SYSTEM STATE: HALTED (bugcheck 0x%08X)\n"
               "============================================================\n",
               (unsigned)ctx->code);
+}
+
+void bugcheck_serial_report(const struct bugcheck_ctx *ctx)
+{
+    s_putc = bugcheck_serial_putc;
+    s_arg = 0;
+    report_impl(ctx);
+}
+
+void bugcheck_report_to(const struct bugcheck_ctx *ctx, bc_putc_fn putc,
+                        void *arg)
+{
+    s_putc = putc;
+    s_arg = arg;
+    report_impl(ctx);
 }

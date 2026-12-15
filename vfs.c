@@ -42,9 +42,10 @@ static struct vfs_super *g_ramfs_sb;   /* ramfs super (== &g_mounts[0]) */
 static mutex_t s_vfs_mutex = MUTEX_INIT;
 
 void vfs_lock(void) { mutex_lock(&s_vfs_mutex); }
+int vfs_trylock(void) { return mutex_trylock(&s_vfs_mutex); }
 void vfs_unlock(void) { mutex_unlock(&s_vfs_mutex); }
 
-static struct vnode *vfs_lookup_locked(const char *path, const char *cwd);
+struct vnode *vfs_lookup_locked(const char *path, const char *cwd);
 static void vfs_release_locked(struct vnode *n);
 
 /* prefix compare helper (abs starts with prefix of length m) */
@@ -603,6 +604,8 @@ static void vfs_parent_path(const char *abs, char *out)
     out[k] = 0;
 }
 
+static int vfs_check_perms_locked(struct vnode *n, int mask);
+
 /* Common gate for a create/remove/write by the current process:
    - guest may only act under /tmp
    - otherwise needs a write capability AND write permission on `dir`
@@ -616,7 +619,9 @@ static int vfs_gate_write_file(const char *abs, struct vnode *dir)
         return -EPERM;
     if (!(t->caps_eff & (CAP_FILE_WRITE_ANY | CAP_FILE_WRITE_SELF)))
         return -EPERM;
-    if (dir && vfs_check_perms(dir, VFS_MAY_WRITE) != 0)
+    /* All gate callers already hold the VFS mutex: use the locked
+     * variant (the public one re-locks and self-deadlocks). */
+    if (dir && vfs_check_perms_locked(dir, VFS_MAY_WRITE) != 0)
         return -EPERM;
     return 0;
 }
@@ -666,7 +671,7 @@ int vfs_check_perms(struct vnode *n, int mask)
     return r;
 }
 
-static struct vnode *vfs_lookup_locked(const char *path, const char *cwd)
+struct vnode *vfs_lookup_locked(const char *path, const char *cwd)
 {
     char abs[320];
     absolutize(path, cwd, abs);
@@ -1572,12 +1577,11 @@ int vfs_list(const char *path, const char *cwd, struct vfs_dirent *ents, int max
     return r;
 }
 
-int vfs_create(const char *path, int type, const char *cwd)
+int vfs_create_locked(const char *path, int type, const char *cwd)
 {
     char abs[320];
     absolutize(path, cwd, abs);
 
-    vfs_lock();
     /* Permission gate: need write capability + write perm on parent dir. */
     char parent[320];
     vfs_parent_path(abs, parent);
@@ -1585,20 +1589,20 @@ int vfs_create(const char *path, int type, const char *cwd)
     int gate = vfs_gate_write_file(abs, pd);
     vfs_release_locked(pd);
     if (gate != 0)
-    {
-        vfs_unlock();
         return -1;
-    }
 
     struct vfs_super *sb = mount_find(abs);
     if (!sb || !sb->ops->create)
-    {
-        vfs_unlock();
         return -1;
-    }
     const char *rel = abs + vstrlen(sb->mountpoint);
     if (*rel == '/') rel++;
-    int r = sb->ops->create(sb, rel, type);
+    return sb->ops->create(sb, rel, type);
+}
+
+int vfs_create(const char *path, int type, const char *cwd)
+{
+    vfs_lock();
+    int r = vfs_create_locked(path, type, cwd);
     vfs_unlock();
     return r;
 }

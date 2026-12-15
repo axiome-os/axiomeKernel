@@ -29,5 +29,6 @@ void klog_flush(void);
  * caller is in a fatal context where s_printk_lock may be held. A torn
  * tail under concurrent writes is acceptable there. */
 void klog_ring_snapshot(char *dst, size_t cap, size_t *len_out);
+int  klog_is_ready(void); /* root fs mounted + log file open */
 
 #endif
