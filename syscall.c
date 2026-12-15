@@ -1386,6 +1386,32 @@ static uint64_t sys_lstat(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, ui
     return (uint64_t)copy_to_user(ust, &st, sizeof(st));
 }
 
+/* Take an extra reference on an fd's per-open priv state (PTY slot or
+ * axw connection) for dup/dup2 copies. Mirrors thread_ref_fd() in
+ * sched.c, with the axw case gated on the actual axw device node so
+ * regular-file priv words (inode numbers) are never mistaken for
+ * connection indices. */
+static void fd_priv_ref(struct vfs_file *f)
+{
+    uintptr_t pv;
+    if (!f || f->kind != FD_VNODE || !f->priv)
+        return;
+    pv = (uintptr_t)f->priv;
+    if (PTY_PRIV_IS(pv))
+    {
+        pty_ref(PTY_PRIV_INDEX(pv), PTY_PRIV_IS_MASTER(pv));
+        return;
+    }
+    if (f->node && f->node->priv && f->node->sb &&
+        f->node->sb->fs_type == FS_DEV)
+    {
+        struct dev_node *dn = (struct dev_node *)f->node->priv;
+        if (dn->dev && dn->dev->type == DEV_CHAR &&
+            dn->dev->major == 229 && dn->dev->minor == 0)
+            axw_dev_ref_conn((int)pv - 1);
+    }
+}
+
 static uint64_t sys_dup2(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a3; (void)a4; (void)a5;
@@ -1412,8 +1438,13 @@ static uint64_t sys_dup2(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uin
     n->node = o->node;
     n->off = o->off;
     n->flags = o->flags & ~(uint32_t)O_CLOEXEC;   /* dup2/dup clear CLOEXEC */
+    n->priv = o->priv; /* per-open state (PTY slot / axw conn): without
+                          this dup2'd stdio loses device routing entirely */
     if (o->kind == FD_VNODE && o->node)
+    {
         o->node->refcount++;
+        fd_priv_ref(o);
+    }
     else if (o->kind == FD_PIPE && o->node)
     {
         struct pipe *p = (struct pipe *)o->node->priv;
@@ -3140,7 +3171,10 @@ static uint64_t sys_dup(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint
     n->flags = o->flags & ~(uint32_t)O_CLOEXEC;   /* dup2/dup clear CLOEXEC */
     n->priv = o->priv;
     if (o->kind == FD_VNODE && o->node)
+    {
         o->node->refcount++;
+        fd_priv_ref(o);
+    }
     else if (o->kind == FD_PIPE && o->node)
     {
         struct pipe *p = (struct pipe *)o->node->priv;
