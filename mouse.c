@@ -95,9 +95,21 @@ static void mouse_process_packet(void)
 void mouse_irq_handler(void)
 {
     uint8_t status = inb(CMD_PORT);
-    if (status & 0x20)
+    /* Drain every queued byte in this IRQ (bursts from QEMU motion
+       events can queue several packets; one byte per IRQ loses edges
+       and desyncs the stream). Resync: only a byte with valid packet
+       header bits (bit3 set, bits6-7 clear) may start a packet, so a
+       single lost byte misaligns at most one packet instead of
+       freezing the cursor until a coincidental realignment. */
+    int guard = 0;
+    while ((status & 0x20) && guard++ < 16)
     {
         uint8_t data = inb(DATA_PORT);
+        if (mouse_cycle == 0 && ((data & 0x08) == 0 || (data & 0xc0) != 0))
+        {
+            status = inb(CMD_PORT);
+            continue; /* garbage/desync byte: drop, stay at cycle 0 */
+        }
         mouse_packet[mouse_cycle] = data;
         mouse_cycle++;
         if (mouse_cycle >= (mouse_wheel ? 4 : 3))
@@ -105,6 +117,7 @@ void mouse_irq_handler(void)
             mouse_cycle = 0;
             mouse_process_packet();
         }
+        status = inb(CMD_PORT);
     }
 }
 
