@@ -3415,6 +3415,41 @@ static uint64_t sys_settime(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, 
     return 0;
 }
 
+/* Heartbeat watchdog registration (PR9): the calling thread arms a
+ * period; sys_watchdog_ping feeds it. The watchdog thread SIGKILLs
+ * threads whose deadline passes. period_ms==0 disarms. */
+static uint64_t sys_watchdog_register(uint64_t a1, uint64_t a2, uint64_t a3,
+                                      uint64_t a4, uint64_t a5, uint64_t a6)
+{
+    (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
+    struct thread *t = sched_current();
+    if (!t)
+        return (uint64_t)-EPERM;
+    if (a1 == 0) {
+        t->wd_period_ns = 0;
+        t->wd_deadline_ns = 0;
+        t->wd_warned_deadline = 0;
+        return 0;
+    }
+    if (a1 > 3600000ULL * 10ULL)
+        return (uint64_t)-EINVAL;
+    t->wd_period_ns = a1 * 1000000ULL;
+    t->wd_deadline_ns = clock_mono_ns() + t->wd_period_ns;
+    t->wd_warned_deadline = 0;
+    return 0;
+}
+
+static uint64_t sys_watchdog_ping(uint64_t a1, uint64_t a2, uint64_t a3,
+                                  uint64_t a4, uint64_t a5, uint64_t a6)
+{
+    (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
+    struct thread *t = sched_current();
+    if (!t || t->wd_period_ns == 0)
+        return (uint64_t)-EINVAL;
+    t->wd_deadline_ns = clock_mono_ns() + t->wd_period_ns;
+    return 0;
+}
+
 static syscall_fn syscall_table[] = {
     [SYS_PRINT]  = sys_print,
     [SYS_YIELD]  = sys_yield,
@@ -3527,6 +3562,8 @@ static syscall_fn syscall_table[] = {
     [SYS_SETHOSTNAME]  = sys_sethostname,
     [SYS_MOUNTLIST]    = sys_mountlist,
     [SYS_SETTIME]      = sys_settime,
+    [SYS_WATCHDOG_REGISTER] = sys_watchdog_register,
+    [SYS_WATCHDOG_PING]     = sys_watchdog_ping,
 };
 
 /* ABI guard (issue #33): the table must cover every number defined in the

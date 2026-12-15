@@ -225,6 +225,8 @@ static size_t proc_render(struct proc_node *pn, char *buf, size_t cap)
         pnum(buf, &pos, (long)mce_poisoned_count());
         pmem(buf, &pos, "\nmce_uncorrectable:\t");
         pnum(buf, &pos, (long)mce_uncorrectable_count());
+        pmem(buf, &pos, "\nwd_timeouts:\t");
+        pnum(buf, &pos, (long)watchdog_timeouts());
         pmem(buf, &pos, "\n");
     }
     else if (pn->kind == PROC_MEMINFO)

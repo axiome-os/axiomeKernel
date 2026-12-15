@@ -26,6 +26,7 @@ void watchdog_heartbeat(void);
 unsigned long watchdog_stall_warnings(void);
 unsigned long watchdog_hung_warnings(void);
 unsigned long watchdog_oom_kills(void);
+unsigned long watchdog_timeouts(void);
 uint64_t      watchdog_heartbeat_seq(void);
 
 #endif /* AXIOME_WATCHDOG_H */

@@ -3,6 +3,8 @@
 
 #include <stdint.h>
 
+struct thread;
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -20,6 +22,10 @@ uint64_t fb_flush_count(void);
 /* Spawn the dedicated flush thread (after sched_init; flushes stay
    synchronous until it exists). */
 void fb_start_flush_thread(void);
+/* Flush-thread liveness for the watchdog (PR9): current thread or NULL,
+ * and respawn when it has exited (zombie). */
+struct thread *fb_flush_thread(void);
+void fb_restart_flush_thread_if_dead(void);
 int fb_active(void);
 
 void fb_set_color(uint32_t fg, uint32_t bg);

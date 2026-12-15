@@ -11,6 +11,7 @@
 #include "signal.h"
 #include "bugcheck/bugcheck.h"
 #include "lockdebug.h"
+#include "framebuffer.h"
 
 /* Watchdog thread: heartbeat stall, per-CPU tick stall, hung-task scan.
  * Warn-only unless the matching *.panic=1 knob is set -- a false
@@ -22,6 +23,7 @@ static volatile uint64_t s_hb_seq;
 static unsigned long s_stall_warnings;
 static unsigned long s_hung_warnings;
 static unsigned long s_oom_kills;
+static unsigned long s_wd_timeouts;
 
 void watchdog_heartbeat(void)
 {
@@ -41,6 +43,11 @@ unsigned long watchdog_hung_warnings(void)
 unsigned long watchdog_oom_kills(void)
 {
     return s_oom_kills;
+}
+
+unsigned long watchdog_timeouts(void)
+{
+    return s_wd_timeouts;
 }
 
 uint64_t watchdog_heartbeat_seq(void)
@@ -278,6 +285,41 @@ static void oom_scan(void)
     }
 }
 
+/* ---- heartbeat-registered threads (sys_watchdog_*) + fbflush liveness ----
+ * User threads that armed a watchdog period and stopped pinging are
+ * SIGKILLed (init's restart policy then applies as for any crash).
+ * Kernel-thread liveness uses zombie detection: the fbflush thread
+ * legitimately blocks idle for long stretches, so a heartbeat would
+ * false-positive; a zombie flush thread is respawned instead. */
+
+static void wd_scan_cb(struct thread *t, void *arg)
+{
+    uint64_t now = *(uint64_t *)arg;
+    if (t->wd_period_ns == 0 || t->wd_deadline_ns == 0)
+        return;
+    if (now <= t->wd_deadline_ns)
+        return;
+    if (t->wd_warned_deadline == t->wd_deadline_ns)
+        return; /* already acted on this deadline */
+    t->wd_warned_deadline = t->wd_deadline_ns;
+    s_wd_timeouts++;
+    printk("\nWARNING: watchdog: '%s' pid=%d missed heartbeat deadline "
+           "(%lu ms period) -> SIGKILL\n",
+           t->name, t->pid, (unsigned long)(t->wd_period_ns / 1000000ULL));
+    sched_kill_thread(t, SIGKILL);
+}
+
+static void supervision_scan(uint64_t now)
+{
+    sched_foreach(wd_scan_cb, &now);
+
+    struct thread *ft = fb_flush_thread();
+    if (ft && ft->state == THREAD_ZOMBIE) {
+        printk("\nWARNING: watchdog: fbflush thread died; respawning\n");
+        fb_restart_flush_thread_if_dead();
+    }
+}
+
 /* ---- main loop ---- */
 
 static uint64_t s_prev_ticks[AX_MAX_CPUS];
@@ -367,6 +409,7 @@ static void watchdog_main(void *arg)
             }
             lockdebug_check(clock_mono_ns());
             oom_scan();
+            supervision_scan(clock_mono_ns());
         }
     }
 }

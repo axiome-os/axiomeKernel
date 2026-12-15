@@ -87,6 +87,13 @@ struct thread {
     uint64_t blocked_warned_since;
     void *blocked_lock; /* mutex_t* while queued on a mutex (lockdebug) */
 
+    /* Heartbeat watchdog (sys_watchdog_register/ping): period and
+       current deadline in monotonic ns; 0 period = not registered.
+       wd_warned_deadline stamps the deadline already acted on. */
+    uint64_t wd_period_ns;
+    uint64_t wd_deadline_ns;
+    uint64_t wd_warned_deadline;
+
     /* Per-process security context (user rank system). */
     uid_t uid;          /* real uid */
     uid_t euid;         /* effective uid */

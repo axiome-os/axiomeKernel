@@ -447,6 +447,23 @@ static void fb_flush_main(void *arg)
     }
 }
 
+struct thread *fb_flush_thread(void)
+{
+    unsigned long flags = spin_lock_irq(&s_fb_state_lock);
+    struct thread *ft = s_flush_thread;
+    spin_unlock_irq(&s_fb_state_lock, flags);
+    return ft;
+}
+
+void fb_restart_flush_thread_if_dead(void)
+{
+    unsigned long flags = spin_lock_irq(&s_fb_state_lock);
+    if (s_flush_thread && s_flush_thread->state == THREAD_ZOMBIE)
+        s_flush_thread = 0;
+    spin_unlock_irq(&s_fb_state_lock, flags);
+    fb_start_flush_thread();
+}
+
 void fb_start_flush_thread(void)
 {
     if (s_flush_thread)
