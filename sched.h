@@ -12,7 +12,10 @@ struct mmu_root;
 struct cpu;
 
 #define THREAD_QUANTUM 10
-#define THREAD_STACK_SIZE 32768
+/* 128 KiB: AXFS2 core write paths use several 4 KiB block buffers per
+   frame (dir_leaf_insert ~16 KiB, split_leaf ~12 KiB nested inside),
+   and syscalls run on the calling thread's kernel stack. */
+#define THREAD_STACK_SIZE 131072
 #define IPC_MAX 16
 
 enum { THREAD_READY, THREAD_RUNNING, THREAD_BLOCKED, THREAD_ZOMBIE };
@@ -98,7 +101,8 @@ struct thread *sched_spawn_user_in(struct mmu_root *mmu, void *rip, void *user_r
                           uint64_t rflags, const char *name,
                           uint64_t rbx, uint64_t rbp, uint64_t r12,
                           uint64_t r13, uint64_t r14, uint64_t r15,
-                          uint64_t ustack_base, uint64_t ustack_top);
+                          uint64_t ustack_base, uint64_t ustack_top,
+                          int close_cloexec);
 int sched_set_current_image(struct mmu_root *mmu, void *rip, void *user_rsp,
                             uint64_t rflags, const char *name);
 void sched_yield(void);

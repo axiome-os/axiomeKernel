@@ -14,13 +14,41 @@
 /* File-type bits for st_mode (subset of POSIX). */
 #define S_IFREG 0x8000
 #define S_IFDIR 0x4000
+#define S_IFLNK 0xA000
+#define S_IFIFO 0x1000
 
-/* Stat structure returned by fstat (layout must match userspace libc). */
+/* Stat structure returned by fstat/stat/lstat (layout must match userspace
+   libc; Batch 0 expanded the old size/mode/nlink/ino-only layout, which is
+   an intentional ABI break — all userspace is rebuilt from this tree). */
 struct stat {
-    uint64_t st_size;
+    uint64_t st_dev;
+    uint64_t st_ino;
     uint32_t st_mode;
     uint32_t st_nlink;
-    uint32_t st_ino;
+    uint32_t st_uid;
+    uint32_t st_gid;
+    uint64_t st_size;
+    int64_t  st_atime;
+    int64_t  st_mtime;
+    int64_t  st_ctime;
+};
+
+/* Filesystem statistics returned by statfs (must match userspace libc). */
+struct statfs {
+    uint64_t f_bsize;
+    uint64_t f_blocks;
+    uint64_t f_bfree;
+    uint64_t f_bavail;
+    uint64_t f_files;
+    uint64_t f_ffree;
+    uint32_t f_fsid;
+    char     f_fstypename[16];
+};
+
+/* Physical memory totals returned by meminfo (must match userspace libc). */
+struct meminfo {
+    uint64_t total_bytes;
+    uint64_t free_bytes;
 };
 
 /* System identity structure returned by uname (POSIX utsname). */

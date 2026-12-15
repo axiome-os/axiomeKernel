@@ -5,7 +5,8 @@
  * Entered directly from the UEFI bootloader (BOOTX64.EFI) in long mode
  * with paging ON:
  *   RDI = physical address of struct axboot_info
- *   loader page tables live: identity 0-8G + kernel higher-half alias
+ *   loader page tables live: identity 0-top_of_RAM (16 GiB floor, sized
+ *   by axboot from the UEFI memory map) + kernel higher-half alias
  *   interrupts disabled, loader GDT live, loader stack live
  *
  * This stub parks the bootinfo pointer, switches to the bootstrap stack,

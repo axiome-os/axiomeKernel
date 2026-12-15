@@ -37,7 +37,8 @@ C_SRCS := $(wildcard *.c) $(wildcard arch/x86_64/*.c)
 AXFS2_CORE_SRCS := $(REPO_ROOT)/fs/axfs2/core/volume.c \
                     $(REPO_ROOT)/fs/axfs2/core/dir.c \
                     $(REPO_ROOT)/fs/axfs2/core/file.c \
-                    $(REPO_ROOT)/fs/axfs2/core/extent_tree.c
+                    $(REPO_ROOT)/fs/axfs2/core/extent_tree.c \
+                    $(REPO_ROOT)/fs/axfs2/core/transaction.c
 AXFS2_CORE_OBJS := $(patsubst $(REPO_ROOT)/%.c,$(BUILD_DIR)/%.o,$(AXFS2_CORE_SRCS))
 C_SRCS += $(AXFS2_CORE_OBJS)
 # axdrivers-core (registry, matching, lifecycle).

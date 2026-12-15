@@ -835,6 +835,9 @@ static int fat32_try_mount(struct block_dev *bd, uint32_t part_start, const char
     }
     struct vfs_super *sb = vfs_mount(mp, FS_FAT32, &g_fat32_ops, st);
     if (!sb) { kfree(st); return 0; }
+    sb->sb_bsize = st->byts_per_sec ? st->byts_per_sec : 512;
+    sb->sb_blocks = st->total_sectors;
+    /* sb_bfree left 0 (unknown): no free-cluster scan exists yet */
     struct vnode *root = kmalloc(sizeof(struct vnode));
     if (!root) { kfree(st); return 0; }
     memset(root, 0, sizeof(*root));

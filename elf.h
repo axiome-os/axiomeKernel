@@ -140,6 +140,8 @@ int elf_load(struct mmu_root *mmu, const uint8_t *data, size_t size,
 int exec_user_program(const uint8_t *elf, size_t size, const char *name);
 int spawn_process_with_args(const uint8_t *elf, size_t size, const char *name,
                             int argc, char **argv);
+int spawn_process_with_env(const uint8_t *elf, size_t size, const char *name,
+                           int argc, char **argv, int envc, char **envp);
 int fork_process(uint64_t rip, uint64_t rsp, uint64_t rflags,
                   uint64_t rbx, uint64_t rbp, uint64_t r12,
                   uint64_t r13, uint64_t r14, uint64_t r15);

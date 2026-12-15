@@ -99,8 +99,13 @@ extern const uint64_t role_caps[NROLES];
 #define EISDIR   21
 #define EINVAL   22
 #define ENODEV   19
+#define EXDEV    18
+#define ENOSPC   28
 #define ENOTEMPTY 39
 #define ESPIPE   29
+#define EROFS    30
+#define ELOOP    40
+#define EMFILE   24
 #define ENOSYS   38
 
 /* ---- user database (parsed from /etc/passwd) ---- */

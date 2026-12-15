@@ -111,12 +111,29 @@ static void thread_ref_fd(struct vfs_file *f)
     }
 }
 
-static void thread_inherit_vfs(struct thread *t, struct thread *parent)
+static void thread_inherit_vfs(struct thread *t, struct thread *parent,
+                               int close_cloexec)
 {
     if (!parent)
         return;
     for (int i = 0; i < MAX_FD; i++)
     {
+        /* Close-on-exec descriptors (pipe ends) are not inherited by a
+           spawned image; dup2 has already cleared the flag on the wired
+           stdin/stdout slots. Stdio slots are always inherited.
+           fork() children DO inherit them (POSIX: CLOEXEC closes at the
+           subsequent execve, and axterm's fork+dup2+execve flow depends
+           on inheriting its pipe ends across fork). */
+        if (close_cloexec && i >= 3 && parent->fds[i].used &&
+            (parent->fds[i].flags & O_CLOEXEC))
+        {
+            t->fds[i].used = 0;
+            t->fds[i].kind = FD_FREE;
+            t->fds[i].node = 0;
+            t->fds[i].off = 0;
+            t->fds[i].priv = 0;
+            continue;
+        }
         t->fds[i] = parent->fds[i];
         thread_ref_fd(&t->fds[i]);
     }
@@ -743,7 +760,8 @@ struct thread *sched_spawn_user_in(struct mmu_root *mmu, void *rip, void *user_r
                          uint64_t rflags, const char *name,
                          uint64_t rbx, uint64_t rbp, uint64_t r12,
                          uint64_t r13, uint64_t r14, uint64_t r15,
-                         uint64_t ustack_base, uint64_t ustack_top)
+                         uint64_t ustack_base, uint64_t ustack_top,
+                         int close_cloexec)
 {
     struct thread *t = kmalloc(sizeof(struct thread));
     if (!t) return 0;
@@ -806,7 +824,7 @@ struct thread *sched_spawn_user_in(struct mmu_root *mmu, void *rip, void *user_r
         t->name[i] = name[i];
     t->name[i] = 0;
     thread_init_vfs(t);
-    thread_inherit_vfs(t, parent);
+    thread_inherit_vfs(t, parent, close_cloexec);
 
     /* Inherit the full security context from the spawning (parent) thread.
        fork: child == parent context. spawn: child inherits unless a SYSTEM

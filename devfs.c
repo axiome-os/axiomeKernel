@@ -138,6 +138,8 @@ static int dev_list(struct vfs_super *sb, struct vnode *dir,
 static void dev_inode_free(struct vnode *n)
 {
     if (!n) return;
+    if (n->sb && n == n->sb->root)
+        return;   /* keep the cached root inode (sb holds a reference) */
     if (n->priv) kfree(n->priv);
     kfree(n);
 }

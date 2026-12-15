@@ -402,6 +402,25 @@ static long urandom_read(struct device *d, uint64_t off, void *buf, size_t len)
     return (long)len;
 }
 
+static long urandom_write(struct device *d, uint64_t off, const void *buf, size_t len)
+{
+    (void)d; (void)off; (void)buf;
+    return (long)len;   /* discard (Linux accepts writes to /dev/urandom) */
+}
+
+/* null: reads as EOF, writes are discarded. */
+static long null_read(struct device *d, uint64_t off, void *buf, size_t len)
+{
+    (void)d; (void)off; (void)buf; (void)len;
+    return 0;
+}
+
+static long null_write(struct device *d, uint64_t off, const void *buf, size_t len)
+{
+    (void)d; (void)off; (void)buf;
+    return (long)len;
+}
+
 /* ttyS0: the platform serial console through the HAL serial API. */
 static long tty_read(struct device *d, uint64_t off, void *buf, size_t len)
 {
@@ -587,27 +606,37 @@ void driver_init(void)
     nvme_driver_init();
     virtio_net_driver_init();
 
-    /* Static character devices (no PCI dependence). */
-    struct device *z = (struct device *)kmalloc(sizeof(struct device));
-    memset(z, 0, sizeof(*z));
-    dname(z->name, "zero");
-    z->major = 1; z->minor = 3; z->type = DEV_CHAR;
-    z->ops.read = zero_read; z->ops.write = zero_write;
-    device_register(z);
+    /* Static character devices (no PCI dependence). File-scope statics:
+       the old kmalloc'd registrations could silently vanish when the
+       early heap was exhausted during boot probe (observed as
+       /dev/urandom and /dev/zero lookups failing with ENOENT). */
+    static struct device null_dev = {
+        .major = 1, .minor = 3, .type = DEV_CHAR,
+        .ops = { .read = null_read, .write = null_write },
+    };
+    dname(null_dev.name, "null");
+    device_register(&null_dev);
 
-    struct device *t = (struct device *)kmalloc(sizeof(struct device));
-    memset(t, 0, sizeof(*t));
-    dname(t->name, "ttyS0");
-    t->major = 4; t->minor = 0; t->type = DEV_CHAR;
-    t->ops.read = tty_read; t->ops.write = tty_write;
-    device_register(t);
+    static struct device zero_dev = {
+        .major = 1, .minor = 5, .type = DEV_CHAR,
+        .ops = { .read = zero_read, .write = zero_write },
+    };
+    dname(zero_dev.name, "zero");
+    device_register(&zero_dev);
 
-    struct device *u = (struct device *)kmalloc(sizeof(struct device));
-    memset(u, 0, sizeof(*u));
-    dname(u->name, "urandom");
-    u->major = 1; u->minor = 9; u->type = DEV_CHAR;
-    u->ops.read = urandom_read;
-    device_register(u);
+    static struct device tty_dev = {
+        .major = 4, .minor = 0, .type = DEV_CHAR,
+        .ops = { .read = tty_read, .write = tty_write },
+    };
+    dname(tty_dev.name, "ttyS0");
+    device_register(&tty_dev);
+
+    static struct device urandom_dev = {
+        .major = 1, .minor = 9, .type = DEV_CHAR,
+        .ops = { .read = urandom_read, .write = urandom_write },
+    };
+    dname(urandom_dev.name, "urandom");
+    device_register(&urandom_dev);
 
     /* DRM/KMS/GEM core: registers /dev/dri/card0, wraps GOP as KMS device. */
     drm_init();

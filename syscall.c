@@ -16,6 +16,7 @@
 #include "vfs.h"
 #include "fat32.h"
 #include "axiomefs.h"
+#include "axfs2.h"
 #include "socket.h"
 #include "dns.h"
 #include "icmp.h"
@@ -374,6 +375,9 @@ static uint64_t sys_ioctl(uint64_t a1, uint64_t a2, uint64_t a3,
     if (!t || fd < 0 || fd >= MAX_FD || !t->fds[fd].used)
         return (uint64_t)-EBADF;
     struct vfs_file *f = &t->fds[fd];
+    /* TCGETS probe for isatty(3): console input/output are ttys. */
+    if (op == 0x5401 && (f->kind == FD_TTY_IN || f->kind == FD_CONSOLE_OUT))
+        return 0;
     if (f->kind != FD_VNODE || !f->node)
         return (uint64_t)-EINVAL;
     /* Route ioctls on /devices/aluminium0 to the Aluminium dispatcher
@@ -438,6 +442,8 @@ static uint64_t sys_write(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, ui
     return (uint64_t)w;
 }
 
+static char g_hostname[65] = "localhost";
+
 static uint64_t sys_uname(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a2; (void)a3; (void)a4; (void)a5;
@@ -447,7 +453,7 @@ static uint64_t sys_uname(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, ui
 
     struct utsname k;
     strncpy(k.sysname, "axiomeKernel", sizeof(k.sysname));
-    strncpy(k.nodename, "localhost", sizeof(k.nodename));
+    strncpy(k.nodename, g_hostname, sizeof(k.nodename));
     strncpy(k.release, "0.1.0", sizeof(k.release));
 #ifndef GIT_COMMIT
 #define GIT_COMMIT "unknown"
@@ -760,6 +766,53 @@ static int read_exec_file(const char *path, const char *cwd,
     return 0;
 }
 
+/* Collapse "." and ".." textually (mirrors vfs.c absolutize) so the
+   stored cwd stays canonical: `cd ..` must land on the parent path. */
+static void normalize_dots(char *abs, size_t outsz)
+{
+    char tmp[1024];
+    size_t olen = 0;
+    if (outsz > sizeof(tmp))
+        outsz = sizeof(tmp);
+    tmp[olen++] = '/';
+    size_t i = 0;
+    while (abs[i] && i < outsz - 1)
+    {
+        while (abs[i] == '/')
+            i++;
+        if (!abs[i])
+            break;
+        size_t start = i;
+        while (abs[i] && abs[i] != '/')
+            i++;
+        size_t len = i - start;
+        if (len == 1 && abs[start] == '.')
+            continue;
+        if (len == 2 && abs[start] == '.' && abs[start + 1] == '.')
+        {
+            while (olen > 1 && tmp[olen - 1] == '/')
+                olen--;
+            while (olen > 1 && tmp[olen - 1] != '/')
+                olen--;
+            continue;
+        }
+        for (size_t k = 0; k < len && olen < outsz - 1; k++)
+            tmp[olen++] = abs[start + k];
+        if (abs[i] == '/' && olen < outsz - 1)
+            tmp[olen++] = '/';
+    }
+    while (olen > 1 && tmp[olen - 1] == '/')
+        olen--;
+    tmp[olen] = 0;
+    size_t o = 0;
+    while (tmp[o] && o < outsz - 1)
+    {
+        abs[o] = tmp[o];
+        o++;
+    }
+    abs[o] = 0;
+}
+
 static void make_abs(const char *path, const char *cwd, char *out, size_t outsz)
 {
     if (path[0] == '/')
@@ -786,6 +839,7 @@ static void make_abs(const char *path, const char *cwd, char *out, size_t outsz)
     if (len > 1 && out[len - 1] == '/')
         out[len - 1] = 0;
     vfs_apply_aliases(out);
+    normalize_dots(out, outsz);
 }
 
 static uint64_t sys_open(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
@@ -1017,8 +1071,9 @@ static uint64_t sys_unlink(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, u
         return (uint64_t)-EFAULT;
     vfs_ensure_proc();
     struct thread *t = sched_current();
-    /* Check existence and type first */
-    struct vnode *n = vfs_lookup(path, t->cwd);
+    /* Check existence and type first (no-follow: unlink removes the
+       link itself, not its target) */
+    struct vnode *n = vfs_lookup_ex(path, t->cwd, 0);
     if (!n)
         return (uint64_t)-ENOENT;
     if (n->type == VFS_DIR)
@@ -1054,7 +1109,7 @@ static uint64_t sys_rmdir(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, ui
         return (uint64_t)-EFAULT;
     vfs_ensure_proc();
     struct thread *t = sched_current();
-    struct vnode *n = vfs_lookup(path, t->cwd);
+    struct vnode *n = vfs_lookup_ex(path, t->cwd, 0);
     if (!n)
         return (uint64_t)-ENOENT;
     if (n->type != VFS_DIR)
@@ -1170,6 +1225,31 @@ static uint64_t sys_getcwd(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, u
     return (uint64_t)copy_to_user(ubuf, t->cwd, l + 1);
 }
 
+/* Fill the userspace stat layout from a vnode (shared by fstat/stat/lstat). */
+static void fill_stat(struct vnode *n, struct stat *st)
+{
+    memset(st, 0, sizeof(*st));
+    st->st_dev = n->sb ? (uint64_t)(uint32_t)n->sb->fs_type : 0;
+    st->st_ino = n->v_ino ? n->v_ino : (uint64_t)(uint32_t)(uintptr_t)n->priv;
+    uint32_t typebits = S_IFREG;
+    if (n->type == VFS_DIR)
+        typebits = S_IFDIR;
+    else if (n->type == VFS_SYMLINK)
+        typebits = S_IFLNK;
+    else if (n->type == VFS_FIFO)
+        typebits = S_IFIFO;
+    st->st_mode = typebits | (uint32_t)(n->v_mode & 07777);
+    st->st_nlink = n->v_nlink ? n->v_nlink : 1;
+    st->st_uid = (uint32_t)n->v_uid;
+    st->st_gid = (uint32_t)n->v_gid;
+    st->st_size = (uint64_t)n->size;
+    st->st_atime = n->v_atime;
+    st->st_mtime = n->v_mtime;
+    st->st_ctime = n->v_ctime;
+    if (typebits == S_IFLNK)
+        st->st_mode = S_IFLNK | 0777;
+}
+
 static uint64_t sys_fstat(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a3; (void)a4; (void)a5;
@@ -1185,10 +1265,7 @@ static uint64_t sys_fstat(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, ui
     if (f->kind != FD_VNODE || !f->node)
         return (uint64_t)-EBADF;
     struct stat st;
-    st.st_size = (uint64_t)f->node->size;
-    st.st_mode = (f->node->type == VFS_DIR) ? S_IFDIR : S_IFREG;
-    st.st_nlink = 1;
-    st.st_ino = (uint32_t)(uintptr_t)f->node->priv;
+    fill_stat(f->node, &st);
     return (uint64_t)copy_to_user(ust, &st, sizeof(st));
 }
 
@@ -1209,16 +1286,31 @@ static uint64_t sys_stat(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uin
     struct vnode *n = vfs_lookup(path, t->cwd);
     if (!n)
         return (uint64_t)-ENOENT;
-    if (vfs_check_perms(n, VFS_MAY_READ) != 0)
-    {
-        vfs_release(n);
-        return (uint64_t)-EACCES;
-    }
+    /* POSIX stat needs no read permission on the file itself (the old
+       MAY_READ gate made stat(2) fail on mode-000 files). */
     struct stat st;
-    st.st_size = (uint64_t)n->size;
-    st.st_mode = (n->type == VFS_DIR) ? S_IFDIR : S_IFREG;
-    st.st_nlink = 1;
-    st.st_ino = (uint32_t)(uintptr_t)n->priv;
+    fill_stat(n, &st);
+    vfs_release(n);
+    return (uint64_t)copy_to_user(ust, &st, sizeof(st));
+}
+
+/* lstat: like stat but a trailing symlink is described itself. */
+static uint64_t sys_lstat(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
+{
+    (void)a3; (void)a4; (void)a5;
+    char path[1024];
+    if (copy_path(a1, path, sizeof(path)) == 0)
+        return (uint64_t)-EFAULT;
+    struct stat *ust = (struct stat *)a2;
+    if (!ust)
+        return (uint64_t)-EFAULT;
+    vfs_ensure_proc();
+    struct thread *t = sched_current();
+    struct vnode *n = vfs_lookup_ex(path, t ? t->cwd : "/", 0);
+    if (!n)
+        return (uint64_t)-ENOENT;
+    struct stat st;
+    fill_stat(n, &st);
     vfs_release(n);
     return (uint64_t)copy_to_user(ust, &st, sizeof(st));
 }
@@ -1248,7 +1340,7 @@ static uint64_t sys_dup2(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uin
     n->kind = o->kind;
     n->node = o->node;
     n->off = o->off;
-    n->flags = o->flags;
+    n->flags = o->flags & ~(uint32_t)O_CLOEXEC;   /* dup2/dup clear CLOEXEC */
     if (o->kind == FD_VNODE && o->node)
         o->node->refcount++;
     else if (o->kind == FD_PIPE && o->node)
@@ -1304,7 +1396,9 @@ static uint64_t sys_pipe(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uin
     int wfd = fd_alloc(t);
     if (wfd < 0) { t->fds[rfd].used = 0; kfree(p->buf); kfree(p); kfree(r); kfree(w); return (uint64_t)-ENOMEM; }
     t->fds[rfd].kind = FD_PIPE; t->fds[rfd].node = r; t->fds[rfd].off = 0;
+    t->fds[rfd].flags = O_CLOEXEC;
     t->fds[wfd].used = 1; t->fds[wfd].kind = FD_PIPE; t->fds[wfd].node = w; t->fds[wfd].off = 0;
+    t->fds[wfd].flags = O_CLOEXEC;
 
     ufds[0] = rfd;
     ufds[1] = wfd;
@@ -1357,6 +1451,13 @@ static uint64_t sys_mount(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, ui
         int drive = (dev >> 8) & 0xFF;
         int part = dev & 0xFF;
         return (uint64_t)axiomefs_mount_part(bus, drive, part, mp);
+    }
+    if (fstype == FS_AXFS2)
+    {
+        int bus = (dev >> 16) & 0xFF;
+        int drive = (dev >> 8) & 0xFF;
+        int part = dev & 0xFF;
+        return (uint64_t)axfs2_mount_part(bus, drive, part, mp);
     }
     return (uint64_t)-EINVAL;
 }
@@ -1481,6 +1582,10 @@ static uint64_t sys_execve(uint64_t a1, uint64_t a2, uint64_t a3,
     }
     t->ustack_base = stack_base;
     t->ustack_top = stack_base + 256 * PAGE_SIZE;
+    /* Close-on-exec descriptors do not survive into the new image. */
+    for (int fd = 3; fd < MAX_FD; fd++)
+        if (t->fds[fd].used && (t->fds[fd].flags & O_CLOEXEC))
+            sys_close((uint64_t)fd, 0, 0, 0, 0, 0);
     return 0;
 }
 
@@ -1995,6 +2100,20 @@ static uint64_t sys_chmod(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, ui
         return (uint64_t)-EPERM;
     }
     n->v_mode = (uint16_t)((uint64_t)a2 & 07777);
+    n->v_ctime = vfs_now_sec();
+    /* Persist where the fs supports it (AXFS2); ramfs keeps the
+       mode in the vnode. */
+    if (n->sb && n->sb->ops && n->sb->ops->setattr)
+    {
+        vfs_lock();
+        int r = n->sb->ops->setattr(n->sb, n, n->v_mode, -1, -1);
+        vfs_unlock();
+        if (r != 0)
+        {
+            vfs_release(n);
+            return (uint64_t)(size_t)r;
+        }
+    }
     vfs_release(n);
     return 0;
 }
@@ -2017,6 +2136,19 @@ static uint64_t sys_chown(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, ui
     }
     n->v_uid = (uid_t)a2;
     n->v_gid = (gid_t)a3;
+    n->v_ctime = vfs_now_sec();
+    if (n->sb && n->sb->ops && n->sb->ops->setattr)
+    {
+        vfs_lock();
+        int r = n->sb->ops->setattr(n->sb, n, -1,
+                                    (int)n->v_uid, (int)n->v_gid);
+        vfs_unlock();
+        if (r != 0)
+        {
+            vfs_release(n);
+            return (uint64_t)(size_t)r;
+        }
+    }
     vfs_release(n);
     return 0;
 }
@@ -2683,6 +2815,421 @@ static uint64_t sys_set_tls(uint64_t a1, uint64_t a2, uint64_t a3,
     return 0;
 }
 
+/* ---- Batch-0: rename/link/symlink/access/utime/truncate/statfs/dup/spawnve ---- */
+
+static uint64_t sys_rename(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
+{
+    (void)a3; (void)a4; (void)a5;
+    char oldpath[1024], newpath[1024];
+    if (copy_path(a1, oldpath, sizeof(oldpath)) == 0 ||
+        copy_path(a2, newpath, sizeof(newpath)) == 0)
+        return (uint64_t)-EFAULT;
+    vfs_ensure_proc();
+    struct thread *t = sched_current();
+    const char *cwd = t ? t->cwd : "/";
+    int r = vfs_rename(oldpath, newpath, cwd);
+    if (r == 0)
+        return 0;
+    if (r != -EXDEV)
+        return (uint64_t)(size_t)r;
+    /* Cross-filesystem / non-ramfs fallback (regular files only):
+       copy contents chunk-wise, preserve mode/owner, remove source.
+       mv(1) handles directory trees above this. */
+    struct vnode *src = vfs_lookup(oldpath, cwd);
+    if (!src)
+        return (uint64_t)-ENOENT;
+    if (src->type == VFS_DIR)
+    {
+        vfs_release(src);
+        return (uint64_t)-EXDEV;
+    }
+    if (src->type != VFS_FILE)
+    {
+        vfs_release(src);
+        return (uint64_t)-EINVAL;
+    }
+    uint16_t mode = src->v_mode;
+    uid_t uid = src->v_uid;
+    gid_t gid = src->v_gid;
+    struct vnode *dst_old = vfs_lookup(newpath, cwd);
+    if (dst_old)
+    {
+        int isdir = (dst_old->type == VFS_DIR);
+        vfs_release(dst_old);
+        if (isdir)
+        {
+            vfs_release(src);
+            return (uint64_t)-EISDIR;
+        }
+        if (vfs_remove(newpath, cwd) != 0)
+        {
+            vfs_release(src);
+            return (uint64_t)-EACCES;
+        }
+    }
+    if (vfs_create(newpath, VFS_FILE, cwd) != 0)
+    {
+        vfs_release(src);
+        return (uint64_t)-EACCES;
+    }
+    struct vnode *dst = vfs_lookup(newpath, cwd);
+    if (!dst)
+    {
+        vfs_release(src);
+        return (uint64_t)-EIO;
+    }
+    char buf[512];
+    size_t off = 0;
+    int failed = 0;
+    for (;;)
+    {
+        size_t got = vfs_read(src, off, buf, sizeof(buf));
+        if (got == 0)
+            break;
+        long w = vfs_write(dst, off, buf, got);
+        if (w < 0 || (size_t)w != got)
+        {
+            failed = 1;
+            break;
+        }
+        off += got;
+    }
+    dst->v_mode = mode;
+    dst->v_uid = uid;
+    dst->v_gid = gid;
+    dst->v_ctime = vfs_now_sec();
+    vfs_release(dst);
+    vfs_release(src);
+    if (failed)
+    {
+        vfs_remove(newpath, cwd);
+        return (uint64_t)-EIO;
+    }
+    if (vfs_remove(oldpath, cwd) != 0)
+        return (uint64_t)-EACCES;
+    return 0;
+}
+
+static uint64_t sys_link(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
+{
+    (void)a3; (void)a4; (void)a5;
+    char oldpath[1024], newpath[1024];
+    if (copy_path(a1, oldpath, sizeof(oldpath)) == 0 ||
+        copy_path(a2, newpath, sizeof(newpath)) == 0)
+        return (uint64_t)-EFAULT;
+    vfs_ensure_proc();
+    struct thread *t = sched_current();
+    return (uint64_t)(size_t)vfs_link(oldpath, newpath, t ? t->cwd : "/");
+}
+
+static uint64_t sys_symlink(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
+{
+    (void)a3; (void)a4; (void)a5;
+    char target[512], linkpath[1024];
+    if (copy_path(a1, target, sizeof(target)) == 0 ||
+        copy_path(a2, linkpath, sizeof(linkpath)) == 0)
+        return (uint64_t)-EFAULT;
+    vfs_ensure_proc();
+    struct thread *t = sched_current();
+    return (uint64_t)(size_t)vfs_symlink(target, linkpath, t ? t->cwd : "/");
+}
+
+static uint64_t sys_readlink(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
+{
+    (void)a4; (void)a5;
+    char path[1024];
+    if (copy_path(a1, path, sizeof(path)) == 0)
+        return (uint64_t)-EFAULT;
+    size_t bufsz = (size_t)a3;
+    if (bufsz > 512)
+        bufsz = 512;
+    if (bufsz && !user_range_ok(a2, bufsz, 1))
+        return (uint64_t)-EFAULT;
+    char kbuf[512];
+    vfs_ensure_proc();
+    struct thread *t = sched_current();
+    long n = vfs_readlink(path, t ? t->cwd : "/", kbuf, bufsz);
+    if (n < 0)
+        return (uint64_t)(size_t)n;
+    if (copy_to_user((void *)a2, kbuf, (size_t)n) < 0)
+        return (uint64_t)-EFAULT;
+    return (uint64_t)n;
+}
+
+static uint64_t sys_access(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
+{
+    (void)a3; (void)a4; (void)a5;
+    char path[1024];
+    if (copy_path(a1, path, sizeof(path)) == 0)
+        return (uint64_t)-EFAULT;
+    int mode = (int)a2;
+    vfs_ensure_proc();
+    struct thread *t = sched_current();
+    struct vnode *n = vfs_lookup(path, t ? t->cwd : "/");
+    if (!n)
+        return (uint64_t)-ENOENT;
+    int mask = 0;
+    if (mode & 4) mask |= VFS_MAY_READ;
+    if (mode & 2) mask |= VFS_MAY_WRITE;
+    if (mode & 1) mask |= VFS_MAY_EXEC;
+    int denied = (mask != 0 && vfs_check_perms(n, mask) != 0);
+    vfs_release(n);
+    return denied ? (uint64_t)-EACCES : 0;
+}
+
+static uint64_t sys_utime(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
+{
+    (void)a4; (void)a5;
+    char path[1024];
+    if (copy_path(a1, path, sizeof(path)) == 0)
+        return (uint64_t)-EFAULT;
+    vfs_ensure_proc();
+    struct thread *t = sched_current();
+    return (uint64_t)(size_t)vfs_utime(path, t ? t->cwd : "/",
+                                       (int64_t)a2, (int64_t)a3);
+}
+
+static uint64_t sys_truncate(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
+{
+    (void)a3; (void)a4; (void)a5;
+    char path[1024];
+    if (copy_path(a1, path, sizeof(path)) == 0)
+        return (uint64_t)-EFAULT;
+    vfs_ensure_proc();
+    struct thread *t = sched_current();
+    struct vnode *n = vfs_lookup(path, t ? t->cwd : "/");
+    if (!n)
+        return (uint64_t)-ENOENT;
+    if (n->type == VFS_DIR)
+    {
+        vfs_release(n);
+        return (uint64_t)-EISDIR;
+    }
+    if (vfs_check_perms(n, VFS_MAY_WRITE) != 0)
+    {
+        vfs_release(n);
+        return (uint64_t)-EACCES;
+    }
+    int r = vfs_truncate_to(n, a2);
+    vfs_release(n);
+    return (uint64_t)(size_t)r;
+}
+
+static uint64_t sys_statfs(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
+{
+    (void)a3; (void)a4; (void)a5;
+    char path[1024];
+    if (copy_path(a1, path, sizeof(path)) == 0)
+        return (uint64_t)-EFAULT;
+    struct statfs *uout = (struct statfs *)a2;
+    if (!uout)
+        return (uint64_t)-EFAULT;
+    vfs_ensure_proc();
+    struct thread *t = sched_current();
+    struct vfs_statfs info;
+    int r = vfs_statfs(path, t ? t->cwd : "/", &info);
+    if (r != 0)
+        return (uint64_t)(size_t)r;
+    struct statfs out;
+    memset(&out, 0, sizeof(out));
+    out.f_bsize = info.bsize;
+    out.f_blocks = info.blocks;
+    out.f_bfree = info.bfree;
+    out.f_bavail = info.bavail;
+    out.f_files = info.files;
+    out.f_ffree = info.ffree;
+    out.f_fsid = info.fsid;
+    for (size_t i = 0; i < sizeof(out.f_fstypename) - 1 && info.fstypename[i]; i++)
+        out.f_fstypename[i] = info.fstypename[i];
+    return (uint64_t)copy_to_user(uout, &out, sizeof(out));
+}
+
+static uint64_t sys_dup(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
+{
+    (void)a2; (void)a3; (void)a4; (void)a5;
+    int oldfd = (int)a1;
+    vfs_ensure_proc();
+    struct thread *t = sched_current();
+    if (!t || oldfd < 0 || oldfd >= MAX_FD || !t->fds[oldfd].used)
+        return (uint64_t)-EBADF;
+    int newfd = fd_alloc(t);
+    if (newfd < 0)
+        return (uint64_t)-EMFILE;
+    struct vfs_file *o = &t->fds[oldfd];
+    struct vfs_file *n = &t->fds[newfd];
+    n->used = 1;
+    n->kind = o->kind;
+    n->node = o->node;
+    n->off = o->off;
+    n->flags = o->flags & ~(uint32_t)O_CLOEXEC;   /* dup2/dup clear CLOEXEC */
+    n->priv = o->priv;
+    if (o->kind == FD_VNODE && o->node)
+        o->node->refcount++;
+    else if (o->kind == FD_PIPE && o->node)
+    {
+        struct pipe *p = (struct pipe *)o->node->priv;
+        unsigned long pf = spin_lock_irq(&p->lock);
+        if (o->node->type == VFS_PIPE_R) p->nreaders++;
+        else p->nwriters++;
+        spin_unlock_irq(&p->lock, pf);
+        o->node->refcount++;
+    }
+    return (uint64_t)newfd;
+}
+
+/* spawnve: like spawn_cmd but with a real argv vector and envp, so quoted
+   arguments (spaces, empty strings) and exported variables survive. */
+static uint64_t sys_spawnve(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
+{
+    (void)a4; (void)a5;
+    char path[256];
+    if (copy_user_str(a1, path, sizeof(path)) < 0)
+        return (uint64_t)-EFAULT;
+
+    char argv_store[EXEC_MAX_ARGS][EXEC_STR_MAX];
+    char env_store[EXEC_MAX_ENVS][EXEC_STR_MAX];
+    char *kargv[EXEC_MAX_ARGS];
+    char *kenvp[EXEC_MAX_ENVS];
+    int argc = copy_user_vec((char *const *)a2, EXEC_MAX_ARGS, argv_store, kargv);
+    int envc = copy_user_vec((char *const *)a3, EXEC_MAX_ENVS, env_store, kenvp);
+    if (argc < 0 || envc < 0)
+        return (uint64_t)-EFAULT;
+    if (argc == 0)
+    {
+        size_t i = 0;
+        while (path[i] && i < EXEC_STR_MAX - 1)
+        {
+            argv_store[0][i] = path[i];
+            i++;
+        }
+        argv_store[0][i] = 0;
+        kargv[0] = argv_store[0];
+        argc = 1;
+    }
+
+    vfs_ensure_proc();
+    struct thread *t = sched_current();
+    const char *cwd = t ? t->cwd : "/";
+
+    int has_slash = 0;
+    for (size_t i = 0; path[i]; i++)
+        if (path[i] == '/') has_slash = 1;
+
+    if (has_slash)
+    {
+        uint8_t *buf = 0;
+        size_t sz = 0;
+        int rce = read_exec_file(path, cwd, &buf, &sz);
+        if (rce < 0)
+            return (uint64_t)rce;
+        int pid = spawn_process_with_env(buf, sz, path, argc, kargv, envc, kenvp);
+        kfree(buf);
+        return pid >= 0 ? (uint64_t)pid : (uint64_t)-ENOENT;
+    }
+    for (int d = 0; kpath_dirs[d]; d++)
+    {
+        char full[256];
+        size_t dl = strlen(kpath_dirs[d]);
+        size_t nl = strlen(path);
+        if (dl + 1 + nl >= sizeof(full))
+            continue;
+        memcpy(full, kpath_dirs[d], dl);
+        size_t p = dl;
+        if (p > 0 && kpath_dirs[d][dl - 1] != '/')
+            full[p++] = '/';
+        memcpy(full + p, path, nl + 1);
+        uint8_t *buf = 0;
+        size_t sz = 0;
+        if (read_exec_file(full, cwd, &buf, &sz) != 0)
+            continue;
+        int pid = spawn_process_with_env(buf, sz, full, argc, kargv, envc, kenvp);
+        kfree(buf);
+        if (pid >= 0)
+            return (uint64_t)pid;
+    }
+    return (uint64_t)-ENOENT;
+}
+
+static uint64_t sys_uptime(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
+{
+    (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
+    return clock_mono_ns() / 1000000000ULL;
+}
+
+static uint64_t sys_getpwuid(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
+{
+    (void)a4; (void)a5;
+    char *uout = (char *)a2;
+    size_t bufsz = (size_t)a3;
+    if (!uout && bufsz)
+        return (uint64_t)-EFAULT;
+    const struct user_entry *u = security_lookup_uid((uid_t)a1);
+    if (!u)
+        return (uint64_t)-ENOENT;
+    size_t len = 0;
+    while (u->name[len]) len++;
+    size_t n = len < bufsz ? len : bufsz;
+    if (n && copy_to_user(uout, u->name, n) < 0)
+        return (uint64_t)-EFAULT;
+    return 0;
+}
+
+static uint64_t sys_meminfo(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
+{
+    (void)a2; (void)a3; (void)a4; (void)a5;
+    struct meminfo *uout = (struct meminfo *)a1;
+    if (!uout)
+        return (uint64_t)-EFAULT;
+    struct meminfo mi;
+    mi.total_bytes = pmm_total_frames() * PAGE_SIZE;
+    mi.free_bytes = pmm_free_count() * PAGE_SIZE;
+    return (uint64_t)copy_to_user(uout, &mi, sizeof(mi));
+}
+
+static uint64_t sys_sethostname(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
+{
+    (void)a2; (void)a3; (void)a4; (void)a5;
+    uint64_t deny = sys_power_check();
+    if (deny)
+        return deny;
+    char name[65];
+    if (copy_user_str(a1, name, sizeof(name)) < 0)
+        return (uint64_t)-EFAULT;
+    if (name[0] == 0)
+        return (uint64_t)-EINVAL;
+    strncpy(g_hostname, name, sizeof(g_hostname) - 1);
+    g_hostname[sizeof(g_hostname) - 1] = 0;
+    return 0;
+}
+
+static uint64_t sys_mountlist(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
+{
+    (void)a3; (void)a4; (void)a5;
+    struct mount_info *uout = (struct mount_info *)a1;
+    int max = (int)a2;
+    if (!uout || max <= 0)
+        return (uint64_t)-EINVAL;
+    if (max > 16)
+        max = 16;
+    struct mount_info kinfos[16];
+    int n = vfs_mount_list(kinfos, max);
+    if (n < 0)
+        return (uint64_t)(size_t)n;
+    if (copy_to_user(uout, kinfos, (size_t)n * sizeof(struct mount_info)) < 0)
+        return (uint64_t)-EFAULT;
+    return (uint64_t)n;
+}
+
+static uint64_t sys_settime(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
+{
+    (void)a2; (void)a3; (void)a4; (void)a5;
+    uint64_t deny = sys_power_check();
+    if (deny)
+        return deny;
+    clock_set_utc_sec(a1);
+    return 0;
+}
+
 static syscall_fn syscall_table[] = {
     [SYS_PRINT]  = sys_print,
     [SYS_YIELD]  = sys_yield,
@@ -2777,6 +3324,24 @@ static syscall_fn syscall_table[] = {
     [SYS_GETRANDOM]    = sys_getrandom,
     [SYS_SET_TLS]      = sys_set_tls,
     [SYS_SETFG]        = sys_setfg,
+    /* Batch-0: unix utilities */
+    [SYS_RENAME]       = sys_rename,
+    [SYS_LINK]         = sys_link,
+    [SYS_SYMLINK]      = sys_symlink,
+    [SYS_READLINK]     = sys_readlink,
+    [SYS_ACCESS]       = sys_access,
+    [SYS_UTIME]        = sys_utime,
+    [SYS_TRUNCATE]     = sys_truncate,
+    [SYS_STATFS]       = sys_statfs,
+    [SYS_DUP]          = sys_dup,
+    [SYS_LSTAT]        = sys_lstat,
+    [SYS_SPAWNVE]      = sys_spawnve,
+    [SYS_UPTIME]       = sys_uptime,
+    [SYS_GETPWUID]     = sys_getpwuid,
+    [SYS_MEMINFO]      = sys_meminfo,
+    [SYS_SETHOSTNAME]  = sys_sethostname,
+    [SYS_MOUNTLIST]    = sys_mountlist,
+    [SYS_SETTIME]      = sys_settime,
 };
 
 /* ABI guard (issue #33): the table must cover every number defined in the

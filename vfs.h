@@ -19,7 +19,7 @@
  * ---------------------------------------------------------------- */
 
 enum vtype { VFS_FILE = 0, VFS_DIR = 1, VFS_PIPE_R = 2, VFS_PIPE_W = 3,
-              VFS_FIFO = 4 };
+              VFS_FIFO = 4, VFS_SYMLINK = 5 };
 
 #define MAX_NAME 255
 
@@ -45,6 +45,13 @@ struct vnode;
 struct vfs_super;
 struct vfs_dirent;
 
+/* A ramfs directory entry. Entries (not nodes) carry the name so one inode
+   can be hard-linked under several names; node->name keeps the first. */
+struct vfs_dentry {
+    char name[MAX_NAME + 1];
+    struct vnode *node;
+};
+
 /* Filesystem operations: each mounted fs implements these. All paths passed
    to the fs are relative to that fs's root (no leading '/'). */
 struct vfs_fops {
@@ -61,6 +68,23 @@ struct vfs_fops {
     int (*remove)(struct vfs_super *sb, const char *relpath);
     size_t (*write)(struct vfs_super *sb, struct vnode *node, size_t off,
                     const void *buf, size_t len);
+    /* Optional extended namespace/metadata ops (AXFS2 provides;
+       NULL elsewhere). All return 0 or a negative errno, and are
+       called with the VFS mutex held. `relpath`s are relative to
+       the fs root. setattr leaves fields unchanged when passed -1.
+       A truncate op, when present, also backs O_TRUNC/vfs_truncate. */
+    int (*rename)(struct vfs_super *sb, const char *rel_old,
+                  const char *rel_new);
+    int (*link)(struct vfs_super *sb, const char *rel_old,
+                const char *rel_new);
+    int (*symlink)(struct vfs_super *sb, const char *relpath,
+                   const char *target);
+    int (*truncate)(struct vfs_super *sb, struct vnode *node,
+                    uint64_t len);
+    int (*utime)(struct vfs_super *sb, struct vnode *node,
+                 int64_t atime, int64_t mtime);
+    int (*setattr)(struct vfs_super *sb, struct vnode *node,
+                   int mode, int uid, int gid);
     /* Map device memory into a process's address space. */
     long (*mmap)(struct vfs_super *sb, struct vnode *node, uint64_t off,
                  uint64_t virt, size_t len, uint64_t flags);
@@ -81,10 +105,15 @@ struct vnode {
     uid_t v_uid;            /* owner uid */
     gid_t v_gid;            /* owner gid */
     uint16_t v_mode;        /* permission bits (S_IRWXU | S_IRWXG | S_IROTH) */
+    uint32_t v_nlink;       /* hard-link count (ramfs: >1 only via link()) */
+    uint64_t v_ino;         /* inode number (0 = derive from priv/pointer) */
+    int64_t  v_atime;       /* last access, seconds since epoch (UTC) */
+    int64_t  v_mtime;       /* last modification (UTC seconds) */
+    int64_t  v_ctime;       /* last metadata change (UTC seconds) */
     /* --- ramfs-only state (unused by other fs types) --- */
     uint8_t *data;          /* file content (kmalloc'd), NULL for dirs */
     size_t cap;             /* capacity of data */
-    struct vnode **children;
+    struct vfs_dentry *children;  /* ramfs only */
     int nchildren;
     int cap_children;
     struct vnode *parent;
@@ -97,6 +126,10 @@ struct vfs_super {
     struct vfs_fops *ops;
     void *priv;                     /* fs-private (g_root, or fat32 state) */
     struct vnode *root;            /* cached root inode for this fs */
+    /* statfs hints set at mount time (0 = unknown). */
+    uint64_t sb_bsize;
+    uint64_t sb_blocks;
+    uint64_t sb_bfree;
 };
 
 /* Open flags (subset of POSIX). */
@@ -106,6 +139,7 @@ struct vfs_super {
 #define O_CREAT   0x0100
 #define O_TRUNC   0x0200
 #define O_APPEND  0x0400
+#define O_CLOEXEC 0x40000
 
 /* VFS permission-check masks (passed to vfs_check_perms). */
 #define VFS_MAY_READ  4
@@ -130,6 +164,7 @@ struct vfs_file {
 /* Directory entry returned to userspace. */
 #define DT_FILE   0
 #define DT_DIR    1
+#define DT_LNK    2
 struct vfs_dirent {
     uint8_t type;
     char name[MAX_NAME + 1];
@@ -161,6 +196,43 @@ int vfs_create(const char *path, int type, const char *cwd);
 
 /* Remove a node (file or empty dir). 0/-1. */
 int vfs_remove(const char *path, const char *cwd);
+
+/* Lookup with explicit final-component symlink handling: when follow==0 a
+   trailing symlink is returned as itself (lstat/readlink/unlink/logic). */
+struct vnode *vfs_lookup_ex(const char *path, const char *cwd, int follow);
+
+/* Batch-0 namespace ops. Return 0 or a negative errno. */
+int vfs_rename(const char *oldpath, const char *newpath, const char *cwd);
+int vfs_link(const char *oldpath, const char *newpath, const char *cwd);
+int vfs_symlink(const char *target, const char *linkpath, const char *cwd);
+long vfs_readlink(const char *path, const char *cwd, char *buf, size_t bufsz);
+int vfs_utime(const char *path, const char *cwd, int64_t atime, int64_t mtime);
+int vfs_truncate_to(struct vnode *n, uint64_t len);
+
+/* statfs payload (filled by vfs_statfs; converted at the syscall layer). */
+struct vfs_statfs {
+    uint64_t bsize;
+    uint64_t blocks;
+    uint64_t bfree;
+    uint64_t bavail;
+    uint64_t files;
+    uint64_t ffree;
+    uint32_t fsid;
+    char fstypename[16];
+};
+int vfs_statfs(const char *path, const char *cwd, struct vfs_statfs *out);
+
+/* Current wall-clock seconds (UTC) for inode stamps; 0 when the clock has
+   not initialised or the value is implausible. */
+int64_t vfs_now_sec(void);
+
+/* Mount-table snapshot for the SYS_MOUNTLIST syscall (must match the
+   userspace libc struct mount_info layout). */
+struct mount_info {
+    char mountpoint[64];
+    int fs_type;
+};
+int vfs_mount_list(struct mount_info *out, int max);
 
 size_t vfs_read(struct vnode *n, size_t off, void *buf, size_t len);
 /* Returns bytes written, or a negative errno (e.g. -EPERM) on permission /

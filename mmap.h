@@ -3,7 +3,10 @@
 
 #include <stdint.h>
 
-#define MAX_MMAP_ENTRIES 64
+/* Must match AXBOOT_MAX_MMAP in include/axboot.h (the bootloader handoff
+   capacity); a smaller kernel array would silently truncate real-hardware
+   memory maps the bootloader faithfully reported. */
+#define MAX_MMAP_ENTRIES 256
 
 struct mmap_entry {
     uint64_t base;

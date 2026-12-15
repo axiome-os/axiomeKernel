@@ -2,6 +2,7 @@
 #include "mutex.h"
 #include "slab.h"
 #include "sched.h"
+#include "clock.h"
 #include "printk.h"
 #include "string.h"
 #include <stddef.h>
@@ -114,6 +115,7 @@ static struct vfs_super *mount_find(const char *abs)
 struct vfs_alias { const char *alias; const char *canon; };
 static const struct vfs_alias g_vfs_aliases[] = {
     { "/bin",      "/Binaries" },
+    { "/sbin",     "/Binaries" },
     { "/home",     "/Users" },
     { "/dev",      "/Devices" },
     { "/tmp",      "/Temporary" },
@@ -147,13 +149,63 @@ void vfs_apply_aliases(char *abs)
     }
 }
 
+/* Collapse "." and ".." components textually. The kernel's cwd handling
+   is already logical (make_abs stores unresolved paths), and AXFS2's
+   on-disk directories have no "."/".." entries for its lookup to find,
+   so `ls`, `ls ..` and `cd ..` broke in every subdirectory without
+   this. ".." at the root sticks at the root. */
+static void vfs_normalize_dots(char *abs)
+{
+    char tmp[320];
+    size_t olen = 0;
+    tmp[olen++] = '/';
+    size_t i = 0;
+    while (abs[i])
+    {
+        while (abs[i] == '/')
+            i++;
+        if (!abs[i])
+            break;
+        size_t start = i;
+        while (abs[i] && abs[i] != '/')
+            i++;
+        size_t len = i - start;
+        if (len == 1 && abs[start] == '.')
+            continue;
+        if (len == 2 && abs[start] == '.' && abs[start + 1] == '.')
+        {
+            while (olen > 1 && tmp[olen - 1] == '/')
+                olen--;
+            while (olen > 1 && tmp[olen - 1] != '/')
+                olen--;
+            continue;
+        }
+        for (size_t k = 0; k < len && olen < sizeof(tmp) - 1; k++)
+            tmp[olen++] = abs[start + k];
+        if (abs[i] == '/' && olen < sizeof(tmp) - 1)
+            tmp[olen++] = '/';
+    }
+    while (olen > 1 && tmp[olen - 1] == '/')
+        olen--;
+    tmp[olen] = 0;
+    size_t o = 0;
+    while (tmp[o])
+    {
+        abs[o] = tmp[o];
+        o++;
+    }
+    abs[o] = 0;
+}
+
 /* Resolve `path` (relative to `cwd`) to an absolute path in `out`. */
 static void absolutize(const char *path, const char *cwd, char *out)
 {
     if (path[0] == '/')
     {
         vstrncpy(out, path, MAX_NAME);
+        out[MAX_NAME] = 0;   /* vstrncpy does not terminate on truncation */
         vfs_apply_aliases(out);
+        vfs_normalize_dots(out);
         return;
     }
     size_t cl = vstrlen(cwd);
@@ -163,12 +215,23 @@ static void absolutize(const char *path, const char *cwd, char *out)
     for (size_t k = 0; path[k] && i < MAX_NAME; k++) out[i++] = path[k];
     out[i] = 0;
     vfs_apply_aliases(out);
+    vfs_normalize_dots(out);
 }
 
 /* ================================================================ *
  * ramfs implementation
  * ================================================================ */
 static struct vnode *g_root;
+static uint64_t s_next_ino = 1;
+
+/* Wall-clock seconds for inode stamps. Clocks initialise late in boot
+   (after vfs_init), and pre-init mono time can be garbage, so clamp
+   absurd values to 0 ("unknown") instead of stamping nonsense. */
+int64_t vfs_now_sec(void)
+{
+    uint64_t s = clock_wall_utc_sec();
+    return (s > 4102444800ULL) ? 0 : (int64_t)s;
+}
 
 static struct vnode *ramfs_new_node(const char *name, int type)
 {
@@ -182,6 +245,9 @@ static struct vnode *ramfs_new_node(const char *name, int type)
     n->v_uid = 0;
     n->v_gid = 0;
     n->v_mode = (type == VFS_DIR) ? 0755 : 0644;
+    n->v_nlink = 1;
+    n->v_ino = s_next_ino++;
+    n->v_atime = n->v_mtime = n->v_ctime = vfs_now_sec();
     return n;
 }
 
@@ -195,60 +261,127 @@ static void ramfs_set_attrs(struct vnode *n, int type)
     n->v_mode = (type == VFS_DIR) ? 0755 : 0644;
 }
 
-static void ramfs_add_child(struct vnode *parent, struct vnode *child)
+static void ramfs_add_entry(struct vnode *parent, const char *name,
+                            struct vnode *child)
 {
     if (parent->nchildren >= parent->cap_children)
     {
         int ncap = parent->cap_children ? parent->cap_children * 2 : 4;
-        struct vnode **nc = kmalloc(sizeof(struct vnode *) * ncap);
+        struct vfs_dentry *nc = kmalloc(sizeof(struct vfs_dentry) * ncap);
         if (!nc) return;
         for (int i = 0; i < parent->nchildren; i++) nc[i] = parent->children[i];
         if (parent->children) kfree(parent->children);
         parent->children = nc;
         parent->cap_children = ncap;
     }
-    child->parent = parent;
-    parent->children[parent->nchildren++] = child;
+    struct vfs_dentry *e = &parent->children[parent->nchildren++];
+    vstrncpy(e->name, name, MAX_NAME);
+    e->node = child;
+    if (!child->parent)
+        child->parent = parent;   /* hard links keep the first parent */
+}
+
+static struct vfs_dentry *ramfs_find_entry(struct vnode *dir, const char *name)
+{
+    for (int i = 0; i < dir->nchildren; i++)
+        if (vstrcmp(dir->children[i].name, name) == 0)
+            return &dir->children[i];
+    return 0;
 }
 
 static struct vnode *ramfs_find_child(struct vnode *dir, const char *name)
 {
-    for (int i = 0; i < dir->nchildren; i++)
-        if (vstrcmp(dir->children[i]->name, name) == 0)
-            return dir->children[i];
-    return 0;
+    struct vfs_dentry *e = ramfs_find_entry(dir, name);
+    return e ? e->node : 0;
 }
 
-/* Walk `relpath` from `start` (resolving . and ..). Returns node or 0. */
+/* Walk `relpath` from `start` (resolving . and ..). Symlinks are followed
+   at every component: a relative target restarts the walk from the
+   containing directory with target+rest, an absolute target from `start`
+   (callers always pass the fs root here). Depth-capped to break loops.
+   Returns node or 0. */
 static struct vnode *ramfs_walk(struct vnode *start, const char *relpath)
 {
-    struct vnode *cur = start;
-    const char *p = relpath;
-    if (p[0] == '/') p++;
-    while (*p)
+    char pathbuf[512];
+    char restbuf[512];
+    vstrncpy(pathbuf, relpath, sizeof(pathbuf) - 1);
+    pathbuf[sizeof(pathbuf) - 1] = 0;
+    struct vnode *root = start;
+
+    for (int depth = 0; depth < 16; depth++)
     {
-        while (*p == '/') p++;
-        if (!*p) break;
-        const char *seg = p;
-        while (*p && *p != '/') p++;
-        size_t seglen = (size_t)(p - seg);
-        if (seglen == 1 && seg[0] == '.')
-            continue;
-        if (seglen == 2 && seg[0] == '.' && seg[1] == '.')
+        struct vnode *cur = start;
+        const char *p = pathbuf;
+        if (p[0] == '/') p++;
+        int restarted = 0;
+        while (*p)
         {
-            if (cur->parent) cur = cur->parent;
-            continue;
+            while (*p == '/') p++;
+            if (!*p) break;
+            const char *seg = p;
+            while (*p && *p != '/') p++;
+            size_t seglen = (size_t)(p - seg);
+            if (seglen == 1 && seg[0] == '.')
+                continue;
+            if (seglen == 2 && seg[0] == '.' && seg[1] == '.')
+            {
+                if (cur->parent) cur = cur->parent;
+                continue;
+            }
+            char comp[MAX_NAME + 1];
+            if (seglen > MAX_NAME) seglen = MAX_NAME;
+            vstrncpy(comp, seg, seglen);
+            comp[MAX_NAME] = 0;
+            if (cur->type != VFS_DIR)
+                return 0;
+            struct vnode *next = ramfs_find_child(cur, comp);
+            if (!next) return 0;
+            if (next->type == VFS_SYMLINK)
+            {
+                /* Splice target + remaining path and restart the walk. */
+                size_t tl = next->size;
+                if (tl >= sizeof(restbuf) - 1 || !next->data)
+                    return 0;
+                char target[MAX_NAME + 1];
+                if (tl > MAX_NAME) tl = MAX_NAME;
+                for (size_t i = 0; i < tl; i++) target[i] = (char)next->data[i];
+                target[tl] = 0;
+                /* remainder of the path after this component */
+                const char *rest = *p ? p + 1 : p;
+                vstrncpy(restbuf, rest, sizeof(restbuf) - 1);
+                restbuf[sizeof(restbuf) - 1] = 0;
+                size_t off = 0;
+                int absolute = (target[0] == '/');
+                if (absolute)
+                {
+                    start = root;
+                    while (target[off] && off < sizeof(pathbuf) - 1)
+                    { pathbuf[off] = target[off]; off++; }
+                }
+                else
+                {
+                    start = cur;   /* relative to the containing dir */
+                    while (target[off] && off < sizeof(pathbuf) - 1)
+                    { pathbuf[off] = target[off]; off++; }
+                }
+                if (restbuf[0])
+                {
+                    if (off < sizeof(pathbuf) - 1 && pathbuf[off - 1] != '/')
+                        pathbuf[off++] = '/';
+                    size_t k = 0;
+                    while (restbuf[k] && off < sizeof(pathbuf) - 1)
+                        pathbuf[off++] = restbuf[k++];
+                }
+                pathbuf[off] = 0;
+                restarted = 1;
+                break;
+            }
+            cur = next;
         }
-        char comp[MAX_NAME + 1];
-        if (seglen > MAX_NAME) seglen = MAX_NAME;
-        vstrncpy(comp, seg, seglen);
-        if (cur->type != VFS_DIR)
-            return 0;
-        struct vnode *next = ramfs_find_child(cur, comp);
-        if (!next) return 0;
-        cur = next;
+        if (!restarted)
+            return cur;
     }
-    return cur;
+    return 0;   /* symlink loop */
 }
 
 static struct vnode *ramfs_lookup(struct vfs_super *sb, struct vnode *dir,
@@ -321,8 +454,10 @@ static int ramfs_list(struct vfs_super *sb, struct vnode *dir,
     {
         if (count < max)
         {
-            ents[count].type = (dir->children[i]->type == VFS_DIR) ? DT_DIR : DT_FILE;
-            vstrncpy(ents[count].name, dir->children[i]->name, MAX_NAME);
+            ents[count].type = (dir->children[i].node->type == VFS_DIR) ? DT_DIR
+                                 : (dir->children[i].node->type == VFS_SYMLINK) ? DT_LNK
+                                 : DT_FILE;
+            vstrncpy(ents[count].name, dir->children[i].name, MAX_NAME);
         }
         count++;
     }
@@ -369,7 +504,7 @@ static int ramfs_create(struct vfs_super *sb, const char *relpath, int type)
         p->shared = 1; p->dead = 0;
         n->priv = p;
     }
-    ramfs_add_child(parent, n);
+    ramfs_add_entry(parent, base, n);
     return 0;
 }
 
@@ -390,18 +525,20 @@ static int ramfs_remove(struct vfs_super *sb, const char *relpath)
     }
     struct vnode *parent = ramfs_walk(sb->root, dirpath[0] ? dirpath : "/");
     if (!parent) return -1;
-    struct vnode *n = ramfs_find_child(parent, base);
-    if (!n || n == g_root) return -1;
+    struct vfs_dentry *ent = ramfs_find_entry(parent, base);
+    if (!ent) return -1;
+    struct vnode *n = ent->node;
+    if (n == g_root) return -1;
     if (n->type == VFS_DIR && n->nchildren > 0) return -1; /* not empty */
-    for (int i = 0; i < parent->nchildren; i++)
+    int idx = (int)(ent - parent->children);
+    for (int j = idx; j < parent->nchildren - 1; j++)
+        parent->children[j] = parent->children[j + 1];
+    parent->nchildren--;
+    parent->v_mtime = parent->v_ctime = vfs_now_sec();
+    if (n->v_nlink > 1)
     {
-        if (parent->children[i] == n)
-        {
-            for (int j = i; j < parent->nchildren - 1; j++)
-                parent->children[j] = parent->children[j + 1];
-            parent->nchildren--;
-            break;
-        }
+        n->v_nlink--;          /* other hard links keep the inode alive */
+        return 0;
     }
     if (n->type == VFS_FIFO && n->priv)
     {
@@ -533,18 +670,63 @@ static struct vnode *vfs_lookup_locked(const char *path, const char *cwd)
 {
     char abs[320];
     absolutize(path, cwd, abs);
-    struct vfs_super *sb = mount_find(abs);
-    if (!sb) return 0;
-    const char *rel = abs + vstrlen(sb->mountpoint);
-    if (*rel == '/') rel++;
-    struct vnode *n;
-    if (*rel == 0)
-        n = sb->root;
-    else
-        n = sb->ops->lookup(sb, sb->root, rel);
-    if (n)
+    /* Follow a trailing symlink generically: filesystems whose
+       lookup returns the final symlink node itself (AXFS2) get
+       POSIX follow semantics here; filesystems that follow
+       internally (ramfs) never surface a symlink node, so the
+       loop is a no-op for them. Symlink vnodes must carry the
+       target in ->data/->size. Depth-capped (ELOOP -> NULL). */
+    for (int depth = 0; depth < 40; depth++)
+    {
+        struct vfs_super *sb = mount_find(abs);
+        if (!sb) return 0;
+        const char *rel = abs + vstrlen(sb->mountpoint);
+        if (*rel == '/') rel++;
+        struct vnode *n;
+        if (*rel == 0)
+            n = sb->root;
+        else
+            n = sb->ops->lookup(sb, sb->root, rel);
+        if (!n)
+            return 0;
+        if (n->type == VFS_SYMLINK && n != sb->root && n->data)
+        {
+            char target[MAX_NAME + 1];
+            size_t tl = n->size;
+            if (tl > MAX_NAME) tl = MAX_NAME;
+            for (size_t i = 0; i < tl; i++)
+                target[i] = (char)n->data[i];
+            target[tl] = 0;
+            char joined[512];
+            if (target[0] == '/')
+            {
+                vstrncpy(joined, target, sizeof(joined) - 1);
+            }
+            else
+            {
+                char parent[320];
+                vfs_parent_path(abs, parent);
+                size_t o = 0;
+                while (parent[o] && o < sizeof(joined) - 2)
+                {
+                    joined[o] = parent[o];
+                    o++;
+                }
+                if (o == 0 || joined[o - 1] != '/')
+                    joined[o++] = '/';
+                size_t t = 0;
+                while (target[t] && o < sizeof(joined) - 1)
+                    joined[o++] = target[t++];
+                joined[o] = 0;
+            }
+            vfs_release_locked(n);
+            absolutize(joined, "/", abs);
+            continue;
+        }
         n->refcount++;
-    return n;
+        return n;
+    }
+    return 0;   /* symlink loop */
 }
 
 struct vnode *vfs_lookup(const char *path, const char *cwd)
@@ -553,6 +735,560 @@ struct vnode *vfs_lookup(const char *path, const char *cwd)
     struct vnode *n = vfs_lookup_locked(path, cwd);
     vfs_unlock();
     return n;
+}
+
+/* Split an absolute path into parent path + final component. */
+static void vfs_split_abs(const char *abs, char *parent, char *base)
+{
+    size_t len = vstrlen(abs);
+    const char *slash = 0;
+    for (size_t i = 0; i < len; i++)
+        if (abs[i] == '/') slash = abs + i;
+    if (!slash || slash == abs + len - 1)
+    {
+        vstrncpy(parent, "/", MAX_NAME);
+        vstrncpy(base, slash ? slash + 1 : abs, MAX_NAME);
+        if (len <= 1) base[0] = 0;
+        return;
+    }
+    size_t dl = (size_t)(slash - abs);
+    if (dl > MAX_NAME) dl = MAX_NAME;
+    vstrncpy(parent, abs, dl);
+    parent[dl] = 0;
+    vstrncpy(base, slash + 1, MAX_NAME);
+}
+
+struct vnode *vfs_lookup_ex(const char *path, const char *cwd, int follow)
+{
+    if (follow)
+        return vfs_lookup(path, cwd);
+    /* No-follow: resolve the parent (following intermediate
+       links), then return the final entry itself. Ramfs needs its
+       find_child path (parent pointers for ".."); other filesystems
+       go through their own lookup with the parent as the starting
+       directory, which returns a trailing symlink unfollowed. */
+    char abs[320];
+    absolutize(path, cwd, abs);
+    struct vfs_super *sb = mount_find(abs);
+    if (!sb)
+        return 0;
+    if (sb->fs_type != FS_RAMFS)
+    {
+        if (vstrcmp(abs, sb->mountpoint) == 0)
+            return vfs_lookup(path, cwd);   /* the mount root itself */
+        char parent_path[320];
+        char base[MAX_NAME + 1];
+        vfs_split_abs(abs, parent_path, base);
+        if (base[0] == 0 || vstrcmp(base, ".") == 0 ||
+            vstrcmp(base, "..") == 0)
+            return vfs_lookup(parent_path, "/");
+        struct vnode *parent;
+        int parent_owned = 0;
+        if (vstrcmp(parent_path, sb->mountpoint) == 0)
+            parent = sb->root;              /* do not release the root */
+        else
+        {
+            parent = vfs_lookup(parent_path, "/");
+            parent_owned = 1;
+        }
+        if (!parent || parent->type != VFS_DIR)
+        {
+            if (parent_owned) vfs_release(parent);
+            return 0;
+        }
+        struct vnode *n = sb->ops->lookup(sb, parent, base);
+        if (parent_owned) vfs_release(parent);
+        if (n) n->refcount++;
+        return n;
+    }
+    const char *mp = sb->mountpoint;
+    size_t mpl = vstrlen(mp);
+    if (vstrcmp(abs, mp) == 0)
+        return vfs_lookup(path, cwd);   /* the mount root itself */
+    char parent_path[320];
+    char base[MAX_NAME + 1];
+    vfs_split_abs(abs, parent_path, base);
+    if (base[0] == 0)
+        return vfs_lookup(path, cwd);
+    (void)mpl;
+    vfs_lock();
+    struct vnode *parent = vfs_lookup_locked(parent_path, "/");
+    if (!parent || parent->type != VFS_DIR)
+    {
+        if (parent) vfs_release_locked(parent);
+        vfs_unlock();
+        return 0;
+    }
+    struct vnode *n;
+    if (vstrcmp(base, ".") == 0)
+        n = parent;
+    else if (vstrcmp(base, "..") == 0)
+        n = parent->parent ? parent->parent : parent;
+    else
+    {
+        n = ramfs_find_child(parent, base);
+        if (n) n->refcount++;
+    }
+    vfs_release_locked(parent);
+    vfs_unlock();
+    return n;
+}
+
+/* ---- Batch-0 namespace ops (rename/link/symlink/utime/truncate/statfs) --
+   Implemented for ramfs and for filesystems exposing the extended
+   fops (AXFS2 read-write). Elsewhere rename of regular files falls
+   back to copy+remove in the syscall layer; link/symlink report
+   -EPERM on writable-but-nonsupporting mounts, -EROFS on read-only
+   ones. All return 0 or a negative errno. Locks are never held
+   across function returns that re-enter the VFS. */
+
+/* Drop one hard link to a ramfs inode (vfs_lock held); frees at zero. */
+static void ramfs_unlink_locked(struct vnode *n)
+{
+    if (n->v_nlink == 0)
+        n->v_nlink = 1;
+    if (--n->v_nlink > 0)
+        return;
+    if (n->type == VFS_FIFO && n->priv)
+    {
+        struct pipe *p = (struct pipe *)n->priv;
+        if (p->nreaders == 0 && p->nwriters == 0)
+        {
+            if (p->buf) kfree(p->buf);
+            kfree(p);
+        }
+        else
+            p->dead = 1;
+        n->priv = 0;
+    }
+    if (n->data) kfree(n->data);
+    kfree(n);
+}
+
+/* Detach the entry `name` from `parent` (vfs_lock held). Returns its node
+   or NULL. Does not touch the node's link count. */
+static struct vnode *ramfs_detach_locked(struct vnode *parent, const char *name)
+{
+    struct vfs_dentry *e = ramfs_find_entry(parent, name);
+    if (!e)
+        return 0;
+    struct vnode *n = e->node;
+    int idx = (int)(e - parent->children);
+    for (int j = idx; j < parent->nchildren - 1; j++)
+        parent->children[j] = parent->children[j + 1];
+    parent->nchildren--;
+    return n;
+}
+
+/* Compute relpath under sb for an absolute path + its final component. */
+static const char *vfs_rel_of(struct vfs_super *sb, const char *abs)
+{
+    const char *rel = abs + vstrlen(sb->mountpoint);
+    if (*rel == '/') rel++;
+    return rel;
+}
+
+static void vfs_split_rel(const char *rel, char *dirpath, char *base)
+{
+    const char *slash = 0;
+    for (const char *q = rel; *q; q++)
+        if (*q == '/') slash = q;
+    if (!slash)
+    {
+        dirpath[0] = 0;
+        vstrncpy(base, rel, MAX_NAME);
+    }
+    else
+    {
+        size_t dl = (size_t)(slash - rel);
+        if (dl > MAX_NAME) dl = MAX_NAME;
+        vstrncpy(dirpath, rel, dl);
+        dirpath[dl] = 0;
+        vstrncpy(base, slash + 1, MAX_NAME);
+    }
+}
+
+int vfs_rename(const char *oldpath, const char *newpath, const char *cwd)
+{
+    char abs_old[320], abs_new[320];
+    absolutize(oldpath, cwd, abs_old);
+    absolutize(newpath, cwd, abs_new);
+    if (vstrcmp(abs_old, abs_new) == 0)
+        return 0;
+    struct vfs_super *sb_old = mount_find(abs_old);
+    struct vfs_super *sb_new = mount_find(abs_new);
+    if (!sb_old || !sb_new)
+        return -ENOENT;
+    if (sb_old != sb_new)
+        return -EXDEV;
+    if (sb_old->fs_type != FS_RAMFS &&
+        !(sb_old->ops && sb_old->ops->rename))
+        return -EXDEV;   /* syscall layer falls back to copy for files */
+
+    const char *rel_old = vfs_rel_of(sb_old, abs_old);
+    const char *rel_new = vfs_rel_of(sb_new, abs_new);
+    if (rel_old[0] == 0 || rel_new[0] == 0)
+        return -EPERM;   /* cannot rename a mount root */
+
+    char dir_old[MAX_NAME + 1], base_old[MAX_NAME + 1];
+    char dir_new[MAX_NAME + 1], base_new[MAX_NAME + 1];
+    vfs_split_rel(rel_old, dir_old, base_old);
+    vfs_split_rel(rel_new, dir_new, base_new);
+    if (base_old[0] == 0 || base_new[0] == 0 ||
+        vstrcmp(base_old, ".") == 0 || vstrcmp(base_old, "..") == 0 ||
+        vstrcmp(base_new, ".") == 0 || vstrcmp(base_new, "..") == 0)
+        return -EINVAL;
+    /* a directory cannot be moved into itself */
+    size_t ol = vstrlen(abs_old);
+    if (vstrncmp_prefix(abs_new, abs_old, ol) && abs_new[ol] == '/')
+        return -EINVAL;
+
+    if (sb_old->fs_type != FS_RAMFS)
+    {
+        /* fs-native rename (AXFS2): the fs performs it as one
+           transaction. Parents are permission-gated like ramfs. */
+        char pold[320], pnew[320];
+        vfs_parent_path(abs_old, pold);
+        vfs_parent_path(abs_new, pnew);
+        vfs_lock();
+        struct vnode *po = vfs_lookup_locked(pold, "/");
+        struct vnode *pn = vfs_lookup_locked(pnew, "/");
+        int r;
+        if (!po || !pn || po->type != VFS_DIR || pn->type != VFS_DIR)
+            r = -ENOENT;
+        else if (vfs_gate_write_file(abs_old, po) != 0 ||
+                 vfs_gate_write_file(abs_new, pn) != 0)
+            r = -EPERM;
+        else
+            r = sb_old->ops->rename(sb_old, rel_old, rel_new);
+        if (pn) vfs_release_locked(pn);
+        if (po) vfs_release_locked(po);
+        vfs_unlock();
+        return r;
+    }
+
+    vfs_lock();
+    struct vnode *old_parent =
+        ramfs_walk(sb_old->root, dir_old[0] ? dir_old : "/");
+    struct vnode *new_parent =
+        ramfs_walk(sb_new->root, dir_new[0] ? dir_new : "/");
+    if (!old_parent || old_parent->type != VFS_DIR ||
+        !new_parent || new_parent->type != VFS_DIR)
+    {
+        vfs_unlock();
+        return -ENOENT;
+    }
+    if (vfs_gate_write_file(abs_old, old_parent) != 0 ||
+        vfs_gate_write_file(abs_new, new_parent) != 0)
+    {
+        vfs_unlock();
+        return -EPERM;
+    }
+    struct vnode *node = ramfs_find_child(old_parent, base_old);
+    if (!node || node == sb_old->root)
+    {
+        vfs_unlock();
+        return -ENOENT;
+    }
+    struct vnode *dest = ramfs_find_child(new_parent, base_new);
+    int64_t now = vfs_now_sec();
+    if (dest == node)
+    {
+        /* Renaming onto another hard link of the same inode: the old
+           name simply disappears (link count drops by one). */
+        ramfs_detach_locked(old_parent, base_old);
+        if (node->v_nlink > 1) node->v_nlink--;
+        old_parent->v_mtime = old_parent->v_ctime = now;
+        vfs_unlock();
+        return 0;
+    }
+    if (dest)
+    {
+        if (node->type == VFS_DIR && dest->type != VFS_DIR)
+        {
+            vfs_unlock();
+            return -ENOTDIR;
+        }
+        if (node->type != VFS_DIR && dest->type == VFS_DIR)
+        {
+            vfs_unlock();
+            return -EISDIR;
+        }
+        if (dest->type == VFS_DIR && dest->nchildren > 0)
+        {
+            vfs_unlock();
+            return -ENOTEMPTY;
+        }
+        if (dest == sb_new->root)
+        {
+            vfs_unlock();
+            return -EPERM;
+        }
+        ramfs_detach_locked(new_parent, base_new);
+        ramfs_unlink_locked(dest);
+    }
+    ramfs_detach_locked(old_parent, base_old);
+    ramfs_add_entry(new_parent, base_new, node);
+    node->parent = new_parent;
+    vstrncpy(node->name, base_new, MAX_NAME);
+    node->v_ctime = now;
+    old_parent->v_mtime = old_parent->v_ctime = now;
+    new_parent->v_mtime = new_parent->v_ctime = now;
+    vfs_unlock();
+    return 0;
+}
+
+int vfs_link(const char *oldpath, const char *newpath, const char *cwd)
+{
+    char abs_old[320], abs_new[320];
+    absolutize(oldpath, cwd, abs_old);
+    absolutize(newpath, cwd, abs_new);
+    struct vfs_super *sb_old = mount_find(abs_old);
+    struct vfs_super *sb_new = mount_find(abs_new);
+    if (!sb_old || !sb_new)
+        return -ENOENT;
+    if (sb_old != sb_new)
+        return -EXDEV;
+    if (sb_old->fs_type != FS_RAMFS &&
+        !(sb_old->ops && sb_old->ops->link))
+        return -EPERM;
+    const char *rel_old = vfs_rel_of(sb_old, abs_old);
+    const char *rel_new = vfs_rel_of(sb_new, abs_new);
+    if (rel_old[0] == 0 || rel_new[0] == 0)
+        return -EPERM;
+    char dir_old[MAX_NAME + 1], base_old[MAX_NAME + 1];
+    char dir_new[MAX_NAME + 1], base_new[MAX_NAME + 1];
+    vfs_split_rel(rel_old, dir_old, base_old);
+    vfs_split_rel(rel_new, dir_new, base_new);
+    if (base_new[0] == 0 || vstrcmp(base_new, ".") == 0 ||
+        vstrcmp(base_new, "..") == 0)
+        return -EINVAL;
+
+    if (sb_old->fs_type != FS_RAMFS)
+    {
+        /* fs-native hard link (AXFS2): one transaction in the fs. */
+        char pnew[320];
+        vfs_parent_path(abs_new, pnew);
+        vfs_lock();
+        struct vnode *pn = vfs_lookup_locked(pnew, "/");
+        int r;
+        if (!pn || pn->type != VFS_DIR)
+            r = -ENOENT;
+        else if (vfs_gate_write_file(abs_new, pn) != 0)
+            r = -EPERM;
+        else
+            r = sb_old->ops->link(sb_old, rel_old, rel_new);
+        if (pn) vfs_release_locked(pn);
+        vfs_unlock();
+        return r;
+    }
+
+    vfs_lock();
+    struct vnode *old_parent =
+        ramfs_walk(sb_old->root, dir_old[0] ? dir_old : "/");
+    struct vnode *new_parent =
+        ramfs_walk(sb_new->root, dir_new[0] ? dir_new : "/");
+    if (!old_parent || old_parent->type != VFS_DIR ||
+        !new_parent || new_parent->type != VFS_DIR)
+    {
+        vfs_unlock();
+        return -ENOENT;
+    }
+    struct vnode *node = ramfs_find_child(old_parent, base_old);
+    if (!node)
+    {
+        vfs_unlock();
+        return -ENOENT;
+    }
+    if (node->type == VFS_DIR)
+    {
+        vfs_unlock();
+        return -EPERM;
+    }
+    if (ramfs_find_child(new_parent, base_new))
+    {
+        vfs_unlock();
+        return -EEXIST;
+    }
+    if (vfs_gate_write_file(abs_new, new_parent) != 0)
+    {
+        vfs_unlock();
+        return -EPERM;
+    }
+    ramfs_add_entry(new_parent, base_new, node);
+    node->v_nlink++;
+    int64_t now = vfs_now_sec();
+    node->v_ctime = now;
+    new_parent->v_mtime = new_parent->v_ctime = now;
+    vfs_unlock();
+    return 0;
+}
+
+int vfs_symlink(const char *target, const char *linkpath, const char *cwd)
+{
+    size_t tl = vstrlen(target);
+    if (tl == 0 || tl > MAX_NAME)
+        return -EINVAL;
+    char abs[320];
+    absolutize(linkpath, cwd, abs);
+    struct vfs_super *sb = mount_find(abs);
+    if (!sb)
+        return -ENOENT;
+    if (sb->fs_type != FS_RAMFS)
+    {
+        if (!sb->ops || !sb->ops->symlink)
+            return (sb->ops && sb->ops->create) ? -EPERM : -EROFS;
+        /* fs-native symlink (AXFS2): parent dir is gated like a
+           ramfs create, then the fs creates the link atomically. */
+        const char *rel = vfs_rel_of(sb, abs);
+        if (rel[0] == 0)
+            return -EEXIST;
+        char parent[320];
+        vfs_parent_path(abs, parent);
+        vfs_lock();
+        struct vnode *pd = vfs_lookup_locked(parent, "/");
+        int r;
+        if (!pd || pd->type != VFS_DIR)
+            r = -ENOENT;
+        else if (vfs_gate_write_file(abs, pd) != 0)
+            r = -EPERM;
+        else
+            r = sb->ops->symlink(sb, rel, target);
+        if (pd) vfs_release_locked(pd);
+        vfs_unlock();
+        return r;
+    }
+    if (vfs_create(linkpath, VFS_SYMLINK, cwd) != 0)
+        return -EEXIST;
+    struct vnode *n = vfs_lookup_ex(linkpath, cwd, 0);
+    if (!n)
+        return -EIO;
+    n->data = kmalloc(tl + 1);
+    if (!n->data)
+    {
+        vfs_release(n);
+        return -ENOMEM;
+    }
+    for (size_t i = 0; i < tl; i++) n->data[i] = (uint8_t)target[i];
+    n->data[tl] = 0;
+    n->size = tl;
+    n->cap = tl + 1;
+    n->v_mode = 0777;
+    vfs_release(n);
+    return 0;
+}
+
+long vfs_readlink(const char *path, const char *cwd, char *buf, size_t bufsz)
+{
+    struct vnode *n = vfs_lookup_ex(path, cwd, 0);
+    if (!n)
+        return -ENOENT;
+    if (n->type != VFS_SYMLINK)
+    {
+        vfs_release(n);
+        return -EINVAL;
+    }
+    size_t len = n->size;
+    if (len > bufsz)
+        len = bufsz;
+    size_t i;
+    for (i = 0; i < len; i++)
+        buf[i] = n->data ? (char)n->data[i] : 0;
+    vfs_release(n);
+    return (long)i;
+}
+
+int vfs_utime(const char *path, const char *cwd, int64_t atime, int64_t mtime)
+{
+    struct vnode *n = vfs_lookup(path, cwd);
+    if (!n)
+        return -ENOENT;
+    struct thread *t = sched_current();
+    if (t && t->role != ROLE_SYSTEM && t->euid != n->v_uid)
+    {
+        vfs_release(n);
+        return -EPERM;
+    }
+    vfs_lock();
+    int64_t now = vfs_now_sec();
+    if (atime >= 0) n->v_atime = atime;
+    else if (atime == -1) n->v_atime = now;
+    if (mtime >= 0) n->v_mtime = mtime;
+    else if (mtime == -1) n->v_mtime = now;
+    n->v_ctime = now;
+    /* Persist on filesystems with a utime op (AXFS2); ramfs keeps
+       the times in the vnode only (it is memory-resident). */
+    int r = 0;
+    if (n->sb && n->sb->ops && n->sb->ops->utime)
+        r = n->sb->ops->utime(n->sb, n, n->v_atime, n->v_mtime);
+    vfs_unlock();
+    vfs_release(n);
+    return r;
+}
+
+int vfs_truncate_to(struct vnode *n, uint64_t len)
+{
+    if (!n)
+        return -EINVAL;
+    vfs_lock();
+    if (!n->sb || n->type != VFS_FILE)
+    {
+        vfs_unlock();
+        return -EINVAL;
+    }
+    if (n->sb->fs_type != FS_RAMFS)
+    {
+        /* fs-native truncate (AXFS2): shrink/grow inside one
+           transaction in the fs. */
+        int r = (n->sb->ops && n->sb->ops->truncate)
+                    ? n->sb->ops->truncate(n->sb, n, len)
+                    : -EINVAL;
+        vfs_unlock();
+        return r;
+    }
+    if (len > n->size)
+    {
+        if (ramfs_ensure_cap(n, (size_t)len) != 0)
+        {
+            vfs_unlock();
+            return -ENOMEM;
+        }
+        for (uint64_t i = n->size; i < len; i++) n->data[i] = 0;
+    }
+    n->size = (size_t)len;
+    int64_t now = vfs_now_sec();
+    n->v_mtime = now;
+    n->v_ctime = now;
+    vfs_unlock();
+    return 0;
+}
+
+int vfs_statfs(const char *path, const char *cwd, struct vfs_statfs *out)
+{
+    char abs[320];
+    absolutize(path, cwd, abs);
+    struct vfs_super *sb = mount_find(abs);
+    if (!sb)
+        return -ENOENT;
+    for (size_t i = 0; i < sizeof(*out); i++)
+        ((uint8_t *)out)[i] = 0;
+    out->bsize = sb->sb_bsize ? sb->sb_bsize : 512;
+    out->blocks = sb->sb_blocks;
+    out->bfree = sb->sb_bfree;
+    out->bavail = sb->sb_bfree;
+    out->fsid = (uint32_t)sb->fs_type;
+    const char *tn = "unknown";
+    switch (sb->fs_type)
+    {
+    case FS_RAMFS: tn = "ramfs"; break;
+    case FS_FAT32: tn = "fat32"; break;
+    case FS_AXIOMEFS: tn = "axiomefs"; break;
+    case FS_PROC: tn = "proc"; break;
+    case FS_DEV: tn = "devfs"; break;
+    case FS_AXFS2: tn = "axfs2"; break;
+    }
+    vstrncpy(out->fstypename, tn, sizeof(out->fstypename) - 1);
+    return 0;
 }
 
 size_t vfs_read(struct vnode *n, size_t off, void *buf, size_t len)
@@ -584,6 +1320,12 @@ long vfs_write(struct vnode *n, size_t off, const void *buf, size_t len)
     else
     {
         r = (long)n->sb->ops->write(n->sb, n, off, buf, len);
+        if (r > 0)
+        {
+            int64_t now = vfs_now_sec();
+            n->v_mtime = now;
+            n->v_ctime = now;
+        }
     }
     vfs_unlock();
     return r;
@@ -908,15 +1650,24 @@ void vfs_release(struct vnode *n)
     vfs_unlock();
 }
 
-/* O_TRUNC support for ramfs-style nodes (data/size/cap fields). */
+/* O_TRUNC support: filesystems with a truncate op truncate
+   natively; ramfs-style nodes use the data/size/cap fields. */
 void vfs_truncate(struct vnode *n)
 {
     if (!n) return;
+    if (n->sb && n->sb->ops && n->sb->ops->truncate)
+    {
+        vfs_lock();
+        n->sb->ops->truncate(n->sb, n, 0);
+        vfs_unlock();
+        return;
+    }
     vfs_lock();
     if (n->data) kfree(n->data);
     n->data = 0;
     n->size = 0;
     n->cap = 0;
+    n->v_mtime = n->v_ctime = vfs_now_sec();
     vfs_unlock();
 }
 
@@ -945,7 +1696,18 @@ static void ramfs_destroy(struct vnode *n)
 {
     if (!n) return;
     for (int i = 0; i < n->nchildren; i++)
-        ramfs_destroy(n->children[i]);
+    {
+        struct vnode *c = n->children[i].node;
+        if (c->type == VFS_DIR)
+            ramfs_destroy(c);
+        else if (c->v_nlink > 1)
+            c->v_nlink--;   /* remaining hard links die with the other dir */
+        else
+        {
+            if (c->data) kfree(c->data);
+            kfree(c);
+        }
+    }
     if (n->children) kfree(n->children);
     if (n->data) kfree(n->data);
     kfree(n);
@@ -996,6 +1758,25 @@ int vfs_umount(const char *mountpoint)
     int r = vfs_umount_locked(mountpoint);
     vfs_unlock();
     return r;
+}
+
+int vfs_mount_list(struct mount_info *out, int max)
+{
+    vfs_lock();
+    int n = g_nmounts < max ? g_nmounts : max;
+    for (int i = 0; i < n; i++)
+    {
+        size_t k = 0;
+        while (g_mounts[i].mountpoint[k] && k < sizeof(out[i].mountpoint) - 1)
+        {
+            out[i].mountpoint[k] = g_mounts[i].mountpoint[k];
+            k++;
+        }
+        out[i].mountpoint[k] = 0;
+        out[i].fs_type = g_mounts[i].fs_type;
+    }
+    vfs_unlock();
+    return n;
 }
 
 struct vnode *vfs_root(void)

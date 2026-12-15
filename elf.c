@@ -594,7 +594,7 @@ int exec_user_program(const uint8_t *elf, size_t size, const char *name)
             name, entry, stack_top);
     struct thread *t = sched_spawn_user_in(mmu, (void *)entry, (void *)stack_top,
                                            0x202, name, 0, 0, 0, 0, 0, 0,
-                                           stack_base, stack_base + 256 * PAGE_SIZE);
+                                           stack_base, stack_base + 256 * PAGE_SIZE, 1);
     if (t)
         sched_mark_init(t);
     return 0;
@@ -603,11 +603,17 @@ int exec_user_program(const uint8_t *elf, size_t size, const char *name)
 int spawn_process_with_args(const uint8_t *elf, size_t size, const char *name,
                             int argc, char **argv)
 {
+    return spawn_process_with_env(elf, size, name, argc, argv, 0, 0);
+}
+
+int spawn_process_with_env(const uint8_t *elf, size_t size, const char *name,
+                           int argc, char **argv, int envc, char **envp)
+{
     struct mmu_root *mmu = vmm_new_user_root();
     if (!mmu)
         return -1;
     uint64_t entry, stack_top, stack_base;
-    if (elf_load(mmu, elf, size, &entry, &stack_top, &stack_base, argc, argv, 0, 0) < 0)
+    if (elf_load(mmu, elf, size, &entry, &stack_top, &stack_base, argc, argv, envc, envp) < 0)
     {
         printk("SPAWN: elf_load '%s' failed\n", name);
         vmm_free_root(mmu);
@@ -615,7 +621,7 @@ int spawn_process_with_args(const uint8_t *elf, size_t size, const char *name,
     }
     struct thread *t = sched_spawn_user_in(mmu, (void *)entry, (void *)stack_top, 0x202,
                                             name, 0, 0, 0, 0, 0, 0,
-                                            stack_base, stack_base + 256 * PAGE_SIZE);
+                                            stack_base, stack_base + 256 * PAGE_SIZE, 1);
     if (!t)
         printk("SPAWN: sched_spawn_user_in '%s' failed\n", name);
     return t ? (int)t->pid : -1;
@@ -634,7 +640,7 @@ int fork_process(uint64_t rip, uint64_t rsp, uint64_t rflags,
     struct thread *t = sched_spawn_user_in(mmu, (void *)(uintptr_t)rip,
                                             (void *)(uintptr_t)rsp, rflags, cur->name,
                                             rbx, rbp, r12, r13, r14, r15,
-                                            cur->ustack_base, cur->ustack_top);
+                                            cur->ustack_base, cur->ustack_top, 0);
     if (t)
     {
         /* Inherit signal dispositions (pending cleared) and IPC channels. */
