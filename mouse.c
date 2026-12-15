@@ -2,6 +2,7 @@
 #include "printk.h"
 #include "io.h"
 #include "input.h"
+#include "input_abi.h"
 #include "hal/cshim.h"
 #include "spinlock.h"
 
@@ -24,7 +25,8 @@ static struct mouse_event evbuf[MOUSE_EVENT_BUF];
 static volatile int evhead, evtail;
 static spinlock_t evlock = SPINLOCK_INIT;
 static uint8_t mouse_cycle;
-static uint8_t mouse_packet[3];
+static uint8_t mouse_packet[4];
+static int mouse_wheel; /* device reported ID 3 (IntelliMouse): 4-byte packets */
 
 static inline void wait_write(void)
 {
@@ -52,15 +54,17 @@ static uint8_t aux_read(void)
 void mouse_submit_event(int dx, int dy, uint8_t buttons)
 {
     /* Always mirror into the GUI input queue (in addition to the legacy
-       polled buffer) so axwm/axterm see PS/2 and USB mice uniformly. */
-    input_push_mouse(dx, dy, (uint32_t)(buttons & 7));
+       polled buffer) so axwm/axterm see PS/2 and USB mice uniformly.
+       The GUI queue gets the full mask (incl. transient wheel bits);
+       the legacy buffer keeps plain buttons only. */
+    input_push_mouse(dx, dy, (uint32_t)buttons);
     unsigned long flags = spin_lock_irq(&evlock);
     int next = (evhead + 1) % MOUSE_EVENT_BUF;
     if (next != evtail)
     {
         evbuf[evhead].dx = dx;
         evbuf[evhead].dy = dy;
-        evbuf[evhead].buttons = buttons;
+        evbuf[evhead].buttons = buttons & 7;
         evhead = next;
     }
     spin_unlock_irq(&evlock, flags);
@@ -73,8 +77,19 @@ static void mouse_process_packet(void)
     /* PS/2 motion bytes are Cartesian (+up), the screen is not: negate Y so
        the queue carries screen-oriented deltas (+right, +down). Verified
        against QEMU's PS/2 emulation (monitor mouse_move 0 25 -> dy=+25). */
+    uint8_t btn = mouse_packet[0] & 7;
+    if (mouse_wheel)
+    {
+        int wheel = mouse_packet[3] & 0x0F;
+        if (wheel & 8)
+            wheel -= 16;
+        if (wheel > 0)
+            btn |= AXINPUT_BTN_WHEEL_UP;
+        else if (wheel < 0)
+            btn |= AXINPUT_BTN_WHEEL_DOWN;
+    }
     mouse_submit_event((int)(int8_t)mouse_packet[1],
-                       -(int)(int8_t)mouse_packet[2], mouse_packet[0] & 7);
+                       -(int)(int8_t)mouse_packet[2], btn);
 }
 
 void mouse_irq_handler(void)
@@ -85,7 +100,7 @@ void mouse_irq_handler(void)
         uint8_t data = inb(DATA_PORT);
         mouse_packet[mouse_cycle] = data;
         mouse_cycle++;
-        if (mouse_cycle >= 3)
+        if (mouse_cycle >= (mouse_wheel ? 4 : 3))
         {
             mouse_cycle = 0;
             mouse_process_packet();
@@ -101,6 +116,20 @@ void mouse_init(void)
     aux_write(AUX_SET_DEFAULTS);
     aux_read();
 
+    /* IntelliMouse wheel enable: sample-rate 200/100/80 with a get-ID
+       (0xF2) after each; devices with wheel report ID 3 afterwards and
+       switch to 4-byte packets. Fall back to legacy 3-byte basic mouse
+       (mouse_wheel stays 0) on anything else. */
+    aux_write(0xF2); aux_read(); aux_read();
+    aux_write(AUX_SET_SAMPLE); aux_read(); aux_write(200); aux_read();
+    aux_write(0xF2); aux_read(); aux_read();
+    aux_write(AUX_SET_SAMPLE); aux_read(); aux_write(100); aux_read();
+    aux_write(0xF2); aux_read(); aux_read();
+    aux_write(AUX_SET_SAMPLE); aux_read(); aux_write(80); aux_read();
+    aux_write(0xF2); aux_read();
+    if (aux_read() == 3)
+        mouse_wheel = 1;
+
     aux_write(AUX_SET_SAMPLE);
     aux_read();
     aux_write(100);
@@ -115,7 +144,7 @@ void mouse_init(void)
     }
 
     hal_irq_mask(MOUSE_IRQ, 0);
-    printk("Mouse: ready\n");
+    printk("Mouse: ready%s\n", mouse_wheel ? " (wheel)" : "");
 }
 
 int mouse_read_event(struct mouse_event *ev)

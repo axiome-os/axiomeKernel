@@ -33,6 +33,12 @@
 #define AXINPUT_BTN_LEFT   0x01u
 #define AXINPUT_BTN_RIGHT  0x02u
 #define AXINPUT_BTN_MIDDLE 0x04u
+/* Wheel steps (transient, only set on the packet that carried them;
+   bits 3/4 repurposed from PS/2 buttons 4/5, which the GUI queue does
+   not otherwise expose). Positive wheel rotation (away from user)
+   sets WHEEL_UP, toward sets WHEEL_DOWN, one bit per packet. */
+#define AXINPUT_BTN_WHEEL_UP   0x08u
+#define AXINPUT_BTN_WHEEL_DOWN 0x10u
 
 struct axinput_event {
     uint32_t type; /* AXINPUT_TYPE_* */
