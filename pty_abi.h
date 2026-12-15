@@ -7,7 +7,7 @@
 
 #include <stdint.h>
 
-#define PTY_MAJOR 230
+#define PTY_MAJOR 231 /* 227=input0 228=card0 229=axw0 230=aluminium0 */
 #define PTY_MAX_SLOTS 4
 
 /* ioctl numbers (own namespace, routed in sys_ioctl before DRM). */

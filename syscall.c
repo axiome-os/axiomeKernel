@@ -991,7 +991,9 @@ static uint64_t sys_open(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uin
                 t->fds[fd].priv = (void *)(uintptr_t)(ci + 1); /* 1-based */
         }
         else if (dn->dev && dn->dev->type == DEV_CHAR &&
-                 dn->dev->major == PTY_MAJOR)
+                 dn->dev->major == PTY_MAJOR &&
+                 (strncmp(dn->dev->name, "ptmx", 4) == 0 ||
+                  strncmp(dn->dev->name, "pts", 3) == 0))
         {
             /* Pseudoterminal: ptmx (minor 0) claims a slot as master;
                ptsN (minors 1..N) opens that slot's slave end. */
