@@ -101,4 +101,27 @@ void bugcheck_selftest_start(const char *cmdline);
             bugcheck_fatal(AX_BUGCHECK_ASSERT, #cond, "kernel", __func__);  \
     } while (0)
 
+/* Non-fatal warning (warn.c): prints message + stack trace, rate-limited,
+ * returns whether the condition held. Never halts the machine. */
+int  ax_warn_on(int cond, const char *msg);
+unsigned long bugcheck_warn_count(void);
+#define WARN_ON(cond) ax_warn_on((cond), #cond)
+#define WARN_ONCE(cond)                                                     \
+    ({                                                                      \
+        static int s_warned_once;                                           \
+        if ((cond) && !s_warned_once) {                                     \
+            s_warned_once = 1;                                              \
+            ax_warn_on(1, #cond);                                           \
+        }                                                                   \
+        (cond);                                                             \
+    })
+#define WARN(msg) ax_warn_on(1, (msg))
+
+/* symbols.c / stackwalk.c */
+const char *bugcheck_symbol_at(uint64_t pc, uint64_t *offset_out);
+int         bugcheck_addr_in_text(uint64_t addr);
+const char *bugcheck_subsystem_of(const char *symbol);
+int bugcheck_walk_stack(uint64_t rip, uint64_t rbp, uint64_t rsp,
+                        uint64_t *frames_out, int max_frames);
+
 #endif /* AXIOME_BUGCHECK_H */

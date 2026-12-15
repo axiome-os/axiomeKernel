@@ -1,6 +1,7 @@
 #include "bugcheck.h"
 #include "sched.h"
 #include "string.h"
+#include "printk.h"
 
 /* Deliberate-fault trigger for QEMU/manual bugcheck verification:
  *
@@ -13,7 +14,7 @@
  * kernel thread, so div0 exercises the kernel-exception bugcheck path
  * (vector 0, code 0x1000) rather than the user-signal path. */
 
-enum bugtest_mode { BUGTEST_NONE = 0, BUGTEST_PANIC, BUGTEST_DIV0 };
+enum bugtest_mode { BUGTEST_NONE = 0, BUGTEST_PANIC, BUGTEST_DIV0, BUGTEST_WARN };
 
 static enum bugtest_mode parse_mode(const char *cmdline)
 {
@@ -36,6 +37,8 @@ static enum bugtest_mode parse_mode(const char *cmdline)
                 return BUGTEST_PANIC;
             if (vlen == 4 && strncmp(v, "div0", 4) == 0)
                 return BUGTEST_DIV0;
+            if (vlen == 4 && strncmp(v, "warn", 4) == 0)
+                return BUGTEST_WARN;
             return BUGTEST_NONE;
         }
     }
@@ -46,6 +49,10 @@ static void bugtest_main(void *arg)
 {
     enum bugtest_mode mode = (enum bugtest_mode)(uintptr_t)arg;
     sched_sleep_ns(3000000000ULL);
+    if (mode == BUGTEST_WARN) {
+        WARN_ON(1); /* deliberate: prints WARNING + trace, boot continues */
+        sched_exit(0);
+    }
     if (mode == BUGTEST_DIV0) {
         __asm__ volatile("mov $7, %%eax; xor %%ecx, %%ecx; div %%ecx"
                          ::: "rax", "rcx", "rdx");

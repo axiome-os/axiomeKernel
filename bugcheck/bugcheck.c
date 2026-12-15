@@ -126,6 +126,11 @@ static void bugcheck_enter(void)
 
     bc_stop_other_cpus();
 
+    if (!s_ctx.skip_stack_walk)
+        s_ctx.nr_stack_frames =
+            bugcheck_walk_stack(s_ctx.rip, s_ctx.rbp, s_ctx.rsp,
+                                s_ctx.stack_frames, BUGCHECK_MAX_FRAMES);
+
     bugcheck_serial_report(&s_ctx);
 
     bugcheck_render_screen(&s_ctx);
@@ -149,6 +154,12 @@ void bugcheck_fatal(uint32_t code, const char *msg, const char *subsystem,
     bugcheck_copy_text(s_ctx.subsystem, sizeof(s_ctx.subsystem), subsystem);
     bugcheck_copy_text(s_ctx.component, sizeof(s_ctx.component), component);
     bugcheck_capture_common(&s_ctx);
+    if (s_ctx.subsystem[0] == '\0') {
+        const char *sym = bugcheck_symbol_at(s_ctx.rip, 0);
+        if (sym)
+            bugcheck_copy_text(s_ctx.subsystem, sizeof(s_ctx.subsystem),
+                               bugcheck_subsystem_of(sym));
+    }
 
     bugcheck_enter();
 }
@@ -171,6 +182,14 @@ void bugcheck_from_exception(struct isr_frame *frame, const char *name)
     if (s_ctx.vector == 8)
         s_ctx.skip_stack_walk = 1; /* IST stack: registers only */
     bugcheck_capture_common(&s_ctx);
+    {
+        const char *sym = bugcheck_symbol_at(s_ctx.rip, 0);
+        if (sym) {
+            bugcheck_copy_text(s_ctx.subsystem, sizeof(s_ctx.subsystem),
+                               bugcheck_subsystem_of(sym));
+            bugcheck_copy_text(s_ctx.component, sizeof(s_ctx.component), sym);
+        }
+    }
     /* CR2 is only architecturally meaningful for #PF, but capturing the
      * raw register is still the best post-mortem evidence available. */
     s_ctx.fault_addr = s_ctx.cr2;

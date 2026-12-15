@@ -56,7 +56,8 @@ C_SRCS += drm/drm.c drm/kms.c drm/gem.c drm/gop_drm.c drm/axw_dev.c
 # Bugcheck subsystem: terminal failure handling (serial-first, no alloc/locks).
 C_SRCS += bugcheck/bugcheck.c bugcheck/capture.c bugcheck/bc_format.c \
           bugcheck/diagnostics.c bugcheck/serial.c bugcheck/framebuffer.c \
-          bugcheck/renderer.c bugcheck/selftest.c
+          bugcheck/renderer.c bugcheck/selftest.c bugcheck/symbols.c \
+          bugcheck/stackwalk.c bugcheck/warn.c
 $(BUILD_DIR)/drm/drm.o $(BUILD_DIR)/drm/kms.o $(BUILD_DIR)/drm/gem.o $(BUILD_DIR)/drm/gop_drm.o $(BUILD_DIR)/drm/axw_dev.o: CFLAGS += -Idrm
 $(BUILD_DIR)/modules/sata.o $(BUILD_DIR)/modules/nvme.o $(BUILD_DIR)/modules/virtio_net.o: CFLAGS += -DAXIOME_BUILTIN_DRIVER
 CXX_SRCS := $(wildcard hal/*.cpp) $(wildcard arch/x86_64/hal/*.cpp) $(wildcard gfx/*.cpp)
@@ -74,9 +75,23 @@ all: $(BUILD_DIR)/kernel.elf modules
 modules:
 	$(MAKE) -C modules
 
-$(BUILD_DIR)/kernel.elf: $(ASM_OBJS) $(C_OBJS) $(CXX_OBJS)
+# Two-pass link for the bugcheck symbol table: link once, generate
+# kallsyms.c from pass-1 text symbols (tools/mkallsyms.py, .kallsyms sits
+# after .text/.rodata so pass-1 addresses stay valid), then link final.
+$(BUILD_DIR)/kernel.elf: $(ASM_OBJS) $(C_OBJS) $(CXX_OBJS) $(BUILD_DIR)/kallsyms.o
 	@mkdir -p $(@D)
 	$(LD) $(LDFLAGS) -o $@ $^ -z max-page-size=0x1000
+
+$(BUILD_DIR)/kernel-pass1.elf: $(ASM_OBJS) $(C_OBJS) $(CXX_OBJS)
+	@mkdir -p $(@D)
+	$(LD) $(LDFLAGS) -o $@ $^ -z max-page-size=0x1000
+
+$(BUILD_DIR)/kallsyms.c: $(BUILD_DIR)/kernel-pass1.elf $(REPO_ROOT)/tools/mkallsyms.py
+	@mkdir -p $(@D)
+	python3 $(REPO_ROOT)/tools/mkallsyms.py $< > $@
+
+$(BUILD_DIR)/kallsyms.o: $(BUILD_DIR)/kallsyms.c
+	$(CC) $(CFLAGS) -c -o $@ $<
 
 $(BUILD_DIR)/%.o: %.c
 	@mkdir -p $(@D)

@@ -90,9 +90,17 @@ void bugcheck_serial_report(const struct bugcheck_ctx *ctx)
               (unsigned long)ctx->r15);
     if (ctx->nr_stack_frames > 0) {
         bc_format(bugcheck_serial_putc, 0, "Stack trace:\n");
-        for (int i = 0; i < ctx->nr_stack_frames; i++)
-            bc_format(bugcheck_serial_putc, 0, "  #%d 0x%lx\n", i,
-                      (unsigned long)ctx->stack_frames[i]);
+        for (int i = 0; i < ctx->nr_stack_frames; i++) {
+            uint64_t off = 0;
+            const char *sym = bugcheck_symbol_at(ctx->stack_frames[i], &off);
+            if (sym)
+                bc_format(bugcheck_serial_putc, 0, "  #%d 0x%lx %s+0x%lx\n",
+                          i, (unsigned long)ctx->stack_frames[i], sym,
+                          (unsigned long)off);
+            else
+                bc_format(bugcheck_serial_putc, 0, "  #%d 0x%lx\n", i,
+                          (unsigned long)ctx->stack_frames[i]);
+        }
     }
     dump_log_ring();
     bc_format(bugcheck_serial_putc, 0,

@@ -190,6 +190,24 @@ static void render_debug(const struct bugcheck_ctx *ctx, struct bc_surface *s)
     bc_format(bc_text_putc, 0, "Subsystem: %s\n", ctx->subsystem);
     bc_format(bc_text_putc, 0, "Component: %s\n", ctx->component);
 
+    if (ctx->nr_stack_frames > 0) {
+        s_text.fg = BC_COL_HEAD;
+        bc_format(bc_text_putc, 0, "\nSTACK TRACE\n");
+        s_text.fg = BC_COL_WHITE;
+        bc_format(bc_text_putc, 0, "----------------------------------------\n");
+        int shown = ctx->nr_stack_frames < 6 ? ctx->nr_stack_frames : 6;
+        for (int i = 0; i < shown; i++) {
+            uint64_t off = 0;
+            const char *sym = bugcheck_symbol_at(ctx->stack_frames[i], &off);
+            if (sym)
+                bc_format(bc_text_putc, 0, "#%d %s+0x%lx\n", i, sym,
+                          (unsigned long)off);
+            else
+                bc_format(bc_text_putc, 0, "#%d 0x%lx\n", i,
+                          (unsigned long)ctx->stack_frames[i]);
+        }
+    }
+
     s_text.fg = BC_COL_HEAD;
     bc_format(bc_text_putc, 0, "\nSYSTEM STATUS\n");
     s_text.fg = BC_COL_WHITE;

@@ -75,7 +75,7 @@ void bugcheck_capture_frame(struct bugcheck_ctx *ctx, const struct isr_frame *f)
 {
     ctx->rip = f->rip;
     ctx->rsp = f->rsp;
-    ctx->rbp = 0;
+    ctx->rbp = f->rbp;
     ctx->rflags = f->rflags;
     ctx->cs = f->cs;
     ctx->ss = f->ss;
