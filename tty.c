@@ -170,7 +170,15 @@ int tty_read_char_blocked(char *c)
     for (;;)
     {
         if (self->sig_pending & (1ULL << SIGINT))
+        {
+            /* EINTR: unregister before returning, or a later tty wake
+               dereferences this thread after it has exited. */
+            unsigned long flags = spin_lock_irq(&tty_lock);
+            if (tty_wait_read == self)
+                tty_wait_read = 0;
+            spin_unlock_irq(&tty_lock, flags);
             return -EINTR;   /* signal delivered; let the syscall path handle it */
+        }
 
         unsigned long flags = spin_lock_irq(&tty_lock);
         if (tty_ready)

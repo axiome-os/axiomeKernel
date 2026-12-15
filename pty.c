@@ -206,7 +206,16 @@ long pty_read_master(int idx, void *buf, size_t len, int nonblock)
     {
         unsigned long f;
         if (me && (me->sig_pending & ~me->sig_mask))
-            return -4; /* EINTR */
+        {
+            /* EINTR: drop our waiter registration first. Leaving it
+               behind made a later wake dereference this thread after
+               it exited (sched_wake page fault from axterm cleanup). */
+            f = spin_lock_irq(&s->lock);
+            if (s->wait_master_reader == me)
+                s->wait_master_reader = 0;
+            spin_unlock_irq(&s->lock, f);
+            return -4;
+        }
         f = spin_lock_irq(&s->lock);
         if (s->out_count > 0)
         {
@@ -217,6 +226,8 @@ long pty_read_master(int idx, void *buf, size_t len, int nonblock)
         }
         if (s->slave_refs == 0)
         {
+            if (s->wait_master_reader == me)
+                s->wait_master_reader = 0;
             spin_unlock_irq(&s->lock, f);
             return 0; /* EOF: slave gone */
         }
@@ -244,7 +255,14 @@ long pty_read_slave(int idx, void *buf, size_t len, int nonblock)
     {
         unsigned long f;
         if (me && (me->sig_pending & ~me->sig_mask))
-            return -4; /* EINTR */
+        {
+            /* EINTR: drop our waiter registration (see master side). */
+            f = spin_lock_irq(&s->lock);
+            if (s->wait_slave_reader == me)
+                s->wait_slave_reader = 0;
+            spin_unlock_irq(&s->lock, f);
+            return -4;
+        }
         f = spin_lock_irq(&s->lock);
         if (s->in_count > 0)
         {
@@ -255,6 +273,8 @@ long pty_read_slave(int idx, void *buf, size_t len, int nonblock)
         }
         if (s->master_refs == 0)
         {
+            if (s->wait_slave_reader == me)
+                s->wait_slave_reader = 0;
             spin_unlock_irq(&s->lock, f);
             return 0; /* EOF: master gone */
         }
@@ -313,6 +333,13 @@ long pty_write_master(int idx, const void *buf, size_t len)
                 if (!sig_target)
                 {
                     sig_target = s->wait_slave_reader;
+                    s->wait_slave_reader = 0;
+                }
+                else if (s->wait_slave_reader == sig_target)
+                {
+                    /* fg reader woken for the signal: unregister it now
+                       (mirrors tty.c Ctrl-C handling) so no later wake
+                       can dereference it after it EINTRs out and exits. */
                     s->wait_slave_reader = 0;
                 }
                 s->line_len = 0;

@@ -564,10 +564,20 @@ static uint64_t sys_write_pipe(struct vfs_file *f, const char *s, size_t len)
     {
         struct thread *me = sched_current();
         if (me && (me->sig_pending & ~me->sig_mask))
+        {
+            /* EINTR: unregister as pipe writer before returning, or a
+               later drain wakes this thread after it has exited. */
+            unsigned long pf = spin_lock_irq(&p->lock);
+            if (p->wait_writer == me)
+                p->wait_writer = 0;
+            spin_unlock_irq(&p->lock, pf);
             return total ? (uint64_t)total : (uint64_t)-EINTR;
+        }
         unsigned long pf = spin_lock_irq(&p->lock);
         if (p->nreaders == 0)
         {
+            if (p->wait_writer == me)
+                p->wait_writer = 0;
             spin_unlock_irq(&p->lock, pf);
             return total ? (uint64_t)total : (uint64_t)-EPIPE;
         }
@@ -657,7 +667,14 @@ static uint64_t sys_read(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uin
         {
             struct thread *me = sched_current();
             if (me && (me->sig_pending & ~me->sig_mask))
+            {
+                /* EINTR: unregister as pipe reader before returning. */
+                unsigned long pf = spin_lock_irq(&p->lock);
+                if (p->wait_reader == me)
+                    p->wait_reader = 0;
+                spin_unlock_irq(&p->lock, pf);
                 return (uint64_t)-EINTR;
+            }
             unsigned long pf = spin_lock_irq(&p->lock);
             if (p->count == 0)
             {
@@ -668,6 +685,8 @@ static uint64_t sys_read(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uin
                 }
                 if (p->nwriters == 0)
                 {
+                    if (p->wait_reader == me)
+                        p->wait_reader = 0;
                     spin_unlock_irq(&p->lock, pf);
                     return 0; /* EOF */
                 }
