@@ -31,6 +31,8 @@
 #include "virtio_gpu.h"
 #include "drm/drm.h"
 #include "drm/axw_dev.h"
+#include "pty.h"
+#include "pty_abi.h"
 #include "devfs.h"
 #include "aluminium.h"
 #include "cpu.h"
@@ -380,9 +382,16 @@ static uint64_t sys_ioctl(uint64_t a1, uint64_t a2, uint64_t a3,
         return 0;
     if (f->kind != FD_VNODE || !f->node)
         return (uint64_t)-EINVAL;
+    /* Pseudoterminal ends handle their own ioctls (TCGETS isatty probe,
+       winsize, termios-lite, fg pid). */
+    if (f->priv && PTY_PRIV_IS((uintptr_t)f->priv))
+    {
+        int idx = PTY_PRIV_INDEX((uintptr_t)f->priv);
+        return (uint64_t)pty_ioctl(idx, PTY_PRIV_IS_MASTER((uintptr_t)f->priv), op, arg);
+    }
     /* Route ioctls on /devices/aluminium0 to the Aluminium dispatcher
        (aluminium_ioctl); every other char device goes to the DRM
-       dispatcher (drm_sys_ioctl), which validates the op and dispatches. */
+       dispatcher (drm_sys_ioctl), which validates and dispatches. */
     if (f->node->priv && f->node->sb && f->node->sb->fs_type == FS_DEV)
     {
         struct dev_node *dn = (struct dev_node *)f->node->priv;
@@ -425,6 +434,15 @@ static uint64_t sys_write(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, ui
     }
     if (f->kind == FD_PIPE)
         return sys_write_pipe(f, s, len);
+    /* Pseudoterminal ends */
+    if (f->priv && PTY_PRIV_IS((uintptr_t)f->priv))
+    {
+        int idx = PTY_PRIV_INDEX((uintptr_t)f->priv);
+        long w = PTY_PRIV_IS_MASTER((uintptr_t)f->priv)
+                     ? pty_write_master(idx, s, len)
+                     : pty_write_slave(idx, s, len);
+        return (uint64_t)w;
+    }
     /* AXW display protocol device */
     if (f->priv)
     {
@@ -672,6 +690,15 @@ static uint64_t sys_read(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uin
                 sched_wake(ww);
             return r;
         }
+    }
+    /* Pseudoterminal ends */
+    if (f->priv && PTY_PRIV_IS((uintptr_t)f->priv))
+    {
+        int idx = PTY_PRIV_INDEX((uintptr_t)f->priv);
+        long r = PTY_PRIV_IS_MASTER((uintptr_t)f->priv)
+                     ? pty_read_master(idx, buf, len, (f->flags & O_NONBLOCK) != 0)
+                     : pty_read_slave(idx, buf, len, (f->flags & O_NONBLOCK) != 0);
+        return (uint64_t)r;
     }
     /* AXW display protocol device */
     if (f->priv)
@@ -963,6 +990,36 @@ static uint64_t sys_open(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uin
             if (ci >= 0)
                 t->fds[fd].priv = (void *)(uintptr_t)(ci + 1); /* 1-based */
         }
+        else if (dn->dev && dn->dev->type == DEV_CHAR &&
+                 dn->dev->major == PTY_MAJOR)
+        {
+            /* Pseudoterminal: ptmx (minor 0) claims a slot as master;
+               ptsN (minors 1..N) opens that slot's slave end. */
+            if (dn->dev->minor == 0)
+            {
+                int idx = pty_alloc_master();
+                if (idx < 0)
+                {
+                    t->fds[fd].used = 0;
+                    t->fds[fd].kind = FD_FREE;
+                    vfs_release(n);
+                    return (uint64_t)-ENOMEM;
+                }
+                t->fds[fd].priv = (void *)(uintptr_t)PTY_PRIV_ENCODE(1, idx);
+            }
+            else
+            {
+                int idx = (int)dn->dev->minor - 1;
+                if (idx < 0 || idx >= PTY_MAX_SLOTS || pty_open_slave(idx) < 0)
+                {
+                    t->fds[fd].used = 0;
+                    t->fds[fd].kind = FD_FREE;
+                    vfs_release(n);
+                    return (uint64_t)-ENODEV;
+                }
+                t->fds[fd].priv = (void *)(uintptr_t)PTY_PRIV_ENCODE(0, idx);
+            }
+        }
     }
     return (uint64_t)fd;
 }
@@ -1030,11 +1087,23 @@ static uint64_t sys_close(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, ui
     }
     if (t->fds[fd].kind == FD_VNODE)
     {
-        /* AXW: close the connection if this fd was an axw fd */
+        /* AXW/PTY: release per-open state if this fd carried any. */
         if (t->fds[fd].priv)
         {
-            int ci = (int)(uintptr_t)t->fds[fd].priv - 1; /* 1-based -> 0-based */
-            axw_dev_close_conn(ci);
+            uintptr_t pv = (uintptr_t)t->fds[fd].priv;
+            if (PTY_PRIV_IS(pv))
+            {
+                int idx = PTY_PRIV_INDEX(pv);
+                if (PTY_PRIV_IS_MASTER(pv))
+                    pty_close_master(idx);
+                else
+                    pty_close_slave(idx);
+            }
+            else
+            {
+                int ci = (int)pv - 1; /* 1-based */
+                axw_dev_close_conn(ci);
+            }
             t->fds[fd].priv = 0;
         }
         vfs_release(t->fds[fd].node);

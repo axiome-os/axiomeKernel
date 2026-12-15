@@ -9,6 +9,7 @@
 #include "sched.h"
 #include "xhci.h"
 #include "input.h"
+#include "pty.h"
 #include "drm/drm.h"
 #include "drm/axw_dev.h"
 #include "aluminium.h"
@@ -649,6 +650,9 @@ void driver_init(void)
 
     /* Unified GUI input queue (keyboard + mouse for GUI clients). */
     input_init();
+
+    /* Pseudoterminals (/devices/ptmx + /devices/pts0..3). */
+    pty_init();
 
     printk("DRV: framework initialized\n");
 
