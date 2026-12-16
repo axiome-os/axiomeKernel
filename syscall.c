@@ -1957,6 +1957,15 @@ static uint64_t sys_sigaction(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4
     {
         if (copy_from_user(&kact, act, sizeof(kact)) < 0)
             return (uint64_t)-EFAULT;
+        /* Handler/restorer must be user pointers (0=SIG_DFL, 1=SIG_IGN);
+           deliver_signal_ctx copies them verbatim into the iret frame. */
+        if (kact.sa_handler &&
+            (uintptr_t)kact.sa_handler != (uintptr_t)SIG_IGN &&
+            !user_range_ok((uint64_t)kact.sa_handler, 1, 0))
+            return (uint64_t)-EINVAL;
+        if (kact.sa_restorer &&
+            !user_range_ok((uint64_t)kact.sa_restorer, 1, 0))
+            return (uint64_t)-EINVAL;
     }
     if (oldact)
     {
@@ -2032,7 +2041,16 @@ static uint64_t sys_sigreturn(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4
     uint64_t user_rsp = frame[3];
     if (!user_range_ok(user_rsp, sizeof(struct sigframe), 0))
         return (uint64_t)-EFAULT;
-    struct sigframe *sf = (struct sigframe *)user_rsp;
+    /* Copy the frame into kernel memory first (single fetch), then
+       sanitize the parts that land in the iret frame below: the user
+       must never choose CS/SS/RFLAGS. Without this, cs=0x10 + a kernel
+       rip in the sigframe is a straight ring-0 execution primitive. */
+    struct sigframe ksf;
+    if (copy_from_user(&ksf, (const void *)(uintptr_t)user_rsp, sizeof(ksf)) < 0)
+        return (uint64_t)-EFAULT;
+    if (!user_range_ok(ksf.rip, 1, 0) || !user_range_ok(ksf.rsp, 8, 1))
+        return (uint64_t)-EFAULT;
+    struct sigframe *sf = &ksf;
     frame[-1]  = sf->rax;
     frame[-2]  = sf->rdi;
     frame[-3]  = sf->rsi;
@@ -2047,10 +2065,12 @@ static uint64_t sys_sigreturn(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4
     frame[-12] = sf->r14;
     frame[-13] = sf->r15;
     frame[0] = sf->rip;
-    frame[1] = sf->cs;
-    frame[2] = sf->rflags;
+    /* Force ring-3 CS/SS (syscall.S pushes 0x2B/0x33) and keep only the
+       arithmetic/status flags + IF; drop IOPL/NT/VM/AC/TF. */
+    frame[1] = 0x2B;
+    frame[2] = (sf->rflags & 0xED5ULL) | 0x202ULL;
     frame[3] = sf->rsp;
-    frame[4] = sf->ss;
+    frame[4] = 0x33;
     t->sig_mask = sf->oldmask;
     sched_fpu_restore_from(&sf->fpu_area);
     return 0;
