@@ -29,8 +29,11 @@ public:
     {
         if (vector < 0 || vector > 255)
             return -1;
-        slots_[vector].fn = fn;
+        /* Publish ctx first, fn last (release): a racing dispatch
+           must never pair the new fn with a stale ctx. */
         slots_[vector].ctx = ctx;
+        __atomic_store_n((void **)&slots_[vector].fn, (void *)fn,
+                         __ATOMIC_RELEASE);
         return 0;
     }
 
@@ -38,7 +41,8 @@ public:
     {
         if (vector < 0 || vector > 255)
             return -1;
-        slots_[vector].fn = nullptr;
+        __atomic_store_n((void **)&slots_[vector].fn, (void *)nullptr,
+                         __ATOMIC_RELEASE);
         slots_[vector].ctx = nullptr;
         return 0;
     }
@@ -48,8 +52,22 @@ public:
         (void)frame;
         if (vector < 0 || vector > 255)
             return;
-        if (slots_[vector].fn)
-            slots_[vector].fn(slots_[vector].ctx, frame);
+        /* Load once: the old code read fn twice, so a concurrent
+           unregister between the check and the call invoked a null
+           or half-published handler. */
+        IrqHandlerFn fn = (IrqHandlerFn)__atomic_load_n(
+            (void **)&slots_[vector].fn, __ATOMIC_ACQUIRE);
+        if (fn)
+        {
+            void *ctx = slots_[vector].ctx;
+            fn(ctx, frame);
+        }
+        else
+        {
+            /* No handler: still EOI, or the LAPIC ISR bit stays set
+               forever and every priority <= this vector is blocked. */
+            apic_eoi();
+        }
     }
 
     void eoi(void) override

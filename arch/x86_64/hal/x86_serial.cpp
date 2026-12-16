@@ -21,6 +21,20 @@ public:
         io.out8(b + 4, 0x0B);     /* IRQ enabled, RTS/DTR */
     }
 
+    /* Bounded THRE wait: a wedged/reset UART never sets THRE, and
+       printk callers hold locks with IRQs off - an unbounded poll
+       wedged every other CPU spinning into the printk lock. Drop
+       the character on timeout instead. */
+    bool wait_thre(IPortIo &io, uint16_t b)
+    {
+        for (int i = 0; i < 100000; i++)
+        {
+            if (io.in8(b + 5) & 0x20)
+                return true;
+        }
+        return false;
+    }
+
     void putc(uintptr_t base, char c) override
     {
         IPortIo &io = port_io();
@@ -28,13 +42,13 @@ public:
 
         if (c == '\n')
         {
-            while (!(io.in8(b + 5) & 0x20))
-                ;
+            if (!wait_thre(io, b))
+                return;
             io.out8(b + 0, '\r');
         }
 
-        while (!(io.in8(b + 5) & 0x20))
-            ;
+        if (!wait_thre(io, b))
+            return;
         io.out8(b + 0, (uint8_t)c);
     }
 
