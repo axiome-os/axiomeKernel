@@ -1717,11 +1717,11 @@ int vfs_create_locked(const char *path, int type, const char *cwd)
     int gate = vfs_gate_write_file(abs, pd);
     vfs_release_locked(pd);
     if (gate != 0)
-        return -1;
+        return gate;
 
     struct vfs_super *sb = mount_find(abs);
     if (!sb || !sb->ops->create)
-        return -1;
+        return -ENOSYS;
     const char *rel = abs + vstrlen(sb->mountpoint);
     if (*rel == '/') rel++;
     return sb->ops->create(sb, rel, type);
@@ -1749,14 +1749,14 @@ int vfs_remove(const char *path, const char *cwd)
     if (gate != 0)
     {
         vfs_unlock();
-        return -1;
+        return gate;
     }
 
     struct vfs_super *sb = mount_find(abs);
     if (!sb || !sb->ops->remove)
     {
         vfs_unlock();
-        return -1;
+        return -ENOSYS;
     }
     const char *rel = abs + vstrlen(sb->mountpoint);
     if (*rel == '/') rel++;

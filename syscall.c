@@ -1053,8 +1053,9 @@ static uint64_t sys_open(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uin
     {
         if (!(flags & O_CREAT))
             return (uint64_t)-ENOENT;
-        if (vfs_create(path, VFS_FILE, t->cwd) != 0)
-            return (uint64_t)-EACCES;
+        int cr = vfs_create(path, VFS_FILE, t->cwd);
+        if (cr != 0)
+            return (uint64_t)(cr < 0 ? cr : -EACCES);
         n = vfs_lookup(path, t->cwd);
         if (!n)
             return (uint64_t)-EIO;
@@ -1228,8 +1229,9 @@ static uint64_t sys_mkdir(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, ui
     /* Check if it already exists */
     struct vnode *n = vfs_lookup(path, t->cwd);
     if (n) { vfs_release(n); return (uint64_t)-EEXIST; }
-    if (vfs_create(path, VFS_DIR, t->cwd) != 0)
-        return (uint64_t)-EACCES;
+    int cr = vfs_create(path, VFS_DIR, t->cwd);
+    if (cr != 0)
+        return (uint64_t)(cr < 0 ? cr : -EACCES);
     return 0;
 }
 
@@ -1252,8 +1254,9 @@ static uint64_t sys_unlink(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, u
         return (uint64_t)-EISDIR;
     }
     vfs_release(n);
-    if (vfs_remove(path, t->cwd) != 0)
-        return (uint64_t)-EACCES;
+    int rr = vfs_remove(path, t->cwd);
+    if (rr != 0)
+        return (uint64_t)(rr < 0 ? rr : -EACCES);
     return 0;
 }
 
@@ -1302,8 +1305,9 @@ static uint64_t sys_rmdir(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, ui
             continue;
         return (uint64_t)-ENOTEMPTY;
     }
-    if (vfs_remove(path, t->cwd) != 0)
-        return (uint64_t)-EACCES;
+    int rr = vfs_remove(path, t->cwd);
+    if (rr != 0)
+        return (uint64_t)(rr < 0 ? rr : -EACCES);
     return 0;
 }
 
@@ -1622,8 +1626,9 @@ static uint64_t sys_mkfifo(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, u
     struct thread *t = sched_current();
     struct vnode *n = vfs_lookup(path, t->cwd);
     if (n) { vfs_release(n); return (uint64_t)-EEXIST; }
-    if (vfs_create(path, VFS_FIFO, t->cwd) != 0)
-        return (uint64_t)-EACCES;
+    int cr = vfs_create(path, VFS_FIFO, t->cwd);
+    if (cr != 0)
+        return (uint64_t)(cr < 0 ? cr : -EACCES);
     return 0;
 }
 
