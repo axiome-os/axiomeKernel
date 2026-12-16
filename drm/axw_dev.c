@@ -117,7 +117,11 @@ long axw_dev_write_conn(struct axw_conn *c, const void *buf, size_t len)
         return -1;
     const struct axw_msg_hdr *h = (const struct axw_msg_hdr *)buf;
     uint16_t total = h->size;
-    if (total < 8u || total > (uint16_t)len)
+    /* The per-message slots hold AXW_MAX_ARGS uint32 args (64 B). The
+       old check only bounded total by the write length, so a client
+       could memcpy tens of KB over neighbouring g_conns[] slots. */
+    if (total < 8u || total > 8u + AXW_MAX_ARGS * 4 ||
+        (size_t)total > len)
         return -1;
 
     if (c->is_server)
