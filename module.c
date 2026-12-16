@@ -102,13 +102,24 @@ static void *ksym_lookup(const char *name)
 
 /* Find a defined symbol by name in `symtab` (count `nsyms`, strtab `str`). */
 static const struct elf_sym *find_sym(const struct elf_sym *symtab, int nsyms,
-                                      const char *str, const char *name)
+                                      const char *str, size_t str_len,
+                                      const char *name)
 {
     for (int i = 0; i < nsyms; i++)
     {
         if (symtab[i].st_shndx == SHN_UNDEF)
             continue;
-        if (strcmp(str + symtab[i].st_name, name) == 0)
+        if (symtab[i].st_name >= str_len)
+            continue;
+        /* bounded compare: name must NUL-terminate inside strtab */
+        size_t k = symtab[i].st_name;
+        while (k < str_len && str[k] && name[k - symtab[i].st_name])
+        {
+            if (str[k] != name[k - symtab[i].st_name])
+                break;
+            k++;
+        }
+        if (k < str_len && str[k] == 0 && name[k - symtab[i].st_name] == 0)
             return &symtab[i];
     }
     return 0;
@@ -156,6 +167,16 @@ int module_load(const uint8_t *elf, size_t size, const char *name)
         printk("KXT: no section headers\n");
         return -1;
     }
+    /* Bounds: section header table inside the file, sane entry size,
+       string-table index in range - all were trusted raw. */
+    if (eh->e_shentsize != sizeof(struct elf_shdr) ||
+        eh->e_shstrndx >= eh->e_shnum ||
+        eh->e_shoff > size ||
+        (uint64_t)eh->e_shnum > (size - eh->e_shoff) / sizeof(struct elf_shdr))
+    {
+        printk("KXT: section header table out of bounds\n");
+        return -1;
+    }
 
     const struct elf_shdr *shdrs = (const struct elf_shdr *)(elf + eh->e_shoff);
     const struct elf_shdr *shstr = &shdrs[eh->e_shstrndx];
@@ -163,14 +184,26 @@ int module_load(const uint8_t *elf, size_t size, const char *name)
     /* Locate the symbol table + its string table. */
     const struct elf_sym *symtab = 0;
     const char          *symstr = 0;
+    size_t symstr_len = 0;
     int nsyms = 0;
     for (int i = 0; i < eh->e_shnum; i++)
     {
         if (shdrs[i].sh_type == SHT_SYMTAB)
         {
+            if (shdrs[i].sh_link >= eh->e_shnum ||
+                shdrs[i].sh_offset > size ||
+                shdrs[i].sh_size > size - shdrs[i].sh_offset ||
+                shdrs[shdrs[i].sh_link].sh_offset > size ||
+                shdrs[shdrs[i].sh_link].sh_size >
+                    size - shdrs[shdrs[i].sh_link].sh_offset)
+            {
+                printk("KXT: symtab/strtab out of bounds\n");
+                return -1;
+            }
             symtab = (const struct elf_sym *)(elf + shdrs[i].sh_offset);
             nsyms  = (int)(shdrs[i].sh_size / sizeof(struct elf_sym));
             symstr = (const char *)(elf + shdrs[shdrs[i].sh_link].sh_offset);
+            symstr_len = shdrs[shdrs[i].sh_link].sh_size;
             break;
         }
     }
@@ -186,10 +219,41 @@ int module_load(const uint8_t *elf, size_t size, const char *name)
             printk("KXT: '%s' already loaded\n", name);
             return -1;
         }
-    if (g_nmods >= MODULE_MAX)
     {
-        printk("KXT: module table full\n");
-        return -1;
+        int used_slots = 0;
+        for (int i = 0; i < g_nmods; i++)
+            if (g_mods[i].loaded)
+                used_slots++;
+        if (used_slots >= MODULE_MAX)
+        {
+            printk("KXT: module table full\n");
+            return -1;
+        }
+    }
+    /* Validate every section's file range and alignment up front:
+       pass 2 memcpy and the relocation pass trusted sh_offset/
+       sh_size/sh_addralign (align_up assumes power-of-two). */
+    for (int i = 0; i < eh->e_shnum; i++)
+    {
+        const struct elf_shdr *s = &shdrs[i];
+        if (s->sh_type != SHT_NOBITS &&
+            (s->sh_offset > size || s->sh_size > size - s->sh_offset))
+        {
+            printk("KXT: section %d out of bounds\n", i);
+            return -1;
+        }
+        if (s->sh_addralign > 1 &&
+            (s->sh_addralign & (s->sh_addralign - 1)) != 0)
+        {
+            printk("KXT: section %d alignment not power of two\n", i);
+            return -1;
+        }
+        if (s->sh_type == SHT_RELA && s->sh_entsize != 0 &&
+            s->sh_entsize != sizeof(struct elf_rela))
+        {
+            printk("KXT: section %d bad rela entsize\n", i);
+            return -1;
+        }
     }
 
     /* ---- Pass 1: lay out SHF_ALLOC sections contiguously. ---- */
@@ -205,12 +269,22 @@ int module_load(const uint8_t *elf, size_t size, const char *name)
         if (!(s->sh_flags & SHF_ALLOC) || s->sh_size == 0)
             continue;
         layout_off = align_up(layout_off, s->sh_addralign ? s->sh_addralign : 1);
+        if (layout_off > UINT64_MAX - s->sh_size)
+        {
+            kfree(load_addr);
+            return -1;
+        }
         load_addr[i] = layout_off;
         layout_off += s->sh_size;
     }
 
     uint64_t total  = align_up(layout_off, PAGE_SIZE);
     uint64_t npages = total / PAGE_SIZE;
+    if (npages == 0 || npages > 32768)
+    {
+        kfree(load_addr);
+        return -1;
+    }
     uint64_t base   = g_mod_va_cursor;
     uint64_t *pages = (uint64_t *)kmalloc(sizeof(uint64_t) * npages);
     if (!pages) { kfree(load_addr); return -1; }
@@ -267,6 +341,11 @@ int module_load(const uint8_t *elf, size_t size, const char *name)
         const struct elf_rela *rel = (const struct elf_rela *)(elf + s->sh_offset);
         int nrel = (int)(s->sh_size / sizeof(struct elf_rela));
         int tgt = (int)s->sh_info;      /* section being relocated */
+        if (tgt < 0 || tgt >= eh->e_shnum)
+        {
+            rc = -1;
+            break;
+        }
         uint64_t tgt_base = load_addr[tgt];
         if (!(shdrs[tgt].sh_flags & SHF_ALLOC))
             continue;                   /* not an allocated section */
@@ -275,11 +354,39 @@ int module_load(const uint8_t *elf, size_t size, const char *name)
         {
             uint32_t symidx = ELF_R_SYM(rel[r].r_info);
             uint32_t type   = ELF_R_TYPE(rel[r].r_info);
+            if (symidx >= (uint32_t)nsyms)
+            {
+                rc = -1;
+                break;
+            }
+            /* Relocation target must land inside the target section. */
+            {
+                uint64_t need = (type == R_X86_64_64 ||
+                                 type == R_X86_64_RELATIVE) ? 8 : 4;
+                if (type != 0 &&
+                    (rel[r].r_offset > shdrs[tgt].sh_size ||
+                     need > shdrs[tgt].sh_size - rel[r].r_offset))
+                {
+                    rc = -1;
+                    break;
+                }
+            }
             const struct elf_sym *sym = &symtab[symidx];
 
             uint64_t S;
+            if (sym->st_shndx != SHN_UNDEF && sym->st_shndx != SHN_ABS &&
+                sym->st_shndx >= eh->e_shnum)
+            {
+                rc = -1;
+                break;
+            }
             if (sym->st_shndx == SHN_UNDEF)
             {
+                if (sym->st_name >= symstr_len)
+                {
+                    rc = -1;
+                    break;
+                }
                 const char *nm = symstr + sym->st_name;
                 void *addr = ksym_lookup(nm);
                 if (!addr)
@@ -340,8 +447,8 @@ int module_load(const uint8_t *elf, size_t size, const char *name)
     }
 
     /* ---- Locate entry points (needs load_addr, so before freeing). ---- */
-    const struct elf_sym *init_sym = find_sym(symtab, nsyms, symstr, "module_init");
-    const struct elf_sym *exit_sym = find_sym(symtab, nsyms, symstr, "module_exit");
+    const struct elf_sym *init_sym = find_sym(symtab, nsyms, symstr, symstr_len, "module_init");
+    const struct elf_sym *exit_sym = find_sym(symtab, nsyms, symstr, symstr_len, "module_exit");
 
     if (!init_sym)
     {
@@ -355,11 +462,41 @@ int module_load(const uint8_t *elf, size_t size, const char *name)
         return -1;
     }
 
+    if (init_sym->st_shndx >= eh->e_shnum ||
+        (exit_sym && exit_sym->st_shndx >= eh->e_shnum))
+    {
+        printk("KXT: entry symbol section out of range\n");
+        for (uint64_t p = 0; p < npages; p++)
+        {
+            vmm_unmap_page(base + p * PAGE_SIZE);
+            pmm_free_frame((void *)(uintptr_t)pages[p]);
+        }
+        kfree(pages); kfree(load_addr);
+        return -1;
+    }
     uint64_t init_addr = base + load_addr[init_sym->st_shndx] + init_sym->st_value;
     uint64_t exit_addr  = exit_sym
         ? (base + load_addr[exit_sym->st_shndx] + exit_sym->st_value) : 0;
 
-    struct module *m = &g_mods[g_nmods++];
+    /* Reuse a freed slot (g_nmods previously only grew: 16 lifetime
+       loads permanently exhausted the table). */
+    struct module *m = 0;
+    for (int i = 0; i < g_nmods; i++)
+        if (!g_mods[i].loaded) { m = &g_mods[i]; break; }
+    if (!m)
+    {
+        if (g_nmods >= MODULE_MAX)
+        {
+            for (uint64_t p = 0; p < npages; p++)
+            {
+                vmm_unmap_page(base + p * PAGE_SIZE);
+                pmm_free_frame((void *)(uintptr_t)pages[p]);
+            }
+            kfree(pages); kfree(load_addr);
+            return -1;
+        }
+        m = &g_mods[g_nmods++];
+    }
     strncpy(m->name, name, 31); m->name[31] = 0;
     m->base   = base;
     m->size   = total;
@@ -423,7 +560,10 @@ int module_unload(const char *name)
             for (uint64_t p = 0; p < m->npages; p++)
             {
                 vmm_unmap_page(m->base + p * PAGE_SIZE);
-                pmm_free_frame((void *)(uintptr_t)m->pages[p]);
+                /* Deferred quarantine free: another CPU may still be
+                   executing module code; frames must not be reused
+                   until shootdown acks prove no stale TLB remains. */
+                vmm_free_frame_deferred(m->pages[p]);
             }
             kfree(m->pages);
             m->loaded = 0;
