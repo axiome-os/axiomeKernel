@@ -5,6 +5,8 @@
 #include "signal.h"
 #include "string.h"
 #include "arch_mmu.h"
+#include "vmm.h"
+#include "bugcheck/bugcheck.h"
 #include "hal/cshim.h"
 
 /* Machine Check Architecture handling.
@@ -110,47 +112,46 @@ unsigned long mce_uncorrectable_count(void)
     return s_uncorrectable;
 }
 
-struct owner_search {
-    uint64_t phys;
-    struct thread *owner;
-};
+/* Deferred MCE processing architecture:
+ *
+ * #MC context (interrupt gate, arbitrary interrupted state) must not
+ * allocate, sleep, or take locks the interrupted context may hold.
+ * So the handler only: decodes banks, clears status, atomically
+ * poisons the frame in the PMM bitmap, records the phys in this
+ * CPU's wait-free ring, and - when the interrupted thread itself is
+ * the user owner (ring3 context, therefore holding no kernel locks) -
+ * delivers SIGBUS synchronously via the exception-frame rewrite for
+ * precise semantics. Everything else (reverse-mapping the frame in
+ * every address space, unmapping + shootdown, killing other owners,
+ * bugchecking kernel-owned frames) happens in thread context from
+ * mce_process_pending(), called from sched_yield housekeeping on
+ * the producing CPU. */
 
-static void owner_cb(struct thread *t, void *arg)
-{
-    struct owner_search *s = (struct owner_search *)arg;
-    if (s->owner)
-        return;
-    if (!t->mmu || t->mmu == mmu_kernel_root())
-        return;
-    if (mmu_find_virt_for_phys(t->mmu, s->phys))
-        s->owner = t;
-}
+#define MCE_WAS_FREE_BIT (1ULL << 63)
 
-static struct thread *find_owner(uint64_t phys)
+static void mce_record_pending(struct cpu *cpu, uint64_t phys, int was_free)
 {
-    struct owner_search s;
-    s.phys = phys;
-    s.owner = 0;
-    sched_foreach(owner_cb, &s);
-    return s.owner;
+    uint32_t head = cpu->mce_pend_head;
+    uint32_t tail = cpu->mce_pend_tail;
+    if (head - tail >= 4)
+    {
+        cpu->mce_dropped++;
+        return;
+    }
+    cpu->mce_pending[head & 3] = phys | (was_free ? MCE_WAS_FREE_BIT : 0);
+    __atomic_store_n(&cpu->mce_pend_head, head + 1, __ATOMIC_RELEASE);
 }
 
 enum mce_result mce_handle(struct isr_frame *frame)
 {
     enum mce_result result = MCE_RESUME;
+    struct cpu *cpu = cpu_current();
     for (unsigned i = 0; i < s_banks; i++) {
         uint64_t status = rdmsr32(MCI_STATUS(i));
         if (!(status & MCI_VAL))
             continue;
         uint64_t addr = rdmsr32(MCI_ADDR(i));
-        uint64_t misc = rdmsr32(MCI_MISC(i));
         int fatal = (status & MCI_UC) || (status & MCI_PCC);
-
-        printk("MCE bank%u status=0x%lx addr=0x%lx misc=0x%lx %s cpu=%u rip=0x%lx\n",
-               i, (unsigned long)status, (unsigned long)addr,
-               (unsigned long)misc, fatal ? "UNCORRECTABLE" : "corrected",
-               (unsigned)cpu_current()->id,
-               (unsigned long)(frame ? frame->rip : 0));
 
         if (!fatal) {
             s_corrected++;
@@ -161,34 +162,118 @@ enum mce_result mce_handle(struct isr_frame *frame)
         s_uncorrectable++;
         uint64_t phys = addr & (((1ULL << 52) - 1) & ~0xFFFULL);
         int addr_valid = (status & MCI_ADDRV) && phys != 0;
-        wrmsr32(MCI_STATUS(i), 0); /* consumed; poison/owner handling below */
+        wrmsr32(MCI_STATUS(i), 0); /* consumed; handling deferred below */
         if (!addr_valid)
             return MCE_BUGCHECK;
 
-        int was_free = pmm_mark_bad_frame(phys);
-        if (was_free > 0) {
-            s_poisoned++;
-            printk("MCE: poisoned free frame 0x%lx (offlined)\n",
-                   (unsigned long)phys);
-            continue; /* nobody owns it; safe to resume */
-        }
+        int was_free = pmm_mark_bad_frame_atomic(phys);
+        if (was_free < 0)
+            return MCE_BUGCHECK;
         s_poisoned++;
 
-        struct thread *owner = find_owner(phys);
-        if (!owner) {
-            printk("MCE: uncorrectable error in kernel-owned frame 0x%lx\n",
-                   (unsigned long)phys);
-            return MCE_BUGCHECK;
-        }
-        printk("MCE: uncorrectable error in '%s' pid=%d page 0x%lx -> SIGBUS\n",
-               owner->name, owner->pid, (unsigned long)phys);
-        if (owner == sched_current() && frame && (frame->cs & 3)) {
-            if (kernel_raise_fault_signal(owner, frame, SIGBUS))
+        /* Synchronous precise path: the interrupted user thread owns
+           the frame. Ring3 context holds no kernel locks, so the
+           mmu walk + signal-frame rewrite are safe here (unchanged
+           from the original design). Other mappings of the same
+           frame (e.g. SHM) are cleaned up by the deferred pass. */
+        struct thread *cur = sched_current();
+        if (cur && frame && (frame->cs & 3) && cur->mmu &&
+            cur->mmu != mmu_kernel_root() &&
+            mmu_find_virt_for_phys(cur->mmu, phys))
+        {
+            mce_record_pending(cpu, phys, was_free);
+            if (kernel_raise_fault_signal(cur, frame, SIGBUS))
                 return MCE_RESUME;
             sched_exit(128 + SIGBUS); /* masked: die now (never returns) */
         }
-        sched_kill_thread(owner, SIGBUS);
+
+        mce_record_pending(cpu, phys, was_free);
+        printk("MCE: uncorrectable bank%u phys=0x%lx deferred (free=%d)\n",
+               i, (unsigned long)phys, was_free);
         result = MCE_RESUME;
     }
     return result;
+}
+
+struct mce_unmap_search {
+    uint64_t phys;
+    int pids[16];
+    int npids;
+};
+
+static void mce_unmap_cb(struct thread *t, void *arg)
+{
+    struct mce_unmap_search *s = (struct mce_unmap_search *)arg;
+    if (!t->mmu || t->mmu == mmu_kernel_root())
+        return;
+    /* Unmap every VA this root maps to the poisoned frame (aliases
+       included), leaving the frame marked bad in the PMM. */
+    for (int iter = 0; iter < 8; iter++)
+    {
+        uint64_t va = mmu_find_virt_for_phys(t->mmu, s->phys);
+        if (!va)
+            break;
+        if (vmm_unmap_page_in(t->mmu, va) != 0)
+            break;
+        if (s->npids < 16)
+        {
+            int dup = 0;
+            for (int k = 0; k < s->npids; k++)
+                if (s->pids[k] == t->pid)
+                    dup = 1;
+            if (!dup)
+                s->pids[s->npids++] = t->pid;
+        }
+    }
+}
+
+void mce_process_pending(void)
+{
+    struct cpu *cpu = cpu_current();
+    if (!cpu)
+        return;
+    for (;;)
+    {
+        uint32_t tail = cpu->mce_pend_tail;
+        uint32_t head = __atomic_load_n(&cpu->mce_pend_head,
+                                        __ATOMIC_ACQUIRE);
+        if (tail == head)
+            return;
+        uint64_t raw = cpu->mce_pending[tail & 3];
+        cpu->mce_pend_tail = tail + 1;
+        int was_free = (raw & MCE_WAS_FREE_BIT) != 0;
+        uint64_t phys = raw & ~MCE_WAS_FREE_BIT;
+
+        struct mce_unmap_search s;
+        memset(&s, 0, sizeof(s));
+        s.phys = phys;
+        sched_foreach(mce_unmap_cb, &s);
+
+        if (s.npids == 0 && !was_free)
+        {
+            /* Allocated frame owned by no user root: kernel memory is
+               corrupt. Bugcheck now (thread context). */
+            printk("MCE: uncorrectable error in kernel-owned frame 0x%lx\n",
+                   (unsigned long)phys);
+            bugcheck_fatal(AX_BUGCHECK_MEMORY_ERROR,
+                           "MCE uncorrectable in kernel-owned frame",
+                           "mce", "deferred");
+        }
+        if (cpu->mce_dropped)
+        {
+            printk("MCE: %u deferred records dropped (ring full)\n",
+                   cpu->mce_dropped);
+            cpu->mce_dropped = 0;
+        }
+        for (int i = 0; i < s.npids; i++)
+        {
+            struct thread *t = sched_find_by_pid_held(s.pids[i]);
+            if (!t)
+                continue;
+            printk("MCE: unmapped poisoned frame 0x%lx from pid=%d -> SIGBUS\n",
+                   (unsigned long)phys, t->pid);
+            sched_kill_thread(t, SIGBUS);
+            sched_thread_put(t);
+        }
+    }
 }

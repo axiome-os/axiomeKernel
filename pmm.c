@@ -386,6 +386,24 @@ int pmm_mark_bad_frame(uint64_t phys)
     return was_free;
 }
 
+int pmm_mark_bad_frame_atomic(uint64_t phys)
+{
+    uint64_t frame = phys >> PAGE_SHIFT;
+    if ((phys & (PAGE_SIZE - 1)) != 0 || frame >= total_frames ||
+        !poison_bitmap)
+        return -1;
+    uint8_t bit = (uint8_t)(1u << (frame & 7));
+    uint8_t *pbyte = &poison_bitmap[frame >> 3];
+    uint8_t old_poison = __atomic_fetch_or(pbyte, bit, __ATOMIC_ACQ_REL);
+    uint8_t *bbyte = &bitmap[frame >> 3];
+    uint8_t old_used = __atomic_fetch_or(bbyte, bit, __ATOMIC_ACQ_REL);
+    int was_free = !(old_used & bit);
+    if (was_free)
+        __atomic_sub_fetch(&free_frames, 1, __ATOMIC_ACQ_REL);
+    (void)old_poison;
+    return was_free;
+}
+
 int pmm_frame_is_bad(uint64_t phys)
 {
     uint64_t frame = phys >> PAGE_SHIFT;

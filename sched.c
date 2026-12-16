@@ -14,6 +14,7 @@
 #include "smp.h"
 #include "spinlock.h"
 #include "lockdebug.h"
+extern void mce_process_pending(void);
 extern void sock_ref_entry(int entry);
 extern void sock_release_entry(int entry);
 
@@ -1171,6 +1172,7 @@ static void sched_yield_impl(int from_irq)
         sched_reap_deferred();
         reap_zombies();
         sched_check_init();
+        mce_process_pending();
     }
 
     old = cpu->current;

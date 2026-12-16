@@ -19,6 +19,10 @@ enum mce_result {
 void mce_cpu_init(struct cpu *cpu);
 int  mce_enabled(void);
 enum mce_result mce_handle(struct isr_frame *frame);
+/* Drain this CPU's deferred MCE work (thread context, from sched_yield
+   housekeeping): unmap poisoned frames everywhere, SIGBUS owners,
+   bugcheck kernel-owned poisoned frames. */
+void mce_process_pending(void);
 
 unsigned long mce_corrected_count(void);
 unsigned long mce_poisoned_count(void);

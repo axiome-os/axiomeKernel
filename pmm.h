@@ -27,6 +27,10 @@ void pmm_oom_clear(void);
  * the frame was free (now quarantined by us), 0 if it was allocated,
  * -1 for an out-of-range/invalid address. */
 int pmm_mark_bad_frame(uint64_t phys);
+/* Lock-free variant for interrupt context (#MC): atomic bitmap ops
+   only. Returns 1 if the frame was free, 0 if already allocated/
+   poisoned, -1 on bad input. */
+int pmm_mark_bad_frame_atomic(uint64_t phys);
 int pmm_frame_is_bad(uint64_t phys);
 int pmm_frame_is_free(uint64_t phys);
 

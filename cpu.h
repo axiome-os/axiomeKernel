@@ -106,6 +106,14 @@ struct cpu {
     struct thread *fpu_owner;       /* thread whose FPU state is live */
     volatile uint64_t bugcheck_ack; /* set by the IPI stop handler (bugcheck) */
     uint64_t quota_last_ns;         /* sched_tick quota charging cursor */
+
+    /* MCE deferred work (per-CPU ring: #MC producer on this CPU,
+       thread-context consumer on this CPU). Top bit of an entry marks
+       "frame was free when poisoned". */
+    uint64_t mce_pending[4];
+    volatile uint32_t mce_pend_head;
+    volatile uint32_t mce_pend_tail;
+    uint32_t mce_dropped;
 } __attribute__((aligned(64)));
 
 /* Make the GDT/TSS load path in tss.c and the trampoline agree: the TSS
