@@ -55,18 +55,26 @@ struct proc_node {
 };
 
 /* ---- tiny formatting helpers (no kernel sprintf available) ---- */
+/* Render output cap, set at proc_render entry (renders run under the
+   VFS mutex, so a file-static is safe). pmem/pnum previously wrote
+   past `cap` unchecked - safety relied on caller arithmetic. */
+static size_t g_render_cap;
 static void pmem(char *dst, size_t *pos, const char *s)
 {
-    while (*s) dst[(*pos)++] = *s++;
+    while (*s && *pos + 1 < g_render_cap) dst[(*pos)++] = *s++;
 }
 static void pnum(char *dst, size_t *pos, long v)
 {
     char tmp[24];
     int i = 0;
-    if (v < 0) { dst[(*pos)++] = '-'; v = -v; }
+    if (v < 0)
+    {
+        if (*pos + 1 < g_render_cap) dst[(*pos)++] = '-';
+        v = -v;
+    }
     if (v == 0) tmp[i++] = '0';
     while (v > 0) { tmp[i++] = '0' + (v % 10); v /= 10; }
-    while (i > 0) dst[(*pos)++] = tmp[--i];
+    while (i > 0 && *pos + 1 < g_render_cap) dst[(*pos)++] = tmp[--i];
 }
 
 static char proc_state_char(int state)
@@ -86,50 +94,55 @@ static char proc_state_char(int state)
 static size_t proc_render(struct proc_node *pn, char *buf, size_t cap)
 {
     size_t pos = 0;
+    g_render_cap = cap;
     if (pn->kind == PROC_STATUS)
     {
-        struct thread *t = sched_find_by_pid(pn->pid);
-        if (!t) return 0;
+        /* Snapshot under s_sched_lock (sched_snapshot_thread): the old
+           code derefed find_by_pid's bare pointer unlocked - the
+           thread could exit, be reaped (mmu root freed), and the
+           struct reallocated mid-render. */
+        struct thread_snapshot sn;
+        if (!sched_snapshot_thread(pn->pid, &sn)) return 0;
         pmem(buf, &pos, "Pid:\t");
-        pnum(buf, &pos, t->pid);
+        pnum(buf, &pos, sn.pid);
         pmem(buf, &pos, "\nPPid:\t");
-        pnum(buf, &pos, t->parent_pid);
+        pnum(buf, &pos, sn.parent_pid);
         pmem(buf, &pos, "\nCpu:\t");
-        pnum(buf, &pos, t->cpu_id);
+        pnum(buf, &pos, sn.cpu_id);
         pmem(buf, &pos, "\nState:\t");
-        buf[pos++] = proc_state_char(t->state);
+        if (pos + 1 < cap) buf[pos++] = proc_state_char(sn.state);
         pmem(buf, &pos, " (");
-        buf[pos++] = proc_state_char(t->state);
+        if (pos + 1 < cap) buf[pos++] = proc_state_char(sn.state);
         pmem(buf, &pos, ")\nName:\t");
-        for (int i = 0; t->name[i] && pos < cap - 1; i++)
-            buf[pos++] = t->name[i];
+        for (int i = 0; sn.name[i] && pos + 1 < cap; i++)
+            buf[pos++] = sn.name[i];
         pmem(buf, &pos, "\nVmRSSKiB:\t");
-        pnum(buf, &pos, (long)(mmu_user_frame_count(t->mmu) * 4));
+        pnum(buf, &pos, (long)(sn.rss_frames * 4));
         pmem(buf, &pos, "\n");
-        if (t->quota_period_ns) {
+        if (sn.quota_period_ns) {
             pmem(buf, &pos, "CpuQuotaUs:\t");
-            pnum(buf, &pos, (long)(t->quota_limit_ns / 1000));
+            pnum(buf, &pos, (long)(sn.quota_limit_ns / 1000));
             pmem(buf, &pos, "\nCpuQuotaPeriodUs:\t");
-            pnum(buf, &pos, (long)(t->quota_period_ns / 1000));
+            pnum(buf, &pos, (long)(sn.quota_period_ns / 1000));
             pmem(buf, &pos, "\nCpuQuotaUsedUs:\t");
-            pnum(buf, &pos, (long)(t->quota_used_ns / 1000));
+            pnum(buf, &pos, (long)(sn.quota_used_ns / 1000));
             pmem(buf, &pos, "\n");
         }
-        if (t->mem_limit_frames) {
+        if (sn.mem_limit_frames) {
             pmem(buf, &pos, "MemLimitKiB:\t");
-            pnum(buf, &pos, (long)(t->mem_limit_frames * 4));
+            pnum(buf, &pos, (long)(sn.mem_limit_frames * 4));
             pmem(buf, &pos, "\n");
         }
         /* Watchdog/hung-task visibility for blocked threads. */
-        if (t->state == 2 /* THREAD_BLOCKED */) {
+        if (sn.state == 2 /* THREAD_BLOCKED */) {
             uint64_t now = clock_mono_ns();
             unsigned long blocked_s = 0;
-            if (t->blocked_since_ns && t->blocked_since_ns <= now)
-                blocked_s = (unsigned long)((now - t->blocked_since_ns) /
+            if (sn.blocked_since_ns && sn.blocked_since_ns <= now)
+                blocked_s = (unsigned long)((now - sn.blocked_since_ns) /
                                             1000000000ULL);
             pmem(buf, &pos, "BlockedOn:\t");
-            const char *rs = t->blocked_on ? t->blocked_on : "?";
-            for (int i = 0; rs[i] && pos < cap - 1; i++)
+            const char *rs = sn.blocked_on[0] ? sn.blocked_on : "?";
+            for (int i = 0; rs[i] && pos + 1 < cap; i++)
                 buf[pos++] = rs[i];
             pmem(buf, &pos, "\nBlockedForSec:\t");
             pnum(buf, &pos, (long)blocked_s);
@@ -138,11 +151,11 @@ static size_t proc_render(struct proc_node *pn, char *buf, size_t cap)
     }
     else if (pn->kind == PROC_CMDLINE)
     {
-        struct thread *t = sched_find_by_pid(pn->pid);
-        if (!t) return 0;
-        for (int i = 0; t->name[i] && pos < cap - 1; i++)
-            buf[pos++] = t->name[i];
-        buf[pos++] = 0;
+        struct thread_snapshot sn;
+        if (!sched_snapshot_thread(pn->pid, &sn)) return 0;
+        for (int i = 0; sn.name[i] && pos + 1 < cap; i++)
+            buf[pos++] = sn.name[i];
+        if (pos + 1 < cap) buf[pos++] = 0;
     }
     else if (pn->kind == PROC_SMP)
     {
@@ -288,6 +301,11 @@ static struct vnode *proc_lookup(struct vfs_super *sb, struct vnode *dir,
     if (*p == 0)
         return dir;
 
+    /* Intermediate vnodes minted by this lookup (owned): freed when
+       superseded or on error paths - previously every
+       /proc/<pid>/status stat leaked one vnode + proc_node. */
+    struct vnode *owned = 0;
+
     while (*p)
     {
         while (*p == '/') p++;
@@ -309,6 +327,8 @@ static struct vnode *proc_lookup(struct vfs_super *sb, struct vnode *dir,
                 struct vnode *n = proc_new(PROC_PID, self->pid, comp);
                 if (!n) return 0;
                 n->sb = sb;
+                if (owned) { kfree(owned->priv); kfree(owned); }
+                owned = n;
                 dir = n;
                 base = (struct proc_node *)n->priv;
             }
@@ -317,6 +337,7 @@ static struct vnode *proc_lookup(struct vfs_super *sb, struct vnode *dir,
                 struct vnode *n = proc_new(PROC_SMP, 0, comp);
                 if (!n) return 0;
                 n->sb = sb;
+                if (owned) { kfree(owned->priv); kfree(owned); }
                 return n;
             }
             else if (strcmp(comp, "watchdog") == 0)
@@ -324,6 +345,7 @@ static struct vnode *proc_lookup(struct vfs_super *sb, struct vnode *dir,
                 struct vnode *n = proc_new(PROC_WATCHDOG, 0, comp);
                 if (!n) return 0;
                 n->sb = sb;
+                if (owned) { kfree(owned->priv); kfree(owned); }
                 return n;
             }
             else if (strcmp(comp, "meminfo") == 0)
@@ -331,21 +353,29 @@ static struct vnode *proc_lookup(struct vfs_super *sb, struct vnode *dir,
                 struct vnode *n = proc_new(PROC_MEMINFO, 0, comp);
                 if (!n) return 0;
                 n->sb = sb;
+                if (owned) { kfree(owned->priv); kfree(owned); }
                 return n;
             }
             else
             {
-                int pid = 0, ok = 1;
+                /* Unsigned accumulation with clamp: the old signed
+                   pid*10+digit overflowed (UB) on long components. */
+                unsigned long pid_ul = 0;
+                int ok = 1;
                 for (size_t i = 0; i < seglen; i++)
                 {
                     if (comp[i] < '0' || comp[i] > '9') { ok = 0; break; }
-                    pid = pid * 10 + (comp[i] - '0');
+                    if (pid_ul > 1000000UL) { ok = 0; break; }
+                    pid_ul = pid_ul * 10 + (unsigned long)(comp[i] - '0');
                 }
-                if (!ok || !sched_find_by_pid(pid))
+                int pid = (int)pid_ul;
+                if (!ok || pid <= 0 || !sched_find_by_pid(pid))
                     return 0;
                 struct vnode *n = proc_new(PROC_PID, pid, comp);
                 if (!n) return 0;
                 n->sb = sb;
+                if (owned) { kfree(owned->priv); kfree(owned); }
+                owned = n;
                 dir = n;
                 base = (struct proc_node *)n->priv;
             }
@@ -357,6 +387,7 @@ static struct vnode *proc_lookup(struct vfs_super *sb, struct vnode *dir,
                 struct vnode *n = proc_new(PROC_STATUS, base->pid, comp);
                 if (!n) return 0;
                 n->sb = sb;
+                if (owned) { kfree(owned->priv); kfree(owned); }
                 return n;
             }
             if (strcmp(comp, "cmdline") == 0)
@@ -364,12 +395,15 @@ static struct vnode *proc_lookup(struct vfs_super *sb, struct vnode *dir,
                 struct vnode *n = proc_new(PROC_CMDLINE, base->pid, comp);
                 if (!n) return 0;
                 n->sb = sb;
+                if (owned) { kfree(owned->priv); kfree(owned); }
                 return n;
             }
+            if (owned) { kfree(owned->priv); kfree(owned); }
             return 0;
         }
         else
         {
+            if (owned) { kfree(owned->priv); kfree(owned); }
             return 0;
         }
         if (*p == 0)

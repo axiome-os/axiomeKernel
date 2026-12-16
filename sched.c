@@ -1,4 +1,5 @@
 #include "sched.h"
+#include "arch_mmu.h"
 #include "clock.h"
 #include "printk.h"
 #include "slab.h"
@@ -962,6 +963,42 @@ int sched_thread_registered(struct thread *t, int pid)
     int ok = (thread_find_locked(pid) == t);
     spin_unlock_irq(&s_sched_lock, flags);
     return ok;
+}
+
+int sched_snapshot_thread(int pid, struct thread_snapshot *out)
+{
+    if (!out || pid <= 0)
+        return 0;
+    unsigned long flags = spin_lock_irq(&s_sched_lock);
+    struct thread *t = thread_find_locked(pid);
+    if (!t)
+    {
+        spin_unlock_irq(&s_sched_lock, flags);
+        return 0;
+    }
+    memset(out, 0, sizeof(*out));
+    out->pid = t->pid;
+    out->parent_pid = t->parent_pid;
+    out->cpu_id = t->cpu_id;
+    out->state = t->state;
+    /* RSS counted here, under s_sched_lock: the thread is still
+       registered, so its mmu root cannot be freed concurrently
+       (reap unlinks under this lock before freeing). */
+    out->rss_frames = t->mmu ? mmu_user_frame_count(t->mmu) : 0;
+    out->blocked_since_ns = t->blocked_since_ns;
+    out->quota_limit_ns = t->quota_limit_ns;
+    out->quota_period_ns = t->quota_period_ns;
+    out->quota_used_ns = t->quota_used_ns;
+    out->mem_limit_frames = t->mem_limit_frames;
+    for (int i = 0; i < 15 && t->name[i]; i++)
+        out->name[i] = t->name[i];
+    if (t->blocked_on)
+    {
+        for (int i = 0; i < 23 && t->blocked_on[i]; i++)
+            out->blocked_on[i] = t->blocked_on[i];
+    }
+    spin_unlock_irq(&s_sched_lock, flags);
+    return 1;
 }
 
 /* Free a zombie's resources (list unlinking is the caller's job, under

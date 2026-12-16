@@ -187,6 +187,25 @@ void sched_reap_zombie(struct thread *z);
 void sched_free_zombie(struct thread *z);
 struct thread *sched_find_by_pid(int pid);
 int sched_thread_registered(struct thread *t, int pid);
+
+/* Snapshot of thread fields for lock-free consumers (procfs): copied
+   under s_sched_lock so readers never deref a thread that exits and
+   is reaped (with its mmu root) concurrently. */
+struct thread_snapshot {
+    int pid;
+    int parent_pid;
+    int cpu_id;
+    int state;
+    char name[16];
+    char blocked_on[24];
+    uint64_t blocked_since_ns;
+    uint64_t quota_limit_ns;
+    uint64_t quota_period_ns;
+    uint64_t quota_used_ns;
+    uint64_t mem_limit_frames;
+    uint64_t rss_frames;
+};
+int sched_snapshot_thread(int pid, struct thread_snapshot *out);
 void sched_foreach(void (*fn)(struct thread *, void *), void *arg);
 
 struct proc_info {
