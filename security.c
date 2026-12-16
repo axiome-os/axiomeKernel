@@ -22,8 +22,11 @@ const uint64_t role_caps[NROLES] = {
         CAP_KILL_SELF |
         CAP_NET |
         CAP_IPC |
-        CAP_SETUID |
-        CAP_SETGID |
+        /* No CAP_SETUID/CAP_SETGID: sys_setuid installs the target
+           role's full cap set, so USER+setuid(0) was a one-syscall
+           path to ADMIN (incl. CAP_SYS_ADMIN/module load) with no
+           credential check. Identity switches are for SYSTEM
+           session daemons (login) and ADMIN only. */
         CAP_EXECUTE,
     [ROLE_ADMIN] =
         /* all USER caps ... */
@@ -193,10 +196,11 @@ int security_authenticate(const char *username, const char *password)
     const struct user_entry *u = security_lookup_name(username);
     if (!u)
         return -1;
-    /* 'x' or empty stored hash means "no password set" (shadowed);
-       accept any password in this minimal OS. */
+    /* 'x'/empty stored hash means no usable password: fail closed.
+       (Previously any password was accepted, so the built-in
+       fallback root/system/guest accounts logged in with anything.) */
     if (u->passwd_hash[0] == 0 || (u->passwd_hash[0] == 'x' && u->passwd_hash[1] == 0))
-        return (int)u->uid;
+        return -1;
     char hex[65];
     sha256_hex(password, hex);
     if (strcmp(hex, u->passwd_hash) == 0)
