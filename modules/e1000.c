@@ -44,18 +44,30 @@ static void e1000_reset(struct e1000_softc *sc)
     e1000_read(sc, E1000_ICR);
 }
 
-static void e1000_init_rings(struct e1000_softc *sc)
+static int e1000_init_rings(struct e1000_softc *sc)
 {
     /* Allocate RX ring (page-aligned, physically contiguous). */
     void *rx_phys_page = pmm_alloc_frame();
-    if (!rx_phys_page) { printk("E1000: failed to alloc RX ring page\n"); return; }
+    if (!rx_phys_page) { printk("E1000: failed to alloc RX ring page\n"); return -1; }
     sc->rx_ring = (struct e1000_rx_desc *)vmm_mmap_phys((uint64_t)rx_phys_page, 1, MMU_WRITE);
+    if (!sc->rx_ring)
+    {
+        pmm_free_frame(rx_phys_page);
+        printk("E1000: failed to map RX ring\n");
+        return -1;
+    }
     memset(sc->rx_ring, 0, PAGE_SIZE);
 
     /* Allocate TX ring. */
     void *tx_phys_page = pmm_alloc_frame();
-    if (!tx_phys_page) { printk("E1000: failed to alloc TX ring page\n"); return; }
+    if (!tx_phys_page) { printk("E1000: failed to alloc TX ring page\n"); return -1; }
     sc->tx_ring = (struct e1000_tx_desc *)vmm_mmap_phys((uint64_t)tx_phys_page, 1, MMU_WRITE);
+    if (!sc->tx_ring)
+    {
+        pmm_free_frame(tx_phys_page);
+        printk("E1000: failed to map TX ring\n");
+        return -1;
+    }
     memset(sc->tx_ring, 0, PAGE_SIZE);
 
     /* Fill RX ring with mbufs. */
@@ -65,7 +77,9 @@ static void e1000_init_rings(struct e1000_softc *sc)
     for (int i = 0; i < E1000_RX_DESC_COUNT; i++)
     {
         struct mbuf *m = mbuf_alloc();
-        if (!m) { printk("E1000: mbuf alloc failed at desc %d\n", i); break; }
+        /* Fail the probe on a short ring: remaining descriptors kept
+           addr=0 (phys page 0) and the NIC DMAd into page 0. */
+        if (!m) { printk("E1000: mbuf alloc failed at desc %d\n", i); return -1; }
         sc->rx_mbufs[i] = m;
         sc->rx_ring[i].addr = m->phys;
         sc->rx_ring[i].status = 0;
@@ -92,6 +106,7 @@ static void e1000_init_rings(struct e1000_softc *sc)
     e1000_write(sc, E1000_TDLEN, E1000_TX_DESC_COUNT * sizeof(struct e1000_tx_desc));
     e1000_write(sc, E1000_TDH, 0);
     e1000_write(sc, E1000_TDT, 0);
+    return 0;
 }
 
 static void e1000_read_mac(struct e1000_softc *sc, uint8_t *mac)
@@ -181,16 +196,25 @@ void e1000_rx_poll(void)
         struct mbuf *m = sc->rx_mbufs[idx];
         if (!m)
         {
-            /* Replace with a fresh mbuf. */
+            /* Missing descriptor buffer (should not happen): re-arm
+               this slot with a fresh mbuf and drop the slot's frame
+               rather than delivering a zero-length/foreign buffer.
+               The old code fell through, read the ring length, then
+               overwrote the replacement at re-arm - leaking it. */
             m = mbuf_alloc();
             if (!m) break;
             sc->rx_mbufs[idx] = m;
             sc->rx_ring[idx].addr = m->phys;
             sc->rx_ring[idx].status = 0;
             sc->rx_ring[idx].length = 0;
+            sc->rx_head = (idx + 1) % E1000_RX_DESC_COUNT;
+            e1000_write(sc, E1000_RDT, idx);
+            continue;
         }
 
         uint16_t len = sc->rx_ring[idx].length;
+        if (len > MBUF_DATA_SIZE)
+            len = MBUF_DATA_SIZE;   /* device-reported length is untrusted */
         m->len = len;
         m->data_off = 0;
 
@@ -219,10 +243,13 @@ void e1000_rx_poll(void)
         }
         else
         {
-            /* Out of mbufs — keep using the same one (reinsert). */
+            /* Out of mbufs — keep using the same one (reinsert) and
+               advance RDT past it, or the descriptor is permanently
+               lost from the ring on every pool-exhaustion episode. */
             m->len = 0;
             sc->rx_ring[idx].status = 0;
             sc->rx_ring[idx].length = 0;
+            e1000_write(sc, E1000_RDT, idx);
         }
     }
 }
@@ -278,12 +305,9 @@ int e1000_tx(struct netdev *dev, struct mbuf *m)
     sc->tx_tail = next;
     e1000_write(sc, E1000_TDT, sc->tx_tail);
 
-    spin_unlock_irq(&g_e1000_tx_lock, flags);
-
-    /* Free the original mbuf chain (we copied into tx_m). */
-    mbuf_free(m);
-
-    /* Check for completed TX descriptors and free them. */
+    /* Reclaim completed TX descriptors UNDER the tx lock. The old
+       unlocked scan let two concurrent senders both observe the same
+       DD descriptor and double-free its mbuf (pool corruption). */
     while (sc->tx_ring[sc->tx_head].status & E1000_TXD_STAT_DD)
     {
         if (sc->tx_mbufs[sc->tx_head])
@@ -293,6 +317,11 @@ int e1000_tx(struct netdev *dev, struct mbuf *m)
         }
         sc->tx_head = (sc->tx_head + 1) % E1000_TX_DESC_COUNT;
     }
+
+    spin_unlock_irq(&g_e1000_tx_lock, flags);
+
+    /* Free the original mbuf chain (we copied into tx_m). */
+    mbuf_free(m);
 
     return 0;
 }
@@ -363,7 +392,11 @@ int e1000_probe(struct pci_device *pdev)
     sc->netdev.gateway = ip4_make(10, 0, 2, 1);
 
     /* Initialize descriptor rings. */
-    e1000_init_rings(sc);
+    if (e1000_init_rings(sc) != 0)
+    {
+        printk("E1000: ring init failed, not registering\n");
+        return -1;
+    }
 
     /* Enable device. */
     e1000_enable(sc);

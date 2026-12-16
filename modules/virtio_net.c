@@ -1100,9 +1100,23 @@ int vnet_rx_poll(struct vnet *n, int budget)
 
         if (!bad)
         {
-            total = lens[0] - n->hdr_len;
-            for (uint16_t i = 1; i < nb; i++) total += lens[i];
-            if (total < 14 || total > (uint32_t)n->mtu + 18u + 4u)
+            /* Device-supplied used-ring lengths are untrusted: validate
+               each buffer against the posted mbuf size and the
+               cumulative total (u64 - the old u32 sum wrapped) before
+               any memcpy into the 2048-byte mbuf. */
+            uint64_t total64 = 0;
+            for (uint16_t i = 0; i < nb; i++)
+            {
+                if (lens[i] > MBUF_DATA_SIZE)
+                    bad = 1;
+                total64 += lens[i];
+            }
+            if (lens[0] < n->hdr_len)
+                bad = 1;
+            total64 -= n->hdr_len;
+            total = (uint32_t)total64;
+            if (total64 < 14 || total64 > (uint64_t)n->mtu + 22u ||
+                total64 > MBUF_DATA_SIZE)
                 bad = 1;
             else if (h->hdr.gso_type != VNET_HDR_GSO_NONE)
                 bad = 1;  /* no GUEST_TSO* negotiated */
@@ -1389,7 +1403,7 @@ static int vnet_bringup(struct vnet *n)
     {
         t_cfg_read_dev(t, 10, &mtu, 2);
         mtu = le16_to_cpu(mtu);
-        if (mtu < 68) mtu = 1500;
+        if (mtu < 68 || mtu > 2000) mtu = 1500; /* stack mbuf is 2048 B */
     }
     n->mtu = mtu;
 
