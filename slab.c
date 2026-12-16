@@ -14,6 +14,13 @@ struct slab_header {
     void *free_list;
     int obj_size;
     int free_count;
+    int obj_count;
+    /* One allocated bit per object (min obj_size 32 -> at most 128
+       objects per 4 KiB page). Double-free detection: a second free
+       of the same object finds its bit clear and is refused instead
+       of linking the object twice (the slab_obj magic below was
+       defined but unusable - allocated objects hold user data). */
+    uint64_t alloc_bits[2];
 };
 
 #define SLAB_MAGIC 0xDEADBEEF
@@ -76,6 +83,9 @@ static void slab_grow(int idx)
     hdr->free_list = 0;
     hdr->obj_size = obj_size;
     hdr->free_count = 0;
+    hdr->obj_count = count;
+    hdr->alloc_bits[0] = 0;
+    hdr->alloc_bits[1] = 0;
     hdr->next = slab_caches[idx];
 
     void *cur = (void *)((uintptr_t)vpage + data_start);
@@ -113,6 +123,8 @@ static void *kmalloc_impl(size_t size)
            pointer is rounded up to a 16-byte boundary below, so
            reserve room for that padding too. */
         uintptr_t data_off = (sizeof(struct big_hdr) + 15) & ~(uintptr_t)15;
+        if (size > (size_t)UINT64_MAX - data_off - (PAGE_SIZE - 1))
+            return 0; /* npages computation would wrap to a tiny alloc */
         uint64_t npages = (data_off + size + PAGE_SIZE - 1) / PAGE_SIZE;
         uint64_t phys = (uint64_t)pmm_alloc_frames(npages);
         if (!phys)
@@ -157,6 +169,17 @@ static void *kmalloc_impl(size_t size)
     hdr->free_list = *(void **)obj;
     hdr->free_count--;
 
+    /* Mark allocated (objects are page-aligned slots from data_start). */
+    {
+        int header_bytes = sizeof(struct slab_header);
+        int data_start = (header_bytes + hdr->obj_size - 1) /
+                         hdr->obj_size * hdr->obj_size;
+        int idx2 = (int)(((uintptr_t)obj - (uintptr_t)hdr - data_start) /
+                         hdr->obj_size);
+        if (idx2 >= 0 && idx2 < hdr->obj_count && idx2 < 128)
+            hdr->alloc_bits[idx2 >> 6] |= (1ULL << (idx2 & 63));
+    }
+
     return obj;
 }
 
@@ -175,6 +198,16 @@ static void kfree_impl(void *ptr)
         struct big_hdr *h = (struct big_hdr *)page_base;
         uint64_t npages = h->npages;
         uint64_t phys_base = h->phys_base;
+        /* Validate before unmapping/freeing an arbitrary phys range
+           taken from (possibly user-corrupted) payload words. */
+        if (npages == 0 || npages > (1u << 20) ||
+            (phys_base & (PAGE_SIZE - 1)) != 0)
+        {
+            printk("SLAB: corrupt big_hdr magic=%lx npages=%lu phys=%lx, free refused\n",
+                   (unsigned long)h->magic, (unsigned long)npages,
+                   (unsigned long)phys_base);
+            return;
+        }
         /* One batched shootdown for the whole range (was one full-CR3
            IPI per page). Frames are quarantined until every CPU acks. */
         vmm_unmap_range(page_base, npages);
@@ -196,6 +229,33 @@ static void kfree_impl(void *ptr)
             }
         }
         return;
+    }
+
+    if (hdr->magic != SLAB_MAGIC)
+    {
+        printk("SLAB: kfree of foreign/interior pointer %p refused\n", ptr);
+        return;
+    }
+    {
+        int header_bytes = sizeof(struct slab_header);
+        int data_start = (header_bytes + hdr->obj_size - 1) /
+                         hdr->obj_size * hdr->obj_size;
+        uintptr_t off = addr - (page_base + (uintptr_t)data_start);
+        if (hdr->obj_size <= 0 ||
+            (off % (uintptr_t)hdr->obj_size) != 0 ||
+            (int)(off / (uintptr_t)hdr->obj_size) >= hdr->obj_count)
+        {
+            printk("SLAB: kfree of non-object pointer %p refused\n", ptr);
+            return;
+        }
+        int idx = (int)(off / (uintptr_t)hdr->obj_size);
+        if (idx >= 128 ||
+            !(hdr->alloc_bits[idx >> 6] & (1ULL << (idx & 63))))
+        {
+            printk("SLAB: double-free of %p refused\n", ptr);
+            return;
+        }
+        hdr->alloc_bits[idx >> 6] &= ~(1ULL << (idx & 63));
     }
 
     *(void **)ptr = hdr->free_list;
