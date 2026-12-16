@@ -625,6 +625,35 @@ int mmu_protect(struct mmu_root *root, uint64_t virt, uint32_t flags)
     return 0;
 }
 
+/* Free a partially built clone (failure path): USER entries only -
+   non-user entries alias kernel tables and are not ours to free.
+   SHARED frames belong to their segment owner. Frees tbl itself. */
+static void free_clone_partial(uint64_t *tbl, int level)
+{
+    for (int i = 0; i < 512; i++)
+    {
+        uint64_t e = tbl[i];
+        if (!(e & X86_PTE_PRESENT) || !(e & X86_PTE_USER))
+            continue;
+        uint64_t phys = e & X86_PTE_ADDR_MASK;
+        if (level == 1)
+        {
+            if (!(e & X86_PTE_SHARED))
+                pmm_free_frame((void *)(uintptr_t)phys);
+        }
+        else if (level == 2 && (e & X86_PTE_HUGE))
+        {
+            if (!(e & X86_PTE_SHARED))
+                pmm_free_frames((void *)(uintptr_t)phys, 512);
+        }
+        else
+        {
+            free_clone_partial((uint64_t *)(uintptr_t)phys, level - 1);
+        }
+    }
+    pmm_free_frame(tbl);
+}
+
 static struct mmu_root *clone_level(struct mmu_root *src, int level, int deep_user)
 {
     struct mmu_root *dst = (struct mmu_root *)(uintptr_t)pmm_alloc_frame();
@@ -655,26 +684,67 @@ static struct mmu_root *clone_level(struct mmu_root *src, int level, int deep_us
 
         if (level > 1)
         {
-            if ((level == 2) && (e & X86_PTE_HUGE))
+            uint64_t *next_src = (uint64_t *)(uintptr_t)(e & X86_PTE_ADDR_MASK);
+            if (e & X86_PTE_HUGE)
             {
-                dst->entry[i] = e;
+                /* User huge page. 2 MiB (level 2): deep-copy so the
+                   child does not alias the parent's frames RW - the
+                   old code shared them verbatim, so either side
+                   exiting freed frames the other still mapped.
+                   SHARED huge pages stay shared. 1 GiB (level 3):
+                   refuse (no callers create these) rather than
+                   mis-clone. */
+                if (level != 2)
+                {
+                    free_clone_partial((uint64_t *)dst, level);
+                    return 0;
+                }
+                if (e & X86_PTE_SHARED)
+                {
+                    dst->entry[i] = e;
+                    continue;
+                }
+                void *np = pmm_alloc_frames(512);
+                if (!np)
+                {
+                    free_clone_partial((uint64_t *)dst, level);
+                    return 0;
+                }
+                __builtin_memcpy(np, next_src, 512 * PAGE_SIZE);
+                dst->entry[i] = (uint64_t)(uintptr_t)np |
+                                (e & ~X86_PTE_ADDR_MASK);
                 continue;
             }
-            uint64_t *next_src = (uint64_t *)(uintptr_t)(e & X86_PTE_ADDR_MASK);
             uint64_t *next_dst = (uint64_t *)(uintptr_t)clone_level(
                 (struct mmu_root *)next_src, level - 1, deep_user);
             if (!next_dst)
+            {
+                free_clone_partial((uint64_t *)dst, level);
                 return 0;
+            }
             dst->entry[i] = (uint64_t)(uintptr_t)next_dst | (e & 0x1FF & ~X86_PTE_HUGE);
         }
         else
         {
+            /* Leaf: copy the DATA frame, not just the page table.
+               The old code copied PTEs verbatim (parent and child
+               mapped the same RW frames with no COW and no refcount,
+               so exec/exit of either side freed the other's live
+               memory). SHARED frames (SHM/GEM/fb) stay shared. */
             uint64_t *next_src = (uint64_t *)(uintptr_t)(e & X86_PTE_ADDR_MASK);
+            if (e & X86_PTE_SHARED)
+            {
+                dst->entry[i] = e;
+                continue;
+            }
             uint64_t np = (uint64_t)pmm_alloc_frame();
             if (!np)
+            {
+                free_clone_partial((uint64_t *)dst, level);
                 return 0;
+            }
             __builtin_memcpy((void *)(uintptr_t)np, next_src, PAGE_SIZE);
-            dst->entry[i] = np | (e & 0x1FF);
+            dst->entry[i] = np | (e & ~X86_PTE_ADDR_MASK);
         }
     }
     return dst;
