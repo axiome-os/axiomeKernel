@@ -8,9 +8,16 @@
 #include "string.h"
 #include "spinlock.h"
 
+/* Socket table: refcounted entries referenced by per-thread FD_SOCKET
+   descriptors (priv = entry index + 1). Previously the table index was
+   handed to userspace directly as a global, unauthenticated fd: any
+   process could guess/use/close any other's socket, and exit leaked
+   entries forever. Now ownership is the fd table itself: dup/fork
+   share via refcount, close/exit release, and an fd number is only
+   meaningful in its owner's table. */
 static struct sock_entry g_sock_table[SOCKET_TABLE_SIZE];
 /* Table lock only: transport calls (which may block/yield) run on a
-   snapshot taken under this lock. */
+   snapshot taken under this lock, with a held entry ref. */
 static spinlock_t s_sock_lock = SPINLOCK_INIT;
 
 /* Caller holds s_sock_lock. */
@@ -22,27 +29,88 @@ static int sock_alloc_locked(void)
         {
             /* Clear stale proto/handle/peer: the entry is published
                in_use=1 immediately, and a racer snapshotting in the
-               window before sock_create fills it would otherwise
-               see the previous occupant's transport handle. */
+               window before create fills it would otherwise see the
+               previous occupant's transport handle. */
             memset(&g_sock_table[i], 0, sizeof(g_sock_table[i]));
             g_sock_table[i].in_use = 1;
+            g_sock_table[i].refcount = 1;   /* the creating fd's ref */
             return i;
         }
     }
     return -1;
 }
 
-/* Snapshot (proto, handle, peer) under the table lock; -1 if invalid. */
-static int sock_snapshot(int fd, int *proto_out, int *handle_out,
-                         ip4_addr_t *peer_ip_out, uint16_t *peer_port_out)
+void sock_ref_entry(int entry)
 {
-    if (fd < 0 || fd >= SOCKET_TABLE_SIZE)
+    if (entry < 0 || entry >= SOCKET_TABLE_SIZE)
+        return;
+    unsigned long flags = spin_lock_irq(&s_sock_lock);
+    if (g_sock_table[entry].in_use)
+        g_sock_table[entry].refcount++;
+    spin_unlock_irq(&s_sock_lock, flags);
+}
+
+void sock_release_entry(int entry)
+{
+    if (entry < 0 || entry >= SOCKET_TABLE_SIZE)
+        return;
+    int proto = SOCK_PROTO_NONE, handle = -1;
+    unsigned long flags = spin_lock_irq(&s_sock_lock);
+    struct sock_entry *se = &g_sock_table[entry];
+    if (!se->in_use)
+    {
+        spin_unlock_irq(&s_sock_lock, flags);
+        return;
+    }
+    if (--se->refcount > 0)
+    {
+        spin_unlock_irq(&s_sock_lock, flags);
+        return;
+    }
+    proto = se->proto;
+    handle = se->handle;
+    memset(se, 0, sizeof(*se));
+    spin_unlock_irq(&s_sock_lock, flags);
+
+    if (proto == SOCK_PROTO_UDP)
+        udp_close(handle);
+    else if (proto == SOCK_PROTO_TCP)
+        tcp_close(handle);
+}
+
+/* Resolve a per-thread fd to a table entry index, or -1. */
+static int sock_resolve(int fd)
+{
+    struct thread *t = sched_current();
+    if (!t || fd < 0 || fd >= MAX_FD)
+        return -1;
+    struct vfs_file *f = &t->fds[fd];
+    if (!f->used || f->kind != FD_SOCKET)
+        return -1;
+    int entry = (int)(uintptr_t)f->priv - 1;
+    if (entry < 0 || entry >= SOCKET_TABLE_SIZE)
+        return -1;
+    return entry;
+}
+
+/* Snapshot (proto, handle, peer) under the table lock AND take a held
+   ref (returned via entry_out): the entry/transport handle stay valid
+   for the duration of the operation even if another fd referencing
+   the same entry is closed concurrently. -1 if invalid. */
+static int sock_snapshot_get(int fd, int *entry_out, int *proto_out,
+                             int *handle_out, ip4_addr_t *peer_ip_out,
+                             uint16_t *peer_port_out)
+{
+    int entry = sock_resolve(fd);
+    if (entry < 0)
         return -1;
     unsigned long flags = spin_lock_irq(&s_sock_lock);
-    struct sock_entry *se = &g_sock_table[fd];
+    struct sock_entry *se = &g_sock_table[entry];
     int ok = se->in_use;
     if (ok)
     {
+        se->refcount++;
+        if (entry_out) *entry_out = entry;
         *proto_out = se->proto;
         *handle_out = se->handle;
         if (peer_ip_out) *peer_ip_out = se->peer_ip;
@@ -57,16 +125,18 @@ void socket_init(void)
     memset(g_sock_table, 0, sizeof(g_sock_table));
 }
 
-
-int sock_create(int domain, int type, int proto)
+/* Allocate a transport socket + table entry (refcount=1 for the fd
+   the caller is about to attach). Returns 0 on success. */
+int sock_create_entry(int domain, int type, int *entry_out)
 {
-    (void)proto;
-    if (domain != AF_INET) return -1;
+    if (domain != AF_INET || !entry_out)
+        return -1;
 
     unsigned long flags = spin_lock_irq(&s_sock_lock);
-    int fd = sock_alloc_locked();
+    int entry = sock_alloc_locked();
     spin_unlock_irq(&s_sock_lock, flags);
-    if (fd < 0) return -1;
+    if (entry < 0)
+        return -1;
 
     int handle;
     int proto_kind;
@@ -88,177 +158,213 @@ int sock_create(int domain, int type, int proto)
     if (handle < 0)
     {
         flags = spin_lock_irq(&s_sock_lock);
-        g_sock_table[fd].in_use = 0;
+        memset(&g_sock_table[entry], 0, sizeof(g_sock_table[entry]));
         spin_unlock_irq(&s_sock_lock, flags);
         return -1;
     }
 
     flags = spin_lock_irq(&s_sock_lock);
-    g_sock_table[fd].proto = proto_kind;
-    g_sock_table[fd].handle = handle;
+    g_sock_table[entry].proto = proto_kind;
+    g_sock_table[entry].handle = handle;
     {
         struct thread *t = sched_current();
-        g_sock_table[fd].owner_pid = t ? t->pid : 0;
+        g_sock_table[entry].owner_pid = t ? t->pid : 0;
     }
     spin_unlock_irq(&s_sock_lock, flags);
-    return fd;
+    *entry_out = entry;
+    return 0;
+}
+
+/* Attach an entry to a new fd in the current thread. Returns the fd
+   or -1 (entry ref dropped on failure). */
+static int sock_attach_fd(int entry)
+{
+    struct thread *t = sched_current();
+    if (!t)
+    {
+        sock_release_entry(entry);
+        return -1;
+    }
+    for (int fd = 0; fd < MAX_FD; fd++)
+    {
+        if (!t->fds[fd].used)
+        {
+            t->fds[fd].used = 1;
+            t->fds[fd].kind = FD_SOCKET;
+            t->fds[fd].node = 0;
+            t->fds[fd].off = 0;
+            t->fds[fd].flags = 0;
+            t->fds[fd].priv = (void *)(uintptr_t)(entry + 1);
+            return fd;
+        }
+    }
+    sock_release_entry(entry);
+    return -1;
 }
 
 int sock_bind(int fd, const struct sockaddr *addr, int addrlen)
 {
-    int proto, handle;
-    if (sock_snapshot(fd, &proto, &handle, 0, 0) < 0)
+    int proto, handle, entry;
+    if (sock_snapshot_get(fd, &entry, &proto, &handle, 0, 0) < 0)
         return -1;
     (void)addrlen;
     const struct sockaddr_in *sin = (const struct sockaddr_in *)addr;
     uint16_t port = be16toh(sin->sin_port);
+    int r;
     if (proto == SOCK_PROTO_UDP)
-        return udp_bind(handle, port);
-    if (proto == SOCK_PROTO_TCP)
-        return tcp_bind(handle, port);
-    return -1;
+        r = udp_bind(handle, port);
+    else if (proto == SOCK_PROTO_TCP)
+        r = tcp_bind(handle, port);
+    else
+        r = -1;
+    sock_release_entry(entry);
+    return r;
 }
 
 int sock_connect(int fd, const struct sockaddr *addr, int addrlen)
 {
-    int proto, handle;
-    if (sock_snapshot(fd, &proto, &handle, 0, 0) < 0)
+    int proto, handle, entry;
+    if (sock_snapshot_get(fd, &entry, &proto, &handle, 0, 0) < 0)
         return -1;
     (void)addrlen;
-    struct sock_entry *se = &g_sock_table[fd];
     const struct sockaddr_in *sin = (const struct sockaddr_in *)addr;
 
+    int r;
     if (proto == SOCK_PROTO_TCP)
-        return tcp_connect(handle, sin->sin_addr, be16toh(sin->sin_port));
-
-    /* UDP: store peer address for send/recv and filter RX to it. */
-    if (proto == SOCK_PROTO_UDP)
     {
-        unsigned long flags = spin_lock_irq(&s_sock_lock);
-        if (g_sock_table[fd].in_use)
-        {
-            g_sock_table[fd].peer_ip = sin->sin_addr;
-            g_sock_table[fd].peer_port = be16toh(sin->sin_port);
-            spin_unlock_irq(&s_sock_lock, flags);
-            return udp_connect(handle, sin->sin_addr,
-                               be16toh(sin->sin_port));
-        }
-        spin_unlock_irq(&s_sock_lock, flags);
-        return -1;
+        r = tcp_connect(handle, sin->sin_addr, be16toh(sin->sin_port));
     }
-
-    return -1;
+    else if (proto == SOCK_PROTO_UDP)
+    {
+        /* Store peer for send/recv filtering, then register it with
+           the UDP layer so RX is filtered to this peer. */
+        unsigned long flags = spin_lock_irq(&s_sock_lock);
+        if (g_sock_table[entry].in_use)
+        {
+            g_sock_table[entry].peer_ip = sin->sin_addr;
+            g_sock_table[entry].peer_port = be16toh(sin->sin_port);
+            spin_unlock_irq(&s_sock_lock, flags);
+            r = udp_connect(handle, sin->sin_addr,
+                            be16toh(sin->sin_port));
+        }
+        else
+        {
+            spin_unlock_irq(&s_sock_lock, flags);
+            r = -1;
+        }
+    }
+    else
+        r = -1;
+    sock_release_entry(entry);
+    return r;
 }
 
 int sock_listen(int fd)
 {
-    int proto, handle;
-    if (sock_snapshot(fd, &proto, &handle, 0, 0) < 0)
+    int proto, handle, entry;
+    if (sock_snapshot_get(fd, &entry, &proto, &handle, 0, 0) < 0)
         return -1;
-    if (proto == SOCK_PROTO_TCP)
-        return tcp_listen(handle);
-    return -1;
+    int r = (proto == SOCK_PROTO_TCP) ? tcp_listen(handle) : -1;
+    sock_release_entry(entry);
+    return r;
 }
 
 int sock_accept(int fd)
 {
-    int proto, handle;
-    if (sock_snapshot(fd, &proto, &handle, 0, 0) < 0)
+    int proto, handle, entry;
+    if (sock_snapshot_get(fd, &entry, &proto, &handle, 0, 0) < 0)
         return -1;
-    if (proto != SOCK_PROTO_TCP) return -1;
+    if (proto != SOCK_PROTO_TCP)
+    {
+        sock_release_entry(entry);
+        return -1;
+    }
 
     int child = tcp_accept(handle);
-    if (child < 0) return -1;
+    sock_release_entry(entry);
+    if (child < 0)
+        return -1;
 
-    /* Wrap the child TCP socket in a new fd. */
+    /* Wrap the child TCP socket in a new entry + fd. On any failure
+       the child transport socket is closed (previously leaked when
+       the fd table was full). */
     unsigned long flags = spin_lock_irq(&s_sock_lock);
-    int new_fd = sock_alloc_locked();
-    if (new_fd >= 0)
+    int new_entry = sock_alloc_locked();
+    if (new_entry >= 0)
     {
-        g_sock_table[new_fd].proto = SOCK_PROTO_TCP;
-        g_sock_table[new_fd].handle = child;
+        struct thread *t = sched_current();
+        g_sock_table[new_entry].proto = SOCK_PROTO_TCP;
+        g_sock_table[new_entry].handle = child;
+        g_sock_table[new_entry].owner_pid = t ? t->pid : 0;
     }
     spin_unlock_irq(&s_sock_lock, flags);
+    if (new_entry < 0)
+    {
+        tcp_close(child);
+        return -1;
+    }
+    int new_fd = sock_attach_fd(new_entry);
+    if (new_fd < 0)
+    {
+        /* attach dropped the entry ref (==1): freed + transport closed */
+        return -1;
+    }
     return new_fd;
 }
 
 long sock_send(int fd, const void *buf, size_t len)
 {
-    int proto, handle;
+    int proto, handle, entry;
     ip4_addr_t peer_ip;
     uint16_t peer_port;
-    if (sock_snapshot(fd, &proto, &handle, &peer_ip, &peer_port) < 0)
+    if (sock_snapshot_get(fd, &entry, &proto, &handle,
+                         &peer_ip, &peer_port) < 0)
         return -1;
+    long r;
     if (proto == SOCK_PROTO_TCP)
-        return tcp_send(handle, buf, len);
-    if (proto == SOCK_PROTO_UDP)
-        return udp_sendto(handle, peer_ip, peer_port, buf, len);
-    return -1;
+        r = tcp_send(handle, buf, len);
+    else if (proto == SOCK_PROTO_UDP)
+        r = udp_sendto(handle, peer_ip, peer_port, buf, len);
+    else
+        r = -1;
+    sock_release_entry(entry);
+    return r;
 }
 
 long sock_recv(int fd, void *buf, size_t max)
 {
-    int proto, handle;
-    if (sock_snapshot(fd, &proto, &handle, 0, 0) < 0)
+    int proto, handle, entry;
+    if (sock_snapshot_get(fd, &entry, &proto, &handle, 0, 0) < 0)
         return -1;
+    long r;
     if (proto == SOCK_PROTO_TCP)
-        return tcp_recv(handle, buf, max);
-    if (proto == SOCK_PROTO_UDP)
+        r = tcp_recv(handle, buf, max);
+    else if (proto == SOCK_PROTO_UDP)
     {
         ip4_addr_t src_ip;
         uint16_t src_port;
-        return udp_recvfrom(handle, buf, max, &src_ip, &src_port);
+        r = udp_recvfrom(handle, buf, max, &src_ip, &src_port);
     }
-    return -1;
+    else
+        r = -1;
+    sock_release_entry(entry);
+    return r;
 }
 
 int sock_close(int fd)
 {
-    int proto, handle;
-    unsigned long flags = spin_lock_irq(&s_sock_lock);
-    if (fd < 0 || fd >= SOCKET_TABLE_SIZE || !g_sock_table[fd].in_use)
-    {
-        spin_unlock_irq(&s_sock_lock, flags);
+    int entry = sock_resolve(fd);
+    if (entry < 0)
         return -1;
-    }
-    proto = g_sock_table[fd].proto;
-    handle = g_sock_table[fd].handle;
-    g_sock_table[fd].in_use = 0;
-    spin_unlock_irq(&s_sock_lock, flags);
-
-    if (proto == SOCK_PROTO_UDP)
-        udp_close(handle);
-    else if (proto == SOCK_PROTO_TCP)
-        tcp_close(handle);
-    return 0;
-}
-
-/* Close every socket owned by `pid` (called from thread teardown).
-   Previously nothing closed sockets on exit: a process that exited
-   without explicit close leaked its fd + transport slot forever, so
-   repeated short-lived clients permanently exhausted the tables. */
-void sock_close_owner(int pid)
-{
-    if (pid <= 0)
-        return;
-    for (int fd = 0; fd < SOCKET_TABLE_SIZE; fd++)
+    struct thread *t = sched_current();
+    if (t && fd < MAX_FD && t->fds[fd].kind == FD_SOCKET)
     {
-        int proto, handle;
-        unsigned long flags = spin_lock_irq(&s_sock_lock);
-        if (!g_sock_table[fd].in_use ||
-            g_sock_table[fd].owner_pid != pid)
-        {
-            spin_unlock_irq(&s_sock_lock, flags);
-            continue;
-        }
-        proto = g_sock_table[fd].proto;
-        handle = g_sock_table[fd].handle;
-        g_sock_table[fd].in_use = 0;
-        g_sock_table[fd].owner_pid = 0;
-        spin_unlock_irq(&s_sock_lock, flags);
-        if (proto == SOCK_PROTO_UDP)
-            udp_close(handle);
-        else if (proto == SOCK_PROTO_TCP)
-            tcp_close(handle);
+        t->fds[fd].used = 0;
+        t->fds[fd].kind = FD_FREE;
+        t->fds[fd].node = 0;
+        t->fds[fd].off = 0;
+        t->fds[fd].priv = 0;
     }
+    sock_release_entry(entry);
+    return 0;
 }

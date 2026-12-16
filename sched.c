@@ -14,6 +14,8 @@
 #include "smp.h"
 #include "spinlock.h"
 #include "lockdebug.h"
+extern void sock_ref_entry(int entry);
+extern void sock_release_entry(int entry);
 
 void context_switch(uint64_t *old_rsp, uint64_t new_rsp, uint64_t new_kstack_top);
 extern void user_iret_stub(void);
@@ -93,7 +95,14 @@ static void thread_init_vfs(struct thread *t)
 
 static void thread_ref_fd(struct vfs_file *f)
 {
-    if (!f->used || !f->node)
+    if (!f->used)
+        return;
+    if (f->kind == FD_SOCKET)
+    {
+        sock_ref_entry((int)(uintptr_t)f->priv - 1);
+        return;
+    }
+    if (!f->node)
         return;
     if (f->kind == FD_VNODE)
     {
@@ -157,7 +166,12 @@ static void thread_close_fds(struct thread *t)
         struct vfs_file *f = &t->fds[i];
         if (!f->used)
             continue;
-        if (f->kind == FD_VNODE)
+        if (f->kind == FD_SOCKET)
+        {
+            sock_release_entry((int)(uintptr_t)f->priv - 1);
+            f->priv = 0;
+        }
+        else if (f->kind == FD_VNODE)
         {
             if (f->priv && PTY_PRIV_IS((uintptr_t)f->priv))
             {
@@ -978,12 +992,12 @@ void sched_thread_get(struct thread *t)
 static struct thread *s_deferred_free;
 
 extern void shm_thread_exit(struct thread *t);
-extern void sock_close_owner(int pid);
 
 static void thread_destroy(struct thread *t)
 {
     shm_thread_exit(t);
-    sock_close_owner(t->pid);
+    /* FD_SOCKET descriptors are released by thread_close_fds at
+       exit, so no owner sweep is needed here. */
     if (t->stack_base)
     {
         uint64_t stack_frames = (THREAD_STACK_SIZE + PAGE_SIZE - 1) / PAGE_SIZE;
@@ -1087,7 +1101,6 @@ int sched_snapshot_thread(int pid, struct thread_snapshot *out)
 /* Free a zombie's resources (list unlinking is the caller's job, under
    s_sched_lock). */
 extern void shm_thread_exit(struct thread *t);
-extern void sock_close_owner(int pid);
 
 static void thread_free_zombie(struct thread *z)
 {

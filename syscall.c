@@ -1177,7 +1177,11 @@ static uint64_t sys_close(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, ui
         t->fds[fd].off = 0;
         return 0;
     }
-    if (t->fds[fd].kind == FD_VNODE)
+    if (t->fds[fd].kind == FD_SOCKET)
+    {
+        sock_release_entry((int)(uintptr_t)t->fds[fd].priv - 1);
+    }
+    else if (t->fds[fd].kind == FD_VNODE)
     {
         /* AXW/PTY: release per-open state if this fd carried any. */
         if (t->fds[fd].priv)
@@ -1532,7 +1536,11 @@ static uint64_t sys_dup2(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uin
     n->flags = o->flags & ~(uint32_t)O_CLOEXEC;   /* dup2/dup clear CLOEXEC */
     n->priv = o->priv; /* per-open state (PTY slot / axw conn): without
                           this dup2'd stdio loses device routing entirely */
-    if (o->kind == FD_VNODE && o->node)
+    if (o->kind == FD_SOCKET)
+    {
+        sock_ref_entry((int)(uintptr_t)o->priv - 1);
+    }
+    else if (o->kind == FD_VNODE && o->node)
     {
         o->node->refcount++;
         fd_priv_ref(o);
@@ -1917,7 +1925,25 @@ static uint64_t sys_ps(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint6
 static uint64_t sys_socket_create(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a3; (void)a4; (void)a5;
-    return (uint64_t)sock_create((int)a1, (int)a2, 0);
+    struct thread *t = sched_current();
+    if (!t)
+        return (uint64_t)-EINVAL;
+    int entry;
+    if (sock_create_entry((int)a1, (int)a2, &entry) != 0)
+        return (uint64_t)-EINVAL;
+    int fd = fd_alloc(t);
+    if (fd < 0)
+    {
+        sock_release_entry(entry);
+        return (uint64_t)-EMFILE;
+    }
+    t->fds[fd].used = 1;
+    t->fds[fd].kind = FD_SOCKET;
+    t->fds[fd].node = 0;
+    t->fds[fd].off = 0;
+    t->fds[fd].flags = 0;
+    t->fds[fd].priv = (void *)(uintptr_t)(entry + 1);
+    return (uint64_t)fd;
 }
 
 static uint64_t sys_socket_bind(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
@@ -3655,7 +3681,11 @@ static uint64_t sys_dup(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint
     n->off = o->off;
     n->flags = o->flags & ~(uint32_t)O_CLOEXEC;   /* dup2/dup clear CLOEXEC */
     n->priv = o->priv;
-    if (o->kind == FD_VNODE && o->node)
+    if (o->kind == FD_SOCKET)
+    {
+        sock_ref_entry((int)(uintptr_t)o->priv - 1);
+    }
+    else if (o->kind == FD_VNODE && o->node)
     {
         o->node->refcount++;
         fd_priv_ref(o);

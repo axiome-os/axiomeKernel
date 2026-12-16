@@ -32,17 +32,21 @@ struct sock_entry {
     int        handle;    /* index into udp_sock / tcp_sock table */
     ip4_addr_t peer_ip;   /* connected peer (UDP) */
     uint16_t   peer_port;
-    int        owner_pid; /* creating thread (closed on its exit) */
+    int        owner_pid; /* creating thread (informational) */
+    volatile int refcount; /* fd references (dup/fork share entries) */
 };
 
 /* Initialise the socket layer. */
 void socket_init(void);
 
-/* Close every socket owned by `pid` (thread teardown). */
-void sock_close_owner(int pid);
+/* Entry lifetime (FD_SOCKET integration): create allocates an entry
+   with refcount=1 owned by the attaching fd; release drops it. */
+int sock_create_entry(int domain, int type, int *entry_out);
+void sock_ref_entry(int entry);
+void sock_release_entry(int entry);
 
-/* Create a socket. Returns fd (>=0) or -1. */
-int sock_create(int domain, int type, int proto);
+/* (Socket creation moved to sock_create_entry + fd attach in the
+   syscall layer: sockets are FD_SOCKET descriptors now.) */
 
 /* Bind a socket. */
 int sock_bind(int fd, const struct sockaddr *addr, int addrlen);
