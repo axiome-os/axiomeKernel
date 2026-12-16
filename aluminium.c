@@ -118,6 +118,10 @@ static long al_ioctl_submit(void *arg)
 
     struct aluminium_cmd *cmds = (struct aluminium_cmd *)(uintptr_t)gem->phys;
 
+    /* cmd_count is user-controlled; bound the walk to the GEM object. */
+    if (req->cmd_count > gem->size / sizeof(struct aluminium_cmd))
+        return -1;
+
     for (uint32_t i = 0; i < req->cmd_count; i++)
     {
         struct aluminium_cmd *c = &cmds[i];

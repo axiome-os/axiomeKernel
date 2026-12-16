@@ -11,6 +11,10 @@
 #include <stddef.h>
 
 #define GEM_MAX_OBJECTS 64
+/* Per-object cap: (size + 0xFFF) >> 12 wraps for size near 2^64, which
+   allocated one frame and then memset exabytes through the identity
+   map. Reject anything beyond a sane graphics buffer before rounding. */
+#define GEM_MAX_BYTES (256ULL << 20)
 
 static struct drm_gem_object g_gem_objects[GEM_MAX_OBJECTS];
 
@@ -35,7 +39,7 @@ static uint32_t gem_alloc_handle(void)
 struct drm_gem_object *drm_gem_alloc(struct drm_device *dev, uint64_t size)
 {
     (void)dev;
-    if (size == 0)
+    if (size == 0 || size > GEM_MAX_BYTES)
         return 0;
     uint64_t pages = (size + 0xFFF) >> 12;
     void *phys = pmm_alloc_frames(pages);
@@ -57,7 +61,7 @@ struct drm_gem_object *drm_gem_alloc(struct drm_device *dev, uint64_t size)
     g->height = 0;
     g->refcount = 1;
     g->mapped = 0;
-    __builtin_memset(phys, 0, (size_t)size);
+    __builtin_memset(phys, 0, (size_t)(pages << 12));
     printk("GEM: allocated handle=%u size=%llu pages=%llu phys=0x%lx\n",
            handle, (unsigned long long)size,
            (unsigned long long)pages, (unsigned long)(uintptr_t)phys);
