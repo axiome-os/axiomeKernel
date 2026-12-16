@@ -46,23 +46,30 @@ struct axfs_state {
     struct vnode *root;
 };
 
-static void afs_read_block(struct axfs_state *st, uint64_t block, void *buf)
+static int afs_read_block(struct axfs_state *st, uint64_t block, void *buf)
 {
-    blk_read(st->bd, (uint64_t)st->part_start + block * AXFS_SECTORS_PER_BLOCK,
-             AXFS_SECTORS_PER_BLOCK, buf);
+    if (block >= st->total_blocks)
+        return -1;
+    return blk_read(st->bd, (uint64_t)st->part_start + block * AXFS_SECTORS_PER_BLOCK,
+                    AXFS_SECTORS_PER_BLOCK, buf);
 }
-static void afs_write_block(struct axfs_state *st, uint64_t block, const void *buf)
+static int afs_write_block(struct axfs_state *st, uint64_t block, const void *buf)
 {
-    blk_write(st->bd, (uint64_t)st->part_start + block * AXFS_SECTORS_PER_BLOCK,
-              AXFS_SECTORS_PER_BLOCK, buf);
+    if (block >= st->total_blocks)
+        return -1;
+    return blk_write(st->bd, (uint64_t)st->part_start + block * AXFS_SECTORS_PER_BLOCK,
+                     AXFS_SECTORS_PER_BLOCK, buf);
 }
 
 /* ---- free-space bitmap (single block; covers 32768 blocks = 128 MB) ---- */
+#define AFS_NO_BLOCK UINT64_MAX
 static uint64_t afs_alloc_block(struct axfs_state *st)
 {
     uint8_t bm[AXFS_BLOCK_SIZE];
-    afs_read_block(st, st->free_bitmap_block, bm);
-    for (uint64_t i = 0; i < st->total_blocks; i++)
+    uint64_t limit = st->total_blocks < 32768 ? st->total_blocks : 32768;
+    if (afs_read_block(st, st->free_bitmap_block, bm) != 0)
+        return AFS_NO_BLOCK;
+    for (uint64_t i = 0; i < limit; i++)
     {
         uint64_t byte = i / 8, bit = i % 8;
         if (!(bm[byte] & (1u << bit)))
@@ -72,12 +79,15 @@ static uint64_t afs_alloc_block(struct axfs_state *st)
             return i;
         }
     }
-    return 0; /* exhausted */
+    return AFS_NO_BLOCK; /* exhausted: callers must check, never use block 0 */
 }
 static void afs_free_block(struct axfs_state *st, uint64_t block)
 {
     uint8_t bm[AXFS_BLOCK_SIZE];
-    afs_read_block(st, st->free_bitmap_block, bm);
+    if (block >= 32768 || block >= st->total_blocks)
+        return;
+    if (afs_read_block(st, st->free_bitmap_block, bm) != 0)
+        return;
     bm[block / 8] &= ~(1u << (block % 8));
     afs_write_block(st, st->free_bitmap_block, bm);
 }
@@ -102,11 +112,30 @@ static void afs_write_super(struct axfs_state *st)
     afs_write_block(st, 1, blk); /* checkpoint backup */
 }
 
-static void afs_read_inode(struct axfs_state *st, uint64_t block, struct axfs_inode *out)
+static int afs_read_inode(struct axfs_state *st, uint64_t block, struct axfs_inode *out)
 {
     uint8_t blk[AXFS_BLOCK_SIZE];
-    afs_read_block(st, block, blk);
+    if (afs_read_block(st, block, blk) != 0)
+        return -1;
+    /* Verify the FNV-1a object checksum (never checked on read: I/O
+       errors and torn writes were parsed as metadata) and clamp the
+       extent table to the in-memory array with in-volume physical
+       blocks (extent_count loops indexed extents[160] unbounded). */
+    struct axfs_obj_hdr *h = (struct axfs_obj_hdr *)blk;
+    if (afs_checksum_of(blk) != h->checksum)
+        return -1;
     __builtin_memcpy(out, blk, sizeof(*out));
+    if (out->extent_count > AXFS_MAX_EXTENTS)
+        out->extent_count = AXFS_MAX_EXTENTS;
+    for (uint32_t i = 0; i < out->extent_count; i++)
+    {
+        if (out->extents[i].physical_block >= st->total_blocks)
+        {
+            out->extent_count = i;
+            break;
+        }
+    }
+    return 0;
 }
 
 /* ---- directory mutation helpers (in-place; inode blocks are stable) ---- */
@@ -114,7 +143,7 @@ static void afs_dir_add_entry(struct axfs_state *st, uint64_t dir_block,
                                const char *name, uint64_t child, uint8_t type)
 {
     struct axfs_inode di;
-    afs_read_inode(st, dir_block, &di);
+    if (afs_read_inode(st, dir_block, &di) != 0) return;
 
     /* Find an existing data block that still has a free slot. */
     int target = -1, slot = -1;
@@ -149,6 +178,7 @@ static void afs_dir_add_entry(struct axfs_state *st, uint64_t dir_block,
     if (di.extent_count >= AXFS_MAX_EXTENTS)
         return;
     uint64_t new_data = afs_alloc_block(st);
+    if (new_data == AFS_NO_BLOCK) return;
     uint8_t nb[AXFS_BLOCK_SIZE];
     __builtin_memset(nb, 0, AXFS_BLOCK_SIZE);
     struct axfs_dent *nd = (struct axfs_dent *)nb;
@@ -174,7 +204,7 @@ static void afs_dir_remove_entry(struct axfs_state *st, uint64_t dir_block,
                                   const char *name)
 {
     struct axfs_inode di;
-    afs_read_inode(st, dir_block, &di);
+    if (afs_read_inode(st, dir_block, &di) != 0) return;
     size_t nl = __builtin_strlen(name);
     for (uint32_t e = 0; e < di.extent_count; e++)
     {
@@ -201,7 +231,7 @@ static struct vnode *axfs_make_vnode(struct vfs_super *sb, struct axfs_state *st
                                      uint64_t inode_block)
 {
     struct axfs_inode in;
-    afs_read_inode(st, inode_block, &in);
+    if (afs_read_inode(st, inode_block, &in) != 0) return 0;
     struct vnode *n = kmalloc(sizeof(struct vnode));
     if (!n) return 0;
     __builtin_memset(n, 0, sizeof(*n));
@@ -239,7 +269,7 @@ static struct vnode *axfs_lookup(struct vfs_super *sb, struct vnode *dir,
         comp[sl] = 0;
 
         struct axfs_inode di;
-        afs_read_inode(st, cur, &di);
+        if (afs_read_inode(st, cur, &di) != 0) return 0;
         if (di.in_type != AXFS_INODE_DIR) return 0;
         uint64_t next = 0;
         for (uint32_t e = 0; e < di.extent_count; e++)
@@ -270,7 +300,8 @@ static size_t axfs_read(struct vfs_super *sb, struct vnode *node, size_t off,
 {
     struct axfs_state *st = sb->priv;
     struct axfs_inode in;
-    afs_read_inode(st, (uint64_t)(uintptr_t)node->priv, &in);
+    if (afs_read_inode(st, (uint64_t)(uintptr_t)node->priv, &in) != 0) return 0;
+    if (len == 0) return 0;
     if (off >= in.size) return 0;
     size_t avail = (size_t)in.size - off;
     size_t r = (len < avail) ? len : avail;
@@ -296,9 +327,11 @@ static size_t axfs_write(struct vfs_super *sb, struct vnode *node, size_t off,
     struct axfs_state *st = sb->priv;
     uint64_t inode_block = (uint64_t)(uintptr_t)node->priv;
     struct axfs_inode in;
-    afs_read_inode(st, inode_block, &in);
+    if (afs_read_inode(st, inode_block, &in) != 0) return 0;
+    if (len == 0) return 0;
     size_t bs = AXFS_BLOCK_SIZE;
     uint64_t first = off / bs, last = (off + len - 1) / bs;
+    size_t done = len;
 
     for (uint64_t L = first; L <= last; L++)
     {
@@ -306,7 +339,17 @@ static size_t axfs_write(struct vfs_super *sb, struct vnode *node, size_t off,
         size_t hi = (L == last) ? ((off + len - 1) % bs) : (bs - 1);
         size_t clen = hi - lo + 1;
         uint64_t phys = (L < in.extent_count) ? in.extents[L].physical_block : 0;
+        if (!phys && L >= AXFS_MAX_EXTENTS)
+        {
+            done = (size_t)((L * bs + lo) - off);
+            break;
+        }
         uint64_t newphys = phys ? phys : afs_alloc_block(st);
+        if (newphys == AFS_NO_BLOCK)
+        {
+            done = (size_t)((L * bs + lo) - off);
+            break;
+        }
         uint8_t blk[AXFS_BLOCK_SIZE];
         __builtin_memset(blk, 0, AXFS_BLOCK_SIZE);
         if (phys) afs_read_block(st, phys, blk);
@@ -323,7 +366,7 @@ static size_t axfs_write(struct vfs_super *sb, struct vnode *node, size_t off,
             in.extent_count++;
         }
     }
-    if (off + len > in.size) in.size = off + len;
+    if (off + done > in.size) in.size = off + done;
     in.modified = in.modified + 1;
     in.hdr.transaction_id = ++st->transaction_id;
     in.hdr.type = AXFS_OBJ_INODE;
@@ -334,7 +377,7 @@ static size_t axfs_write(struct vfs_super *sb, struct vnode *node, size_t off,
     afs_write_block(st, inode_block, nblk);   /* rewrite the SAME inode block */
     node->size = (size_t)in.size;
     /* node->priv (inode block) is unchanged, so cached vnodes stay valid. */
-    return len;
+    return done;
 }
 
 static int axfs_list(struct vfs_super *sb, struct vnode *dir,
@@ -342,7 +385,7 @@ static int axfs_list(struct vfs_super *sb, struct vnode *dir,
 {
     struct axfs_state *st = sb->priv;
     struct axfs_inode di;
-    afs_read_inode(st, (uint64_t)(uintptr_t)dir->priv, &di);
+    if (afs_read_inode(st, (uint64_t)(uintptr_t)dir->priv, &di) != 0) return -1;
     int count = 0;
     if (count < max) { ents[count].type = DT_DIR; __builtin_memset(ents[count].name, 0, MAX_NAME + 1); ents[count].name[0] = '.'; }
     count++;
@@ -405,7 +448,7 @@ static uint64_t axfs_parent_dir(struct axfs_state *st, const char *relpath, char
             for (size_t i = 0; i < sl; i++) comp[i] = seg[i];
             comp[sl] = 0;
             struct axfs_inode di;
-            afs_read_inode(st, cur, &di);
+            if (afs_read_inode(st, cur, &di) != 0) return -1;
             uint64_t next = 0;
             for (uint32_t e = 0; e < di.extent_count; e++)
             {
@@ -441,6 +484,7 @@ static int axfs_create(struct vfs_super *sb, const char *relpath, int type)
     if (__builtin_strlen(name) == 0) return -1;
 
     uint64_t child = afs_alloc_block(st);
+    if (child == AFS_NO_BLOCK) return -1;
     struct axfs_inode ci;
     __builtin_memset(&ci, 0, sizeof(ci));
     ci.hdr.object_id = child;
@@ -476,7 +520,7 @@ static int axfs_remove(struct vfs_super *sb, const char *relpath)
 
     /* find child inode block */
     struct axfs_inode pi;
-    afs_read_inode(st, parent, &pi);
+    if (afs_read_inode(st, parent, &pi) != 0) return -1;
     uint64_t child = 0;
     for (uint32_t e = 0; e < pi.extent_count; e++)
     {
@@ -497,7 +541,7 @@ static int axfs_remove(struct vfs_super *sb, const char *relpath)
 
     /* free the child inode + its data blocks */
     struct axfs_inode ci;
-    afs_read_inode(st, child, &ci);
+    if (afs_read_inode(st, child, &ci) != 0) return -1;
     for (uint32_t e = 0; e < ci.extent_count; e++)
         afs_free_block(st, ci.extents[e].physical_block);
     afs_free_block(st, child);
@@ -557,6 +601,20 @@ int axiomefs_mount_block(struct block_dev *bd, int part, const char *mp)
     struct axfs_state *st = kmalloc(sizeof(*st));
     if (!st) return -1;
     __builtin_memset(st, 0, sizeof(*st));
+    /* Validate the superblock before trusting its geometry: CRC,
+       block-count range (bitmap block covers 32768), root/bitmap
+       inside the volume, and the claimed size fits the device. */
+    if (afs_checksum_of(blk) != s->hdr.checksum ||
+        s->total_blocks == 0 || s->total_blocks > 32768 ||
+        s->root_inode >= s->total_blocks ||
+        s->free_bitmap_block >= s->total_blocks ||
+        (bd->total_sectors &&
+         s->total_blocks > (bd->total_sectors - start) / AXFS_SECTORS_PER_BLOCK))
+    {
+        printk("axiomefs: invalid superblock geometry\n");
+        kfree(st);
+        return -1;
+    }
     st->bd = bd;
     st->part_start = start;
     st->total_blocks = s->total_blocks;
