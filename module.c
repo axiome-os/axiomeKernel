@@ -574,6 +574,12 @@ int module_load(const uint8_t *elf, size_t size, const char *name)
 
     printk("KXT: loaded '%s' at %p (%lu pages)\n", name, (void *)base, npages);
     void (*init_fn)(void) = (void (*)(void))init_addr;
+    /* Snapshot pre-existing devices so ownership marking below only
+       claims devices registered during THIS init (claiming every
+       unowned device would hand all builtin devices to the newest
+       module). */
+    struct device *pre_devs[64];
+    int pre_n = device_enumerate(pre_devs, 64);
     if (init_fn)
         init_fn();
 
@@ -587,6 +593,12 @@ int module_load(const uint8_t *elf, size_t size, const char *name)
         for (int i = 0; i < nd; i++)
         {
             struct device *d = devs[i];
+            int preexisting = 0;
+            for (int k = 0; k < pre_n; k++)
+                if (pre_devs[k] == d)
+                    preexisting = 1;
+            if (preexisting)
+                continue;
             int owned = 0;
             for (int q = 0; q < g_nmods && !owned; q++)
             {
