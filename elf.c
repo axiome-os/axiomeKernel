@@ -163,6 +163,10 @@ static int elf_map_image(struct mmu_root *mmu, const uint8_t *data, size_t size,
     if (!cover)
         return -1;
     memset(cover, 0, span_pages ? (size_t)span_pages : 1);
+    /* Publish immediately: every failure return below relies on the
+       caller's elf_free_image() cleanup, which only frees img->cover.
+       Assigning on success leaked up to 1 MiB per failed execve. */
+    img->cover = cover;
 
     for (uint16_t i = 0; i < h->e_phnum; i++)
     {
@@ -280,12 +284,15 @@ static int elf_load_dependencies(struct mmu_root *mmu, struct elf_image *imgs,
         if (off >= di->dynstr_size)
             return -1;
         const uint8_t *s = main->dyn.buf + di->dynstr_off + off;
+        size_t limit = di->dynstr_size - off;
         size_t n = 0;
-        while (n < sizeof(name) - 1 && s[n])
+        while (n < sizeof(name) - 1 && n < limit && s[n])
         {
             name[n] = (char)s[n];
             n++;
         }
+        if (n >= limit)
+            return -1; /* no NUL inside the dynstr: malformed */
         name[n] = 0;
         if (n == 0 || n >= sizeof(name) - 1)
             return -1;
@@ -322,6 +329,7 @@ static int elf_load_dependencies(struct mmu_root *mmu, struct elf_image *imgs,
             {
                 printk("DYN: failed to map library '%s'\n", path);
                 kfree(buf);
+                elf_free_image(dep); /* cover etc. before dropping the slot */
                 (*nimg)--;
                 return -1;
             }
@@ -595,8 +603,12 @@ int exec_user_program(const uint8_t *elf, size_t size, const char *name)
     struct thread *t = sched_spawn_user_in(mmu, (void *)entry, (void *)stack_top,
                                            0x202, name, 0, 0, 0, 0, 0, 0,
                                            stack_base, stack_base + 256 * PAGE_SIZE, 1);
-    if (t)
-        sched_mark_init(t);
+    if (!t)
+    {
+        vmm_free_root(mmu);
+        return -1;
+    }
+    sched_mark_init(t);
     return 0;
 }
 
@@ -623,7 +635,10 @@ int spawn_process_with_env(const uint8_t *elf, size_t size, const char *name,
                                             name, 0, 0, 0, 0, 0, 0,
                                             stack_base, stack_base + 256 * PAGE_SIZE, 1);
     if (!t)
+    {
         printk("SPAWN: sched_spawn_user_in '%s' failed\n", name);
+        vmm_free_root(mmu);
+    }
     return t ? (int)t->pid : -1;
 }
 
@@ -651,5 +666,7 @@ int fork_process(uint64_t rip, uint64_t rsp, uint64_t rflags,
         for (int i = 0; i < IPC_MAX; i++)
             t->ipc[i] = cur->ipc[i];
     }
+    if (!t)
+        vmm_free_root(mmu); /* cloned root would leak per failed fork */
     return t ? (int)t->pid : -1;
 }
