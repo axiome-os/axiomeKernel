@@ -43,6 +43,7 @@
 #include <axdrivers/axdrv.h>
 #include <axdrivers/kernel.h>
 #include "spinlock.h"
+#include "mutex.h"
 #include "string.h"
 
 /* ---- Generic host controller register offsets (ABAR) ---- */
@@ -204,6 +205,7 @@ struct sata_port {
     struct sata_dma ct;             /* command tables (2 pages, 8 KiB)     */
     struct sata_dma buf;            /* bounce buffer for data transfers    */
     struct device *dev;             /* registered block device, or 0       */
+    int dead;                       /* quarantined after a failed command  */
 };
 
 struct sata_softc {
@@ -218,7 +220,9 @@ struct sata_softc {
 };
 
 static struct sata_softc g_sata;
-static spinlock_t g_sata_lock = SPINLOCK_INIT;
+/* Sleepable mutex (was an IRQ-off spinlock held across whole polling
+   DMA transfers - see nvme.c). */
+static mutex_t g_sata_lock = MUTEX_INIT;
 
 /* ---------------------------------------------------------------------------
  * MMIO helpers
@@ -492,7 +496,7 @@ static int sata_cmd(struct sata_port *p, uint8_t cmd, uint64_t lba,
 static long sata_dev_read(struct device *dev, uint64_t off, void *buf, size_t len)
 {
     struct sata_port *p = (struct sata_port *)dev->priv;
-    if (!p || !p->present)
+    if (!p || !p->present || p->dead)
         return -1;
 
     uint64_t lba = off >> 9;
@@ -500,7 +504,7 @@ static long sata_dev_read(struct device *dev, uint64_t off, void *buf, size_t le
     size_t done = 0;
     uint8_t *dst = (uint8_t *)buf;
 
-    unsigned long flags = spin_lock_irq(&g_sata_lock);
+    mutex_lock(&g_sata_lock);
 
     while (remaining > 0)
     {
@@ -511,7 +515,8 @@ static long sata_dev_read(struct device *dev, uint64_t off, void *buf, size_t le
         if (sata_cmd(p, ATA_CMD_READ_DMA_EX, lba, (uint16_t)nblocks, 0) != 0)
         {
             printk("SATA: read failed at lba %lu\n", (unsigned long)lba);
-            spin_unlock_irq(&g_sata_lock, flags);
+            p->dead = 1;   /* DMA may still be armed on the bounce buf */
+            mutex_unlock(&g_sata_lock);
             return -1;
         }
         memcpy(dst + done, p->buf.virt, chunk);
@@ -520,7 +525,7 @@ static long sata_dev_read(struct device *dev, uint64_t off, void *buf, size_t le
         remaining -= chunk;
     }
 
-    spin_unlock_irq(&g_sata_lock, flags);
+    mutex_unlock(&g_sata_lock);
     return (long)done;
 }
 
@@ -528,7 +533,7 @@ static long sata_dev_write(struct device *dev, uint64_t off, const void *buf,
                            size_t len)
 {
     struct sata_port *p = (struct sata_port *)dev->priv;
-    if (!p || !p->present)
+    if (!p || !p->present || p->dead)
         return -1;
 
     uint64_t lba = off >> 9;
@@ -536,7 +541,7 @@ static long sata_dev_write(struct device *dev, uint64_t off, const void *buf,
     size_t done = 0;
     const uint8_t *src = (const uint8_t *)buf;
 
-    unsigned long flags = spin_lock_irq(&g_sata_lock);
+    mutex_lock(&g_sata_lock);
 
     while (remaining > 0)
     {
@@ -548,7 +553,8 @@ static long sata_dev_write(struct device *dev, uint64_t off, const void *buf,
         if (sata_cmd(p, ATA_CMD_WRITE_DMA_EX, lba, (uint16_t)nblocks, 1) != 0)
         {
             printk("SATA: write failed at lba %lu\n", (unsigned long)lba);
-            spin_unlock_irq(&g_sata_lock, flags);
+            p->dead = 1;
+            mutex_unlock(&g_sata_lock);
             return -1;
         }
         lba += nblocks;
@@ -556,7 +562,7 @@ static long sata_dev_write(struct device *dev, uint64_t off, const void *buf,
         remaining -= chunk;
     }
 
-    spin_unlock_irq(&g_sata_lock, flags);
+    mutex_unlock(&g_sata_lock);
     return (long)done;
 }
 

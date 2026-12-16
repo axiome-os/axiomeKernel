@@ -46,6 +46,7 @@
 #include <axdrivers/axdrv.h>
 #include <axdrivers/kernel.h>
 #include "spinlock.h"
+#include "mutex.h"
 #include "string.h"
 
 /* ---- NVMe register offsets (BAR0) ---- */
@@ -182,11 +183,15 @@ struct nvme_softc {
     uint32_t max_xfer;              /* max bytes per command             */
 
     int ready;
+    int dead;                     /* quarantined after a failed command */
 };
 
 static struct nvme_softc g_nvme;
 static struct device     *g_nvme_dev;
-static spinlock_t g_nvme_lock = SPINLOCK_INIT;
+/* Sleepable mutex: transfers poll completions for up to seconds -
+   holding an IRQ-off spinlock across them stalled every other CPU
+   and blocked timer preemption system-wide. */
+static mutex_t g_nvme_lock = MUTEX_INIT;
 
 /* ---------------------------------------------------------------------------
  * Small helpers
@@ -523,7 +528,7 @@ static void nvme_build_prp(struct nvme_softc *s, uint64_t base, uint32_t npages,
 static long nvme_dev_read(struct device *d, uint64_t off, void *buf, size_t len)
 {
     struct nvme_softc *s = (struct nvme_softc *)d->priv;
-    if (!s || !s->ready)
+    if (!s || !s->ready || s->dead)
         return -1;
 
     uint64_t lba = off >> s->block_shift;
@@ -531,11 +536,16 @@ static long nvme_dev_read(struct device *d, uint64_t off, void *buf, size_t len)
     size_t done = 0;
     uint8_t *p = (uint8_t *)buf;
 
-    unsigned long flags = spin_lock_irq(&g_nvme_lock);
+    mutex_lock(&g_nvme_lock);
 
     while (remaining > 0)
     {
         size_t chunk = remaining > s->max_xfer ? s->max_xfer : remaining;
+        /* Never copy more than the bounce buffer holds (max_xfer can
+           exceed it via MDTS): the old cap limited the DMA page count
+           but memcpy still used the full chunk. */
+        if (chunk > NVME_BOUNCE_BYTES)
+            chunk = NVME_BOUNCE_BYTES;
         uint32_t nblocks = (uint32_t)((chunk + s->block_size - 1) >> s->block_shift);
         if (s->nsze && (lba + (uint64_t)nblocks > s->nsze))
             break;   /* clamp at end of media */
@@ -554,7 +564,11 @@ static long nvme_dev_read(struct device *d, uint64_t off, void *buf, size_t len)
         if (st != 0)
         {
             printk("NVMe: read failed (status 0x%x)\n", st);
-            spin_unlock_irq(&g_nvme_lock, flags);
+            /* The command may still be DMAing into the shared bounce
+               buffer: quarantine the device so no later transfer
+               reuses it underneath a live command. */
+            s->dead = 1;
+            mutex_unlock(&g_nvme_lock);
             return -1;
         }
 
@@ -564,7 +578,7 @@ static long nvme_dev_read(struct device *d, uint64_t off, void *buf, size_t len)
         remaining -= chunk;
     }
 
-    spin_unlock_irq(&g_nvme_lock, flags);
+    mutex_unlock(&g_nvme_lock);
     return (long)done;
 }
 
@@ -572,7 +586,7 @@ static long nvme_dev_write(struct device *d, uint64_t off, const void *buf,
                            size_t len)
 {
     struct nvme_softc *s = (struct nvme_softc *)d->priv;
-    if (!s || !s->ready)
+    if (!s || !s->ready || s->dead)
         return -1;
 
     uint64_t lba = off >> s->block_shift;
@@ -580,11 +594,13 @@ static long nvme_dev_write(struct device *d, uint64_t off, const void *buf,
     size_t done = 0;
     const uint8_t *p = (const uint8_t *)buf;
 
-    unsigned long flags = spin_lock_irq(&g_nvme_lock);
+    mutex_lock(&g_nvme_lock);
 
     while (remaining > 0)
     {
         size_t chunk = remaining > s->max_xfer ? s->max_xfer : remaining;
+        if (chunk > NVME_BOUNCE_BYTES)
+            chunk = NVME_BOUNCE_BYTES;
         uint32_t nblocks = (uint32_t)((chunk + s->block_size - 1) >> s->block_shift);
         if (s->nsze && (lba + (uint64_t)nblocks > s->nsze))
             break;
@@ -605,7 +621,8 @@ static long nvme_dev_write(struct device *d, uint64_t off, const void *buf,
         if (st != 0)
         {
             printk("NVMe: write failed (status 0x%x)\n", st);
-            spin_unlock_irq(&g_nvme_lock, flags);
+            s->dead = 1;
+            mutex_unlock(&g_nvme_lock);
             return -1;
         }
 
@@ -614,7 +631,7 @@ static long nvme_dev_write(struct device *d, uint64_t off, const void *buf,
         remaining -= chunk;
     }
 
-    spin_unlock_irq(&g_nvme_lock, flags);
+    mutex_unlock(&g_nvme_lock);
     return (long)done;
 }
 
