@@ -1690,6 +1690,20 @@ void vfs_ensure_proc(void)
 
 static int try_exec_path(const char *path, int argc, char **argv)
 {
+    /* spawn_cmd is the path init/login/sh use to launch programs;
+       execve checks MAY_EXEC in read_exec_file, this path did not
+       (mode-000 ELFs ran). Check execute permission here too. */
+    {
+        struct thread *t = sched_current();
+        struct vnode *n = vfs_lookup(path, t ? t->cwd : "/");
+        if (!n || vfs_check_perms(n, VFS_MAY_EXEC) != 0)
+        {
+            if (n) vfs_release(n);
+            printk("SPAWN: exec permission denied for '%s'\n", path);
+            return -1;
+        }
+        vfs_release(n);
+    }
     uint8_t *buf = 0;
     size_t sz = 0;
     if (vfs_read_file(path, &buf, &sz) != 0) {
