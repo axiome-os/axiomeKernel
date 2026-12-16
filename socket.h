@@ -32,10 +32,14 @@ struct sock_entry {
     int        handle;    /* index into udp_sock / tcp_sock table */
     ip4_addr_t peer_ip;   /* connected peer (UDP) */
     uint16_t   peer_port;
+    int        owner_pid; /* creating thread (closed on its exit) */
 };
 
 /* Initialise the socket layer. */
 void socket_init(void);
+
+/* Close every socket owned by `pid` (thread teardown). */
+void sock_close_owner(int pid);
 
 /* Create a socket. Returns fd (>=0) or -1. */
 int sock_create(int domain, int type, int proto);

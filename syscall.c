@@ -1923,7 +1923,41 @@ static uint64_t sys_socket_send(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t 
     size_t len = (size_t)a3;
     if (len && !user_range_ok((uint64_t)a2, len, 0))
         return (uint64_t)-EFAULT;
-    return (uint64_t)sock_send((int)a1, (const void *)a2, len);
+    /* Bounce through a kernel buffer in chunks: passing the raw user
+       pointer into tcp_send read it per-chunk across ACK waits (up to
+       10 s), during which another thread could munmap/remap the range
+       - kernel fault on a user VA or sending substituted pages. */
+    if (len == 0)
+        return (uint64_t)sock_send((int)a1, (const void *)a2, 0);
+    uint8_t *kbuf = kmalloc(16384);
+    if (!kbuf)
+        return (uint64_t)-ENOMEM;
+    size_t done = 0;
+    while (done < len)
+    {
+        size_t chunk = len - done;
+        if (chunk > 16384)
+            chunk = 16384;
+        if (copy_from_user(kbuf, (const void *)(uintptr_t)(a2 + done),
+                           chunk) < 0)
+        {
+            kfree(kbuf);
+            return done ? (uint64_t)done : (uint64_t)-EFAULT;
+        }
+        long r = sock_send((int)a1, kbuf, chunk);
+        if (r < 0)
+        {
+            kfree(kbuf);
+            return done ? (uint64_t)done : (uint64_t)-EFAULT;
+        }
+        if (r == 0)
+            r = (long)chunk;   /* UDP success reports 0 today */
+        done += (size_t)r;
+        if ((size_t)r < chunk)
+            break;               /* short send */
+    }
+    kfree(kbuf);
+    return (uint64_t)done;
 }
 
 static uint64_t sys_socket_recv(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)

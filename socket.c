@@ -20,6 +20,11 @@ static int sock_alloc_locked(void)
     {
         if (!g_sock_table[i].in_use)
         {
+            /* Clear stale proto/handle/peer: the entry is published
+               in_use=1 immediately, and a racer snapshotting in the
+               window before sock_create fills it would otherwise
+               see the previous occupant's transport handle. */
+            memset(&g_sock_table[i], 0, sizeof(g_sock_table[i]));
             g_sock_table[i].in_use = 1;
             return i;
         }
@@ -31,9 +36,11 @@ static int sock_alloc_locked(void)
 static int sock_snapshot(int fd, int *proto_out, int *handle_out,
                          ip4_addr_t *peer_ip_out, uint16_t *peer_port_out)
 {
+    if (fd < 0 || fd >= SOCKET_TABLE_SIZE)
+        return -1;
     unsigned long flags = spin_lock_irq(&s_sock_lock);
     struct sock_entry *se = &g_sock_table[fd];
-    int ok = (fd >= 0 && fd < SOCKET_TABLE_SIZE && se->in_use);
+    int ok = se->in_use;
     if (ok)
     {
         *proto_out = se->proto;
@@ -89,6 +96,10 @@ int sock_create(int domain, int type, int proto)
     flags = spin_lock_irq(&s_sock_lock);
     g_sock_table[fd].proto = proto_kind;
     g_sock_table[fd].handle = handle;
+    {
+        struct thread *t = sched_current();
+        g_sock_table[fd].owner_pid = t ? t->pid : 0;
+    }
     spin_unlock_irq(&s_sock_lock, flags);
     return fd;
 }
@@ -220,4 +231,34 @@ int sock_close(int fd)
     else if (proto == SOCK_PROTO_TCP)
         tcp_close(handle);
     return 0;
+}
+
+/* Close every socket owned by `pid` (called from thread teardown).
+   Previously nothing closed sockets on exit: a process that exited
+   without explicit close leaked its fd + transport slot forever, so
+   repeated short-lived clients permanently exhausted the tables. */
+void sock_close_owner(int pid)
+{
+    if (pid <= 0)
+        return;
+    for (int fd = 0; fd < SOCKET_TABLE_SIZE; fd++)
+    {
+        int proto, handle;
+        unsigned long flags = spin_lock_irq(&s_sock_lock);
+        if (!g_sock_table[fd].in_use ||
+            g_sock_table[fd].owner_pid != pid)
+        {
+            spin_unlock_irq(&s_sock_lock, flags);
+            continue;
+        }
+        proto = g_sock_table[fd].proto;
+        handle = g_sock_table[fd].handle;
+        g_sock_table[fd].in_use = 0;
+        g_sock_table[fd].owner_pid = 0;
+        spin_unlock_irq(&s_sock_lock, flags);
+        if (proto == SOCK_PROTO_UDP)
+            udp_close(handle);
+        else if (proto == SOCK_PROTO_TCP)
+            tcp_close(handle);
+    }
 }
