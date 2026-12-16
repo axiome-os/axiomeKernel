@@ -15,7 +15,8 @@
 void lockdebug_acquired(spinlock_t *lock);
 void lockdebug_releasing(spinlock_t *lock);
 void lockdebug_thread_exit(struct thread *t);
-/* Watchdog-thread periodic check (held-too-long). No-op unless debug=1. */
+/* Watchdog-thread check (deferred cycle reports and held-too-long locks).
+ * No-op unless debug=1. */
 void lockdebug_check(uint64_t now_ns);
 /* Walk mutex owner chains from `t`; prints the cycle and returns 1 if a
  * wait cycle exists. No-op (returns 0) unless debug=1. */

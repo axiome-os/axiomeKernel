@@ -1264,7 +1264,6 @@ void sched_exit(int status)
        still current+in-rq, linking a RUNNING "zombie" (observed in
        testing: refcount guard tripped on the dhcp thread). */
     self->exit_status = status;
-    lockdebug_thread_exit(self);
     /* Release held kernel mutexes: waiters must not sleep forever
        on a dead owner (the mutex would stay locked forever). */
     mutex_release_all_held(self);
@@ -1328,6 +1327,9 @@ void sched_exit(int status)
     if (parent)
         sched_wake(parent);
 
+    /* Exit cleanup must follow this path's final spinlock releases:
+       lockdebug tracks held locks by their acquisition owner. */
+    lockdebug_thread_exit(self);
     sched_switch_tail(cpu, self, next, 1);
 }
 

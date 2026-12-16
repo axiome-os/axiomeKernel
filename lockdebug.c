@@ -17,12 +17,13 @@
  *
  * All registry manipulation uses a try-lock with a bounded spin: this
  * code runs inside real spinlock acquisitions (possibly IRQ-off), so
- * contending here must degrade to "skip instrumentation", never to a
- * secondary deadlock. Skipped acquisitions still get owner stamps. */
+ * contending here must degrade to skipped instrumentation, never to a
+ * secondary deadlock. */
 
 #define LD_MAX_LOCKS 64
 #define LD_MAX_THREADS 64
 #define LD_MAX_DEPTH 16
+#define LD_MAX_CYCLE_REPORTS 64
 #define LD_HELD_WARN_NS 5000000000ULL
 
 struct ld_lock_entry {
@@ -38,10 +39,20 @@ struct ld_thread_entry {
     int depth;
 };
 
+struct ld_cycle_report {
+    int from_id;
+    int to_id;
+    uint64_t caller;
+};
+
 static struct ld_lock_entry s_locks[LD_MAX_LOCKS];
 static int s_nlocks;
 static struct ld_thread_entry s_threads[LD_MAX_THREADS];
 static uint64_t s_edges[LD_MAX_LOCKS];
+static uint64_t s_reported_cycles[LD_MAX_LOCKS];
+static struct ld_cycle_report s_cycle_reports[LD_MAX_CYCLE_REPORTS];
+static int s_ncycle_reports;
+static unsigned long s_dropped_cycle_reports;
 static volatile int s_registry_busy;
 
 static int registry_trylock(void)
@@ -80,6 +91,8 @@ static int register_lock(spinlock_t *lock)
 /* Caller holds the registry lock. */
 static struct ld_thread_entry *thread_entry(struct thread *t, int create)
 {
+    if (!t)
+        return 0;
     for (int i = 0; i < LD_MAX_THREADS; i++)
         if (s_threads[i].t == t)
             return &s_threads[i];
@@ -99,32 +112,46 @@ void lockdebug_acquired(spinlock_t *lock)
 {
     if (!kernel_debug_mode())
         return;
+    struct thread *owner = ld_current();
     if (!registry_trylock())
         return;
-    int warn_cycle = 0;
     int id = register_lock(lock);
-    if (id >= 0) {
-        s_locks[id].owner = ld_current();
-        s_locks[id].held_at_ns = clock_mono_ns();
+    if (id < 0) {
+        registry_unlock();
+        return;
     }
-    struct ld_thread_entry *e = thread_entry(ld_current(), 1);
-    if (e && e->depth > 0 && id >= 0) {
+
+    s_locks[id].owner = owner;
+    s_locks[id].held_at_ns = clock_mono_ns();
+    struct ld_thread_entry *e = thread_entry(owner, 1);
+    if (e && e->depth > 0) {
         int top_id = -1;
         for (int i = 0; i < s_nlocks; i++)
             if (s_locks[i].lock == e->held[e->depth - 1])
                 top_id = i;
         if (top_id >= 0 && top_id != id) {
-            if (lockdep_would_cycle(s_edges, s_nlocks, top_id, id))
-                warn_cycle = 1;
+            uint64_t edge = 1ULL << id;
+            if (!(s_reported_cycles[top_id] & edge) &&
+                lockdep_would_cycle(s_edges, s_nlocks, top_id, id)) {
+                s_reported_cycles[top_id] |= edge;
+                bugcheck_warn_record();
+                if (s_ncycle_reports < LD_MAX_CYCLE_REPORTS) {
+                    struct ld_cycle_report *report =
+                        &s_cycle_reports[s_ncycle_reports++];
+                    report->from_id = top_id;
+                    report->to_id = id;
+                    report->caller =
+                        (uint64_t)(uintptr_t)__builtin_return_address(0);
+                } else {
+                    s_dropped_cycle_reports++;
+                }
+            }
             s_edges[top_id] |= 1ULL << id;
         }
     }
     if (e && e->depth < LD_MAX_DEPTH)
         e->held[e->depth++] = lock;
     registry_unlock();
-
-    if (warn_cycle)
-        ax_warn_on(1, "lockdep-lite: circular lock ordering detected");
 }
 
 void lockdebug_releasing(spinlock_t *lock)
@@ -133,14 +160,18 @@ void lockdebug_releasing(spinlock_t *lock)
         return;
     if (!registry_trylock())
         return;
+    struct thread *owner = 0;
     for (int i = 0; i < s_nlocks; i++) {
         if (s_locks[i].lock == lock) {
+            owner = s_locks[i].owner;
             s_locks[i].owner = 0;
             s_locks[i].held_at_ns = 0;
             break;
         }
     }
-    struct ld_thread_entry *e = thread_entry(ld_current(), 0);
+    /* cpu->current may already name the incoming thread during a
+       scheduler handoff. Pop from the thread captured at acquisition. */
+    struct ld_thread_entry *e = thread_entry(owner, 0);
     if (e) {
         for (int i = e->depth - 1; i >= 0; i--) {
             if (e->held[i] == lock) {
@@ -173,25 +204,57 @@ void lockdebug_check(uint64_t now_ns)
     if (!kernel_debug_mode())
         return;
     struct ld_lock_entry snapshot[LD_MAX_LOCKS];
-    struct thread *owners[LD_MAX_LOCKS];
-    uint64_t held_at[LD_MAX_LOCKS];
+    struct ld_cycle_report reports[LD_MAX_CYCLE_REPORTS];
     int n = 0;
+    int nreports = 0;
+    unsigned long dropped = 0;
     if (!registry_trylock())
         return;
     n = s_nlocks;
-    for (int i = 0; i < n; i++) {
+    for (int i = 0; i < n; i++)
         snapshot[i] = s_locks[i];
-        owners[i] = s_locks[i].owner;
-        held_at[i] = s_locks[i].held_at_ns;
-    }
+    nreports = s_ncycle_reports;
+    for (int i = 0; i < nreports; i++)
+        reports[i] = s_cycle_reports[i];
+    s_ncycle_reports = 0;
+    dropped = s_dropped_cycle_reports;
+    s_dropped_cycle_reports = 0;
     registry_unlock();
+
+    /* Report cycle edges from watchdog context, never from inside the
+       spinlock acquisition that discovered them. A pair is queued once. */
+    for (int i = 0; i < nreports; i++) {
+        struct ld_cycle_report *report = &reports[i];
+        if (report->from_id < 0 || report->from_id >= n ||
+            report->to_id < 0 || report->to_id >= n)
+            continue;
+        uint64_t off = 0;
+        const char *sym = bugcheck_symbol_at(report->caller, &off);
+        if (sym) {
+            printk("\nWARNING: lockdep-lite: cycle holding lock %d (%p) "
+                   "while acquiring lock %d (%p), at %s+0x%lx\n",
+                   report->from_id, (void *)snapshot[report->from_id].lock,
+                   report->to_id, (void *)snapshot[report->to_id].lock,
+                   sym, (unsigned long)off);
+        } else {
+            printk("\nWARNING: lockdep-lite: cycle holding lock %d (%p) "
+                   "while acquiring lock %d (%p), at %p\n",
+                   report->from_id, (void *)snapshot[report->from_id].lock,
+                   report->to_id, (void *)snapshot[report->to_id].lock,
+                   (void *)(uintptr_t)report->caller);
+        }
+    }
+    if (dropped)
+        printk("WARNING: lockdep-lite: dropped %lu additional cycle report(s)\n",
+               dropped);
 
     for (int i = 0; i < n; i++) {
         spinlock_t *lock = snapshot[i].lock;
-        struct thread *owner = (struct thread *)owners[i];
-        if (!lock->locked || !owner || !held_at[i])
+        struct thread *owner = snapshot[i].owner;
+        uint64_t held_at = snapshot[i].held_at_ns;
+        if (!lock->locked || !owner || !held_at)
             continue;
-        if (now_ns - held_at[i] < LD_HELD_WARN_NS)
+        if (now_ns - held_at < LD_HELD_WARN_NS)
             continue;
         if (snapshot[i].last_warned_ns &&
             now_ns - snapshot[i].last_warned_ns < LD_HELD_WARN_NS)
@@ -199,7 +262,7 @@ void lockdebug_check(uint64_t now_ns)
         printk("\nWARNING: lockdep-lite: spinlock %p held by '%s' pid=%d "
                "for %lu s\n",
                (void *)lock, owner->name, owner->pid,
-               (unsigned long)((now_ns - held_at[i]) / 1000000000ULL));
+               (unsigned long)((now_ns - held_at) / 1000000000ULL));
         if (registry_trylock()) {
             for (int j = 0; j < s_nlocks; j++)
                 if (s_locks[j].lock == lock)

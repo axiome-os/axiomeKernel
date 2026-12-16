@@ -6,21 +6,24 @@
  * rate-limited so a hot path cannot spam the console into a hang.
  * Deciding to *die* for a warning is the caller's job (BUG_ON). */
 
-static unsigned long s_warn_count;     /* every hit, printed or not */
-static unsigned long s_warn_printed;   /* hits actually emitted */
+static unsigned long s_warn_count;
 
 #define WARN_PRINT_FIRST 20UL
 #define WARN_PRINT_EVERY 100UL
+
+unsigned long bugcheck_warn_record(void)
+{
+    return __atomic_add_fetch(&s_warn_count, 1, __ATOMIC_RELAXED);
+}
 
 int ax_warn_on(int cond, const char *msg)
 {
     if (!cond)
         return 0;
-    s_warn_count++;
-    if (s_warn_printed >= WARN_PRINT_FIRST &&
-        (s_warn_count % WARN_PRINT_EVERY) != 0)
+    unsigned long count = bugcheck_warn_record();
+    if (count > WARN_PRINT_FIRST &&
+        (count % WARN_PRINT_EVERY) != 0)
         return 1;
-    s_warn_printed++;
 
     uint64_t rip = (uint64_t)(uintptr_t)__builtin_return_address(0);
     uint64_t rbp = (uint64_t)(uintptr_t)__builtin_frame_address(0);
@@ -45,5 +48,5 @@ int ax_warn_on(int cond, const char *msg)
 
 unsigned long bugcheck_warn_count(void)
 {
-    return s_warn_count;
+    return __atomic_load_n(&s_warn_count, __ATOMIC_RELAXED);
 }

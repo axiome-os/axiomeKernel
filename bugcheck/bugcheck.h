@@ -114,6 +114,8 @@ void bugcheck_selftest_start(const char *cmdline);
  * returns whether the condition held. Never halts the machine. */
 int  ax_warn_on(int cond, const char *msg);
 unsigned long bugcheck_warn_count(void);
+/* Count a warning without printing it; used by deferred diagnostics. */
+unsigned long bugcheck_warn_record(void);
 #define WARN_ON(cond) ax_warn_on((cond), #cond)
 #define WARN_ONCE(cond)                                                     \
     ({                                                                      \
