@@ -488,6 +488,25 @@ void tcp_rx(struct netdev *dev, ip4_addr_t src, ip4_addr_t dst, struct mbuf *m)
         mbuf_free(m);
         return;
     }
+    /* Verify the TCP checksum (pseudo-header + segment as received).
+       Previously no transport checksum was checked anywhere on RX,
+       so malformed/spoofed segments were fed straight to the state
+       machine. Valid packets fold to 0xFFFF including the csum field. */
+    {
+        uint32_t sum = 0;
+        sum = csum_acc(sum, &src, 4);
+        sum = csum_acc(sum, &dst, 4);
+        const uint8_t proto2[2] = { 0, IP_PROTO_TCP };
+        sum = csum_acc(sum, proto2, 2);
+        uint16_t l16 = htobe16((uint16_t)m->len);
+        sum = csum_acc(sum, &l16, 2);
+        sum = csum_acc(sum, m->data + m->data_off, m->len);
+        if (csum_fold(sum) != 0xFFFF)
+        {
+            mbuf_free(m);
+            return;
+        }
+    }
     size_t payload_len = m->len - ihl;
     m->data_off += ihl;
     m->len = payload_len;
@@ -514,6 +533,12 @@ void tcp_rx(struct netdev *dev, ip4_addr_t src, ip4_addr_t dst, struct mbuf *m)
             if (s->in_use && s->state == TCP_STATE_LISTEN &&
                 s->local_port == dport)
             {
+                /* Passive open is for SYNs only: previously ANY packet
+                   (ACK/data/RST/empty) to a listening port allocated a
+                   half-open child - a one-packet-type SYN-flood slot
+                   exhaustion with no timeout. */
+                if (!(flags & TCP_SYN) || (flags & (TCP_ACK | TCP_RST)))
+                    break;
                 /* Create a child socket. */
                 struct tcp_sock *child = tcp_alloc_sock();
                 if (!child) { mbuf_free(m); return; }
@@ -560,7 +585,7 @@ void tcp_rx(struct netdev *dev, ip4_addr_t src, ip4_addr_t dst, struct mbuf *m)
         break;
 
     case TCP_STATE_SYN_SENT:
-        if (flags & TCP_SYN && flags & TCP_ACK)
+        if (flags & TCP_SYN && flags & TCP_ACK && ack == ts->snd_nxt)
         {
             ts->rcv_nxt = tcp_seq_add(seq, 1);
             ts->snd_una = ack;
@@ -576,7 +601,7 @@ void tcp_rx(struct netdev *dev, ip4_addr_t src, ip4_addr_t dst, struct mbuf *m)
         break;
 
     case TCP_STATE_SYN_RECEIVED:
-        if (flags & TCP_ACK)
+        if ((flags & TCP_ACK) && ack == ts->snd_nxt)
         {
             ts->snd_una = ack;
             ts->snd_wnd = wnd;
@@ -586,61 +611,113 @@ void tcp_rx(struct netdev *dev, ip4_addr_t src, ip4_addr_t dst, struct mbuf *m)
         break;
 
     case TCP_STATE_ESTABLISHED:
-        /* Process ACK. */
-        if (flags & TCP_ACK)
+        /* RST with the exact expected seq tears the connection down
+           (previously RST was ignored here and recv blocked forever);
+           off-seq RSTs are dropped. */
+        if ((flags & TCP_RST) && seq == ts->rcv_nxt)
+        {
+            tcp_enter_state(ts, TCP_STATE_CLOSED);
+            if (ts->wait_recv)
+            {
+                sched_wake(ts->wait_recv);
+                ts->wait_recv = 0;
+            }
+            mbuf_free(m);
+            return;
+        }
+
+        /* Process ACK: only in-window ACKs (snd_una <= ack <= snd_nxt)
+           may advance snd_una. The old unconditional assignment let a
+           spoofed ACK with ack=0xFFFFFFFF flush the retransmit queue
+           and satisfy senders. Queue removal scans by sequence (the
+           queue is kept in seq order by tcp_send). */
+        if ((flags & TCP_ACK) && tcp_seq_leq(ack, ts->snd_nxt) &&
+            tcp_seq_leq(ts->snd_una, ack))
         {
             ts->snd_una = ack;
             ts->snd_wnd = wnd;
 
-            /* Drop retransmit-queued segments the peer has now acked. */
-            while (ts->tx_queue &&
-                   tcp_seq_leq(tcp_seq_add(ts->tx_queue->seq, ts->tx_queue->len),
-                               ack))
+            struct tcp_seg **pp = &ts->tx_queue;
+            while (*pp)
             {
-                struct tcp_seg *seg = ts->tx_queue;
-                ts->tx_queue = seg->next;
-                if (seg->m) mbuf_free(seg->m);
-                kfree(seg);
-                if (ts->tx_queue_len > 0) ts->tx_queue_len--;
+                struct tcp_seg *seg = *pp;
+                if (tcp_seq_leq(tcp_seq_add(seg->seq, seg->len), ack))
+                {
+                    *pp = seg->next;
+                    if (seg->m) mbuf_free(seg->m);
+                    kfree(seg);
+                    if (ts->tx_queue_len > 0) ts->tx_queue_len--;
+                }
+                else
+                    pp = &seg->next;
             }
         }
 
-        /* Process incoming data. */
+        /* Process incoming data with sequence validation. The old code
+           appended every payload in arrival order and advanced rcv_nxt
+           by payload_len regardless of seq: duplicates, reordering and
+           injected bytes entered the app stream verbatim. */
+        size_t fin_skip = 0;
         if (payload_len > 0)
         {
-            ts->rcv_nxt = tcp_seq_add(ts->rcv_nxt, payload_len);
-
-            /* Append to rx buffer (chained via next_seg, matching
-               mbuf_copyout). */
-            if (ts->rx_len + payload_len <= 65536)
+            size_t skip = 0;
+            int accept = 1;
+            if ((int32_t)(seq - ts->rcv_nxt) > 0)
             {
-                m->next = 0;
-                m->next_seg = 0;
-                if (!ts->rx_buf)
-                    ts->rx_buf = m;
-                else
+                /* Future segment (gap): no reassembly buffer; drop the
+                   payload and ACK what we have - the peer resends in
+                   order. */
+                accept = 0;
+            }
+            else if (ts->rcv_nxt != seq)
+            {
+                /* Retransmit/overlap: trim the already-received prefix. */
+                skip = (size_t)(ts->rcv_nxt - seq);
+                if (skip >= payload_len)
+                    accept = 0;   /* pure duplicate */
+            }
+            if (accept)
+            {
+                fin_skip = skip;
+                if (skip)
                 {
-                    struct mbuf *tail = ts->rx_buf;
-                    while (tail->next_seg) tail = tail->next_seg;
-                    tail->next_seg = m;
+                    m->data_off += skip;
+                    m->len -= skip;
+                    payload_len -= skip;
                 }
-                ts->rx_len += payload_len;
-                m = 0; /* don't free below */
+                ts->rcv_nxt = tcp_seq_add(ts->rcv_nxt, payload_len);
 
-                if (ts->wait_recv)
+                if (ts->rx_len + payload_len <= 65536)
                 {
-                    sched_wake(ts->wait_recv);
-                    ts->wait_recv = 0;
+                    m->next = 0;
+                    m->next_seg = 0;
+                    if (!ts->rx_buf)
+                        ts->rx_buf = m;
+                    else
+                    {
+                        struct mbuf *tail = ts->rx_buf;
+                        while (tail->next_seg) tail = tail->next_seg;
+                        tail->next_seg = m;
+                    }
+                    ts->rx_len += payload_len;
+                    m = 0; /* don't free below */
+
+                    if (ts->wait_recv)
+                    {
+                        sched_wake(ts->wait_recv);
+                        ts->wait_recv = 0;
+                    }
                 }
             }
 
-            /* Send ACK for the data. */
+            /* Send ACK for the data (current rcv_nxt either way). */
             tcp_send_seg(ts, TCP_ACK, ts->snd_nxt, ts->rcv_nxt,
                          TCP_WND_SIZE, 0);
         }
 
-        /* Check for FIN. */
-        if (flags & TCP_FIN)
+        /* FIN consumes a sequence number only when it lands exactly at
+           rcv_nxt (after any in-order data above). */
+        if ((flags & TCP_FIN) && seq + payload_len + fin_skip == ts->rcv_nxt)
         {
             ts->rcv_nxt = tcp_seq_add(ts->rcv_nxt, 1);
             tcp_send_seg(ts, TCP_ACK, ts->snd_nxt, ts->rcv_nxt,
