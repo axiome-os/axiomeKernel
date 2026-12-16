@@ -376,9 +376,26 @@ static int elf_load_dependencies(struct mmu_root *mmu, struct elf_image *imgs,
 /* The new address space owns these user mappings, but is not yet the active
    page table. Callers switch to it before writing to the user virtual
    addresses; this closure writes one relocated pointer slot. */
+struct reloc_ctx {
+    struct mmu_root *mmu;
+    uint64_t lo;                /* image span [lo, hi) */
+    uint64_t hi;
+};
+
 static void elf_place_reloc(uint64_t target_va, uint64_t value, void *ctx)
 {
-    (void)ctx;
+    struct reloc_ctx *rc = (struct reloc_ctx *)ctx;
+    /* The dynlink range check uses the union span [seg_lo, seg_hi),
+       which includes unmapped gaps between segments: writing through
+       a gap faults in kernel mode, and a gap VA resolving via a
+       shared identity PTE would write kernel phys. Require the
+       target inside this image's span and actually mapped there. */
+    if (!rc || target_va < rc->lo || target_va + 8 > rc->hi ||
+        target_va + 8 < target_va)
+        return;
+    if (vmm_virt_to_phys_in(rc->mmu, target_va) == 0 ||
+        vmm_virt_to_phys_in(rc->mmu, target_va + 7) == 0)
+        return;
     *(volatile uint64_t *)(uintptr_t)target_va = value;
 }
 
@@ -445,8 +462,11 @@ int elf_load(struct mmu_root *mmu, const uint8_t *data, size_t size,
     for (size_t o = 0; o < nimg; o++)
     {
         int applied = 0;
+        struct reloc_ctx rc = { mmu, imgs[o].span_lo,
+                                imgs[o].span_lo +
+                                    (uint64_t)imgs[o].span_pages * PAGE_SIZE };
         if (elf_apply_relocations(&imgs[o].dyn, scope, nimg,
-                                  elf_place_reloc, 0, &applied) < 0)
+                                  elf_place_reloc, &rc, &applied) < 0)
         {
             printk("DYN: relocation of '%s' failed\n", imgs[o].name);
             goto fail;
@@ -538,6 +558,19 @@ static int setup_user_stack(uint64_t stack_base, uint64_t stack_pages,
     if (envc < 0) envc = 0;
     if (envc > 32) envc = 32;
 
+    /* Pre-check total size before writing any string: the copies go
+       downward from the stack top, and the bounds check used to run
+       only after they had already overwritten below the mapped
+       stack window (kernel fault / segment clobber). */
+    {
+        uint64_t need = 8UL * ((uint64_t)argc + (uint64_t)envc + 3) + 48 + 16;
+        for (int i = 0; i < argc; i++)
+            need += strlen(argv[i] ? argv[i] : "") + 1;
+        for (int i = 0; i < envc; i++)
+            need += strlen(envp[i] ? envp[i] : "") + 1;
+        if (need > top - stack_base)
+            return -1;
+    }
     uint64_t str_ptrs[32];
     for (int i = 0; i < argc; i++)
     {

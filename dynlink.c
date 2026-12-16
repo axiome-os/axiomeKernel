@@ -9,14 +9,17 @@ static void *dl_memset(void *dst, int c, size_t n)
     return dst;
 }
 
-static int dl_strcmp(const uint8_t *a, const uint8_t *b)
+/* Bounded compare: `a` is an on-disk dynstr name - it must
+   NUL-terminate within `a_remain` bytes (the dynstr bounds), not
+   walk past the file buffer into adjacent kernel memory. */
+static int dl_strcmp(const uint8_t *a, size_t a_remain, const uint8_t *b)
 {
-    while (*a && *a == *b)
-    {
-        a++;
-        b++;
-    }
-    return (int)*a - (int)*b;
+    size_t i = 0;
+    while (i < a_remain && a[i] && b[i] && a[i] == b[i])
+        i++;
+    if (i >= a_remain)
+        return -1;              /* unterminated within dynstr */
+    return (int)a[i] - (int)b[i];
 }
 
 static uint32_t rd32(const uint8_t *p)
@@ -254,7 +257,9 @@ uint64_t elf_resolve_symbol(struct elf_object *scope, size_t nscope,
                 continue;
             if ((uint64_t)s->st_name >= di->dynstr_size)
                 continue;
-            if (dl_strcmp(dstr + s->st_name, name) == 0)
+            if (dl_strcmp(dstr + s->st_name,
+                          di->dynstr_size - (size_t)s->st_name,
+                          (const uint8_t *)name) == 0)
             {
                 if (found)
                     *found = 1;
