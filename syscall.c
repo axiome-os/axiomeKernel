@@ -3483,9 +3483,11 @@ static uint64_t sys_setfg(uint64_t a1, uint64_t a2, uint64_t a3,
         allowed = 1;
     else if (t)
     {
-        struct thread *tp = sched_find_by_pid(target);
+        struct thread *tp = sched_find_by_pid_held(target);
         if (tp && tp->parent_pid == t->pid)
             allowed = 1;
+        if (tp)
+            sched_thread_put(tp);
     }
     if (!allowed)
         return (uint64_t)-EPERM;
