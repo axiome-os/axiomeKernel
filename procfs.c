@@ -14,6 +14,7 @@
 #include "bugcheck/bugcheck.h"
 #include "arch_mmu.h"
 #include "mce.h"
+#include "spinlock.h"
 
 static void pcpy(char *dst, const char *src, size_t max)
 {
@@ -172,7 +173,16 @@ static size_t proc_render(struct proc_node *pn, char *buf, size_t cap)
             if (pos + 160 > cap)
                 break;
             struct cpu *c = &g_cpus[i];
+            char cur_name[16];
+            int cur_pid = -1;
+            unsigned long rq_flags = spin_lock_irq(&c->rq.lock);
             struct thread *cur = c->current;
+            if (cur)
+            {
+                memcpy(cur_name, cur->name, sizeof(cur_name));
+                cur_pid = cur->pid;
+            }
+            spin_unlock_irq(&c->rq.lock, rq_flags);
             pmem(buf, &pos, "cpu");
             pnum(buf, &pos, (long)i);
             pmem(buf, &pos, " apic=");
@@ -184,12 +194,12 @@ static size_t proc_render(struct proc_node *pn, char *buf, size_t cap)
             pmem(buf, &pos, " state=");
             pmem(buf, &pos, (c->state < 5) ? state_names[c->state] : "?");
             pmem(buf, &pos, " cur=");
-            if (cur)
+            if (cur_pid >= 0)
             {
-                for (int k = 0; cur->name[k] && pos < cap - 1; k++)
-                    buf[pos++] = cur->name[k];
+                for (int k = 0; cur_name[k] && pos < cap - 1; k++)
+                    buf[pos++] = cur_name[k];
                 pmem(buf, &pos, "(");
-                pnum(buf, &pos, cur->pid);
+                pnum(buf, &pos, cur_pid);
                 pmem(buf, &pos, ")");
             }
             else
