@@ -118,7 +118,8 @@ static void arp_handle_rx(struct netdev *dev, struct mbuf *m)
     struct arp_hdr *ah = (struct arp_hdr *)(m->data + m->data_off);
     uint16_t opcode = be16toh(ah->opcode);
 
-    if (ah->hw_type != htobe16(1) || ah->proto_type != htobe16(ETH_P_IP))
+    if (ah->hw_type != htobe16(1) || ah->proto_type != htobe16(ETH_P_IP) ||
+        ah->hw_len != 6 || ah->proto_len != 4)
     {
         mbuf_free(m);
         return;
@@ -133,9 +134,13 @@ static void arp_handle_rx(struct netdev *dev, struct mbuf *m)
 
     if (opcode == ARP_OP_REQUEST)
     {
-        /* Check if someone is asking for our IP. */
+        /* Check if someone is asking for our IP. Target IP is at
+           body+16 (after sender MAC/IP and target MAC); body+14 read
+           the last 2 target-MAC bytes + first 2 IP bytes, so inbound
+           ARP requests essentially never matched and were never
+           answered. */
         ip4_addr_t target_ip;
-        memcpy(&target_ip, body + 14, 4);
+        memcpy(&target_ip, body + 16, 4);
         if (target_ip == dev->ip)
         {
             /* Send reply. */
@@ -164,7 +169,15 @@ static void arp_handle_rx(struct netdev *dev, struct mbuf *m)
     }
     else if (opcode == ARP_OP_REPLY)
     {
-        arp_cache_insert(sender_ip, body);
+        /* Only cache replies to a request we actually sent (checked
+           against g_arp_pending, previously written but never read):
+           unsolicited/gratuitous replies from any LAN host poisoned
+           the cache. */
+        if (g_arp_pending.valid && g_arp_pending.ip == sender_ip)
+        {
+            arp_cache_insert(sender_ip, body);
+            g_arp_pending.valid = 0;
+        }
     }
 
     mbuf_free(m);
