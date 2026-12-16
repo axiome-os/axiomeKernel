@@ -300,14 +300,14 @@ static void ramfs_set_attrs(struct vnode *n, int type)
     n->v_mode = (type == VFS_DIR) ? 0755 : 0644;
 }
 
-static void ramfs_add_entry(struct vnode *parent, const char *name,
-                            struct vnode *child)
+static int ramfs_add_entry(struct vnode *parent, const char *name,
+                           struct vnode *child)
 {
     if (parent->nchildren >= parent->cap_children)
     {
         int ncap = parent->cap_children ? parent->cap_children * 2 : 4;
         struct vfs_dentry *nc = kmalloc(sizeof(struct vfs_dentry) * ncap);
-        if (!nc) return;
+        if (!nc) return -1;
         for (int i = 0; i < parent->nchildren; i++) nc[i] = parent->children[i];
         if (parent->children) kfree(parent->children);
         parent->children = nc;
@@ -318,6 +318,7 @@ static void ramfs_add_entry(struct vnode *parent, const char *name,
     e->node = child;
     if (!child->parent)
         child->parent = parent;   /* hard links keep the first parent */
+    return 0;
 }
 
 static struct vfs_dentry *ramfs_find_entry(struct vnode *dir, const char *name)
@@ -567,7 +568,19 @@ static int ramfs_create(struct vfs_super *sb, const char *relpath, int type)
         p->shared = 1; p->dead = 0;
         n->priv = p;
     }
-    ramfs_add_entry(parent, base, n);
+    if (ramfs_add_entry(parent, base, n) != 0)
+    {
+        /* Entry growth OOM: previously the create reported success
+           with no directory entry (file vanished, node leaked). */
+        if (type == VFS_FIFO && n->priv)
+        {
+            struct pipe *p = (struct pipe *)n->priv;
+            if (p->buf) kfree(p->buf);
+            kfree(p);
+        }
+        kfree(n);
+        return -1;
+    }
     return 0;
 }
 
@@ -1137,7 +1150,14 @@ int vfs_rename(const char *oldpath, const char *newpath, const char *cwd)
         ramfs_unlink_locked(dest);
     }
     ramfs_detach_locked(old_parent, base_old);
-    ramfs_add_entry(new_parent, base_new, node);
+    if (ramfs_add_entry(new_parent, base_new, node) != 0)
+    {
+        /* Destination growth OOM: put the node back where it came
+           from (best effort) instead of orphaning it. */
+        ramfs_add_entry(old_parent, base_old, node);
+        vfs_unlock();
+        return -ENOMEM;
+    }
     node->parent = new_parent;
     vstrncpy(node->name, base_new, MAX_NAME);
     node->v_ctime = now;
@@ -1224,7 +1244,11 @@ int vfs_link(const char *oldpath, const char *newpath, const char *cwd)
         vfs_unlock();
         return -EPERM;
     }
-    ramfs_add_entry(new_parent, base_new, node);
+    if (ramfs_add_entry(new_parent, base_new, node) != 0)
+    {
+        vfs_unlock();
+        return -ENOMEM;
+    }
     node->v_nlink++;
     int64_t now = vfs_now_sec();
     node->v_ctime = now;

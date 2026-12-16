@@ -99,9 +99,11 @@ static size_t dev_read(struct vfs_super *sb, struct vnode *n, size_t off,
     if (dn->kind == DEV_ROOT || !dn->dev)
         return 0;
     if (!dn->dev->ops.read)
-        return (size_t)-1;
+        return 0;
     long r = dn->dev->ops.read(dn->dev, off, buf, len);
-    return (r < 0) ? (size_t)-1 : (size_t)r;
+    /* size_t return: (size_t)-1 on error became a huge positive count
+       to userspace (and advanced f->off by it). 0 = no progress. */
+    return (r < 0) ? 0 : (size_t)r;
 }
 
 static size_t dev_write(struct vfs_super *sb, struct vnode *n, size_t off,
@@ -114,9 +116,9 @@ static size_t dev_write(struct vfs_super *sb, struct vnode *n, size_t off,
     if (dn->kind == DEV_ROOT || !dn->dev)
         return 0;
     if (!dn->dev->ops.write)
-        return (size_t)-1;
+        return 0;
     long r = dn->dev->ops.write(dn->dev, off, buf, len);
-    return (r < 0) ? (size_t)-1 : (size_t)r;
+    return (r < 0) ? 0 : (size_t)r;
 }
 
 static int dev_list(struct vfs_super *sb, struct vnode *dir,
