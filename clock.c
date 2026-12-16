@@ -15,6 +15,10 @@ static int64_t  boot_tz_offset;      /* seconds east of UTC                   */
    fb_flush, ...), so IRQ counting makes the clock run slow under load. */
 static uint64_t g_tsc0;              /* TSC at clock_init()                   */
 static uint64_t g_tsc_mult;          /* ns per TSC cycle * 2^32; 0 = none     */
+/* Monotonic offset carried across the fallback->TSC source switch so
+   clock_mono_ns() (and sleeper deadlines computed before clock_init)
+   stay continuous instead of restarting near zero. */
+static uint64_t g_mono_offset;
 
 /* 128-bit multiply keeps `cycles * g_tsc_mult` exact; GCC lowers it to a
    single `mul` (or a shift/add pair), so no libgcc helper is needed. */
@@ -85,9 +89,17 @@ void clock_init(uint64_t boot_unix, int64_t tz_offset_sec)
 
     unsigned long fl = hal_cpu_save_irq();               /* sched_tick() reads this from the ISR */
     boot_tz_offset     = tz_offset_sec;
-    boot_tick          = apic_get_ticks();
     boot_base_local_ns = (uint64_t)((int64_t)boot_unix + tz_offset_sec) * 1000000000ULL;
-    g_tsc0 = rdtsc();
+    if (mult)
+    {
+        /* Preserve pre-init elapsed time (fallback APIC-tick epoch):
+           deadlines computed before clock_init remain valid. */
+        g_mono_offset = apic_ticks_to_ns(apic_get_ticks() - boot_tick);
+        boot_tick     = apic_get_ticks();
+        g_tsc0        = rdtsc();
+    }
+    /* !mult: keep the fallback epoch (boot_tick untouched) so the
+       monotonic clock stays continuous on the APIC-tick path too. */
     __asm__ volatile("" ::: "memory");
     g_tsc_mult = mult;                                   /* publish last */
     hal_cpu_restore_irq(fl);
@@ -97,7 +109,8 @@ void clock_init(uint64_t boot_unix, int64_t tz_offset_sec)
 uint64_t clock_mono_ns(void)
 {
     if (g_tsc_mult)
-        return (uint64_t)(((u128_t)(rdtsc() - g_tsc0) * g_tsc_mult) >> 32);
+        return g_mono_offset +
+               (uint64_t)(((u128_t)(rdtsc() - g_tsc0) * g_tsc_mult) >> 32);
     return apic_ticks_to_ns(apic_get_ticks() - boot_tick);   /* pre-init fallback */
 }
 
