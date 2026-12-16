@@ -38,6 +38,7 @@ static mutex_t g_blk_lock = MUTEX_INIT;
 
 #define CMD_READ_SECTORS 0x20
 #define CMD_WRITE_SECTORS 0x30
+#define CMD_FLUSH_CACHE  0xE7
 #define CMD_IDENTIFY     0xEC
 
 static uint16_t base_port(int bus) { return bus == 0 ? IDE_PRIMARY_BASE : IDE_SECONDARY_BASE; }
@@ -395,12 +396,21 @@ static int blk_flush_unlocked(struct block_dev *bd)
         return -1;
     if (bd->flush_fn)
         return bd->flush_fn(bd);
-    /* PATA fallback: wait for the ATA controller to become ready,
-       which implies all previously issued sector writes have been
-       processed. */
-    if (wait_ready(base_port(bd->bus), ctrl_port(bd->bus)) != 0)
-        return -1;
-    return 0;
+    /* PATA: issue a real ATA FLUSH CACHE (0xE7). The old fallback only
+       waited for DRDY, which says nothing about the drive's volatile
+       write cache: AXFS2's commit protocol (flush -> superblock ->
+       flush) was void on IDE, so a power loss could persist the
+       superblock ahead of the metadata it points to. */
+    {
+        uint16_t base = base_port(bd->bus);
+        uint16_t ctrl = ctrl_port(bd->bus);
+        if (wait_ready(base, ctrl) != 0)
+            return -1;
+        outb(base + REG_DRIVE, (uint8_t)(0xE0 | (bd->drive << 4)));
+        ata_delay_400ns(ctrl);
+        outb(base + REG_CMD, CMD_FLUSH_CACHE);
+        return wait_ready(base, ctrl);
+    }
 }
 
 int blk_flush(struct block_dev *bd)

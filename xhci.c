@@ -1847,16 +1847,19 @@ static int xhci_block_write(struct block_dev *bd, uint64_t lba, uint32_t count, 
     return 0;
 }
 
-/* USB MSC flush: BOT transfers are synchronous (msc_bot waits for the
-   CSW), and the bounce buffer is clflushed before each bulk transfer,
-   so there is nothing else to drain. The bounce buffer is left
-   coherent for reuse. */
+/* USB MSC flush: issue a real SCSI SYNCHRONIZE CACHE (10) (0x35) over
+   BOT. The old stub returned success immediately: BOT completion only
+   means the device accepted the writes, not that its volatile cache
+   reached media, which AXFS2's commit protocol relies on. */
 static int xhci_block_flush(struct block_dev *bd)
 {
     struct xhci_device *dev = (struct xhci_device *)bd->priv;
     if (!dev || !dev->active || dev->dev_type != DEV_TYPE_MSC)
         return -1;
-    return 0;
+    uint8_t cdb[10];
+    memset(cdb, 0, sizeof(cdb));
+    cdb[0] = 0x35; /* SYNCHRONIZE CACHE(10): LBA=0, blocks=0 (flush all) */
+    return msc_bot(dev, cdb, sizeof(cdb), 0, 0, 0) == 0 ? 0 : -1;
 }
 
 /* Device ops for /dev access (similar to sata/nvme). */
