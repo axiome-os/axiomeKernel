@@ -747,6 +747,11 @@ static void sched_switch_tail(struct cpu *cpu, struct thread *old,
     }
     fpu_set_ts(cpu->fpu_owner != next);
     context_switch(&old->rsp, next->rsp, next->kstack_top, next->switch_if);
+    /* We are back on old's stack: its saved RSP is now valid for stealing. */
+    unsigned long flags = spin_lock_irq(&cpu->rq.lock);
+    if (old->state == THREAD_SWITCHING)
+        old->state = THREAD_READY;
+    spin_unlock_irq(&cpu->rq.lock, flags);
 }
 
 /* Fill t->fpu_area with a default FXSAVE image (cwd=0x37f, MXCSR=0x1f80,
@@ -1204,6 +1209,8 @@ static void sched_yield_impl(int from_irq)
            concurrently (double execution corrupts its kernel stack). */
         next->state = THREAD_RUNNING;
         cpu->current = next;
+        /* Keep old on its runqueue but unavailable until assembly saves rsp. */
+        old->state = THREAD_SWITCHING;
     }
     spin_unlock(&cpu->rq.lock);
 
