@@ -107,6 +107,7 @@ struct vnode {
     uint16_t v_mode;        /* permission bits (S_IRWXU | S_IRWXG | S_IROTH) */
     uint32_t v_nlink;       /* hard-link count (ramfs: >1 only via link()) */
     uint64_t v_ino;         /* inode number (0 = derive from priv/pointer) */
+    uint64_t v_gen;         /* inode generation at open (stale-fd check) */
     int64_t  v_atime;       /* last access, seconds since epoch (UTC) */
     int64_t  v_mtime;       /* last modification (UTC seconds) */
     int64_t  v_ctime;       /* last metadata change (UTC seconds) */
