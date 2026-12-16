@@ -10,6 +10,7 @@
 
 #define UDP_EPHEMERAL_START 49152
 #define UDP_EPHEMERAL_END   65535
+#define UDP_RX_QUEUE_MAX    32
 
 static struct udp_sock g_udp_socks[UDP_SOCK_MAX];
 /* Table/queue lock (brief sections only; blocking waits run unlocked
@@ -92,6 +93,23 @@ int udp_bind(int sock, uint16_t port)
         }
     }
     g_udp_socks[sock].local_port = port;
+    spin_unlock_irq(&s_udp_lock, flags);
+    return 0;
+}
+
+int udp_connect(int sock, ip4_addr_t ip, uint16_t port)
+{
+    if (sock < 0 || sock >= UDP_SOCK_MAX)
+        return -1;
+    unsigned long flags = spin_lock_irq(&s_udp_lock);
+    if (!g_udp_socks[sock].in_use)
+    {
+        spin_unlock_irq(&s_udp_lock, flags);
+        return -1;
+    }
+    g_udp_socks[sock].peer_ip = ip;
+    g_udp_socks[sock].peer_port = port;
+    g_udp_socks[sock].connected = 1;
     spin_unlock_irq(&s_udp_lock, flags);
     return 0;
 }
@@ -282,6 +300,18 @@ void udp_rx(struct netdev *dev, ip4_addr_t src, ip4_addr_t dst, struct mbuf *m)
 
     struct udp_hdr *uh = (struct udp_hdr *)(m->data + m->data_off);
     uint16_t dport = be16toh(uh->dport);
+    uint16_t sport = be16toh(uh->sport);
+
+    /* Validate the UDP length against the IP payload (previously
+       ignored: a len=8 header delivered the whole IP payload as the
+       datagram) and trim to it. */
+    uint16_t udplen = be16toh(uh->len);
+    if (udplen < UDP_HDR_LEN || (size_t)udplen > m->len)
+    {
+        mbuf_free(m);
+        return;
+    }
+    m->len = udplen;
 
     /* Find a socket bound to this port and enqueue (under lock). */
     struct thread *waiter = 0;
@@ -290,7 +320,17 @@ void udp_rx(struct netdev *dev, ip4_addr_t src, ip4_addr_t dst, struct mbuf *m)
     for (int i = 0; i < UDP_SOCK_MAX; i++)
     {
         struct udp_sock *us = &g_udp_socks[i];
-        if (us->in_use && us->local_port == dport)
+        if (!us->in_use || us->local_port != dport)
+            continue;
+        /* Connected sockets only accept their peer. */
+        if (us->connected &&
+            (us->peer_ip != src || us->peer_port != sport))
+            continue;
+        /* Per-socket queue cap: an unbounded queue let one UDP flood
+           drain the 256-entry global mbuf pool and starve all other
+           traffic. Drop beyond the cap. */
+        if (us->rx_count >= UDP_RX_QUEUE_MAX)
+            break;
         {
             m->rx_src_ip = (uint32_t)src;
             m->rx_src_port = be16toh(uh->sport);

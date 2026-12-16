@@ -147,6 +147,19 @@ void ipv4_rx(struct netdev *dev, struct mbuf *m)
         return;
     }
 
+    /* No fragmentation support: MF set or nonzero fragment offset
+       means this is one piece of a larger datagram. Delivering it as
+       a whole transport segment let first fragments (complete-looking
+       TCP/UDP header + partial payload) smuggle truncated data past
+       higher-layer length checks. Drop fragments until reassembly
+       exists. */
+    uint16_t frag = be16toh(iph->flags_frag);
+    if ((frag & 0x2000) || (frag & 0x1FFF))
+    {
+        mbuf_free(m);
+        return;
+    }
+
     /* Skip IP header. */
     m->data_off += ihl;
     m->len = (size_t)(ip_total - ihl);

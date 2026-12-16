@@ -19,7 +19,10 @@ struct udp_hdr {
 
 struct udp_sock {
     uint8_t   in_use;
+    uint8_t   connected;        /* filter RX to peer_ip/peer_port */
     uint16_t  local_port;
+    ip4_addr_t peer_ip;
+    uint16_t  peer_port;        /* host order */
     struct mbuf *rx_queue;      /* received packets waiting for recv() */
     int       rx_count;
     struct thread *wait_recv;   /* thread blocked in recv() */
@@ -36,6 +39,9 @@ int udp_socket(void);
 /* Bind a UDP socket to a local port.  `port == 0` assigns an ephemeral port
    from the dynamic range.  Returns 0 on success. */
 int udp_bind(int sock, uint16_t port);
+
+/* Connect: subsequent RX is filtered to this peer. port is host order. */
+int udp_connect(int sock, ip4_addr_t ip, uint16_t port);
 
 /* Send UDP datagram.  If the socket has no local port yet, one is assigned
    automatically.  Returns bytes sent or -1. */

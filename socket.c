@@ -120,7 +120,7 @@ int sock_connect(int fd, const struct sockaddr *addr, int addrlen)
     if (proto == SOCK_PROTO_TCP)
         return tcp_connect(handle, sin->sin_addr, be16toh(sin->sin_port));
 
-    /* UDP: store peer address for send/recv. */
+    /* UDP: store peer address for send/recv and filter RX to it. */
     if (proto == SOCK_PROTO_UDP)
     {
         unsigned long flags = spin_lock_irq(&s_sock_lock);
@@ -129,7 +129,8 @@ int sock_connect(int fd, const struct sockaddr *addr, int addrlen)
             g_sock_table[fd].peer_ip = sin->sin_addr;
             g_sock_table[fd].peer_port = be16toh(sin->sin_port);
             spin_unlock_irq(&s_sock_lock, flags);
-            return 0;
+            return udp_connect(handle, sin->sin_addr,
+                               be16toh(sin->sin_port));
         }
         spin_unlock_irq(&s_sock_lock, flags);
         return -1;
