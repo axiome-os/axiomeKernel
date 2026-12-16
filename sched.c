@@ -1387,6 +1387,23 @@ void sched_prepare_block(void)
     spin_unlock_irq(&cpu->rq.lock, flags);
 }
 
+/* Undo a sched_prepare_block() whose predicate turned out true
+   without suspending: flip BLOCKED back to READY under the rq lock
+   (no placement/migration - the thread is still running here). */
+void sched_cancel_block(struct thread *t)
+{
+    if (!t || t->cpu_id < 0 || (uint32_t)t->cpu_id >= cpu_count())
+        return;
+    struct cpu *cpu = &g_cpus[t->cpu_id];
+    unsigned long flags = spin_lock_irq(&cpu->rq.lock);
+    if (t->state == THREAD_BLOCKED)
+    {
+        blocked_clear(t);
+        t->state = THREAD_READY;
+    }
+    spin_unlock_irq(&cpu->rq.lock, flags);
+}
+
 static void sched_suspend_impl(int preblocked)
 {
     struct cpu *cpu = cpu_current();

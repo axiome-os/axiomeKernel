@@ -149,6 +149,7 @@ void sched_suspend(void);
    register their wait pointer first (tty/pipe/mutex paths), with lock
    order <their lock> -> rq consistent with the waker side. */
 void sched_prepare_block(void);
+void sched_cancel_block(struct thread *t);
 void sched_suspend_preblocked(void);
 void sched_wake(struct thread *t);
 void sched_sleep_ns(uint64_t ns);

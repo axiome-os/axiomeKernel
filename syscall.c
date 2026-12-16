@@ -249,19 +249,29 @@ static uint64_t sys_waitpid(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, 
 
     for (;;)
     {
+        /* Prepare-then-check: mark BLOCKED first, then test the
+           predicate. A child exiting in the gap links its zombie and
+           wakes us (BLOCKED->READY), which suspend_preblocked
+           observes; the old check-then-suspend lost that wake and
+           slept forever with a zombie linkable. */
+        sched_prepare_block();
         struct thread *z = sched_child_zombie(self_pid, pid_filter);
         if (z)
         {
             int st = z->exit_status;
             int zpid = z->pid;
             sched_free_zombie(z);
-            if (status_out)
-                *status_out = st;
+            sched_cancel_block(t);
+            if (status_out && copy_to_user(status_out, &st, sizeof(st)) < 0)
+                return (uint64_t)-EFAULT;
             return (uint64_t)zpid;
         }
         if (!sched_has_child(self_pid))
+        {
+            sched_cancel_block(t);
             return (uint64_t)-ECHILD;
-        sched_suspend();
+        }
+        sched_suspend_preblocked();
     }
 }
 
@@ -2502,11 +2512,15 @@ struct ipc_chan {
     struct ipc_msg msgs[IPC_MSG_MAX];
     int count;
     int head;
-    struct thread *wait_recv;
+    struct thread *wait_head;   /* FIFO of blocked receivers (wait_next) */
+    struct thread *wait_tail;
 };
 
 static struct ipc_chan g_ipc[IPC_CHANS];
 static int g_ipc_next_id;
+/* Serializes channel create/send/recv queue mutation. Sections are
+   short; user copies run on kernel tmp buffers outside the lock. */
+static spinlock_t g_ipc_lock = SPINLOCK_INIT;
 
 static uint64_t sys_ipc_create(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
@@ -2514,22 +2528,33 @@ static uint64_t sys_ipc_create(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a
     struct thread *t = sched_current();
     if (!t)
         return (uint64_t)-EPERM;
+    unsigned long flags = spin_lock_irq(&g_ipc_lock);
     int c = -1;
     for (int i = 0; i < IPC_CHANS; i++)
         if (!g_ipc[i].used) { c = i; break; }
     if (c < 0)
+    {
+        spin_unlock_irq(&g_ipc_lock, flags);
         return (uint64_t)-ENOMEM;
+    }
     g_ipc[c].used = 1;
     g_ipc[c].id = ++g_ipc_next_id;
     g_ipc[c].count = 0;
     g_ipc[c].head = 0;
-    g_ipc[c].wait_recv = 0;
+    g_ipc[c].wait_head = 0;
+    g_ipc[c].wait_tail = 0;
 
     int h = -1;
     for (int i = 0; i < IPC_MAX; i++)
         if (t->ipc[i] < 0) { h = i; break; }
-    if (h < 0) { g_ipc[c].used = 0; return (uint64_t)-ENOMEM; }
+    if (h < 0)
+    {
+        g_ipc[c].used = 0;
+        spin_unlock_irq(&g_ipc_lock, flags);
+        return (uint64_t)-ENOMEM;
+    }
     t->ipc[h] = c;
+    spin_unlock_irq(&g_ipc_lock, flags);
     return (uint64_t)h;
 }
 
@@ -2549,21 +2574,32 @@ static uint64_t sys_ipc_send(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
     size_t n = len;
     if (n > IPC_MSG_LEN)
         n = IPC_MSG_LEN;
-    if (ch->count >= IPC_MSG_MAX)
-        return (uint64_t)-E2BIG;
     uint8_t tmp[IPC_MSG_LEN];
     if (n && copy_from_user(tmp, ubuf, n) < 0)
         return (uint64_t)-EFAULT;
+
+    unsigned long flags = spin_lock_irq(&g_ipc_lock);
+    if (ch->count >= IPC_MSG_MAX)
+    {
+        spin_unlock_irq(&g_ipc_lock, flags);
+        return (uint64_t)-E2BIG;
+    }
     int tail = (ch->head + ch->count) % IPC_MSG_MAX;
     struct ipc_msg *m = &ch->msgs[tail];
     __builtin_memcpy(m->data, tmp, n);
     m->len = n;
     ch->count++;
-    if (ch->wait_recv)
+    struct thread *waiter = ch->wait_head;
+    if (waiter)
     {
-        sched_wake(ch->wait_recv);
-        ch->wait_recv = 0;
+        ch->wait_head = waiter->wait_next;
+        if (!ch->wait_head)
+            ch->wait_tail = 0;
+        waiter->wait_next = 0;
     }
+    spin_unlock_irq(&g_ipc_lock, flags);
+    if (waiter)
+        sched_wake(waiter);
     return (uint64_t)n;
 }
 
@@ -2580,26 +2616,62 @@ static uint64_t sys_ipc_recv(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
     if (c < 0 || c >= IPC_CHANS || !g_ipc[c].used)
         return (uint64_t)-EBADF;
     struct ipc_chan *ch = &g_ipc[c];
+    int queued = 0;
     for (;;)
     {
+        unsigned long flags = spin_lock_irq(&g_ipc_lock);
         if (ch->count > 0)
         {
             struct ipc_msg *m = &ch->msgs[ch->head];
             size_t n = m->len < max ? m->len : max;
-            /* Copy to a kernel buffer first so a bad user pointer does not
-               destroy the message. */
             uint8_t tmp[IPC_MSG_LEN];
             __builtin_memcpy(tmp, m->data, n);
+            ch->head = (ch->head + 1) % IPC_MSG_MAX;
+            ch->count--;
+            spin_unlock_irq(&g_ipc_lock, flags);
             long r = copy_to_user(ubuf, tmp, n);
             if (r < 0)
                 return (uint64_t)r;
-            ch->head = (ch->head + 1) % IPC_MSG_MAX;
-            ch->count--;
             return (uint64_t)n;
         }
-        ch->wait_recv = t;
-        t->state = THREAD_BLOCKED;
-        sched_suspend();
+        if (!queued)
+        {
+            /* FIFO waiter list: the old single wait_recv slot let a
+               second reader strand the first sleeper forever. Prepare
+               the block under the lock so a racing send+wake flips
+               BLOCKED->READY instead of being lost. */
+            t->wait_next = 0;
+            if (ch->wait_tail)
+                ch->wait_tail->wait_next = t;
+            else
+                ch->wait_head = t;
+            ch->wait_tail = t;
+            queued = 1;
+        }
+        sched_prepare_block();
+        spin_unlock_irq(&g_ipc_lock, flags);
+        sched_suspend_preblocked();
+        /* Signal wake while still queued: unlink before re-looping. */
+        flags = spin_lock_irq(&g_ipc_lock);
+        if (queued)
+        {
+            struct thread **pp = &ch->wait_head;
+            struct thread *prev = 0;
+            while (*pp && *pp != t)
+            {
+                prev = *pp;
+                pp = &(*pp)->wait_next;
+            }
+            if (*pp == t)
+            {
+                *pp = t->wait_next;
+                if (ch->wait_tail == t)
+                    ch->wait_tail = prev;
+                t->wait_next = 0;
+            }
+            queued = 0;
+        }
+        spin_unlock_irq(&g_ipc_lock, flags);
     }
 }
 
