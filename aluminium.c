@@ -102,6 +102,14 @@ static long al_ioctl_gem_free(void *arg)
     struct drm_gem_object *gem = drm_gem_lookup_handle(g_al_dev, req->handle);
     if (!gem)
         return -1;
+    /* Aluminium has no per-fd file binding, so freeing is SYSTEM-only
+       (handles are sequential and guessable; foreign-owned GEMs -
+       created via DRM with an owner file - are never freeable here). */
+    {
+        struct thread *t = sched_current();
+        if (!t || t->role != ROLE_SYSTEM || gem->owner)
+            return -1;
+    }
     drm_gem_free(gem);
     return 0;
 }
@@ -270,6 +278,14 @@ static long al_dev_mmap(struct device *d, uint64_t off, uint64_t virt,
     struct drm_gem_object *gem = drm_gem_lookup_handle(g_al_dev, handle);
     if (!gem)
         return -1;
+    /* Foreign-owned (DRM-created) GEMs are not mappable through the
+       Aluminium path by non-SYSTEM callers. */
+    if (gem->owner)
+    {
+        struct thread *t = sched_current();
+        if (!t || t->role != ROLE_SYSTEM)
+            return -1;
+    }
     if (byte_off >= gem->size)
         return -1;
     if (len > gem->size - byte_off)
@@ -350,19 +366,47 @@ struct device *aluminium_dev_node(void)
     return g_al_dev_node;
 }
 
+/* Per-op argument sizes: the old fixed 64-byte copy over-read past
+   small structs and copied a full 64 bytes back over adjacent user
+   memory. Unknown ops return (size_t)-1. */
+static size_t aluminium_arg_size(uint32_t op)
+{
+    switch (op)
+    {
+        case ALUMINIUM_IOCTL_CREATE_DEVICE: return 0;
+        case ALUMINIUM_IOCTL_GEM_CREATE:    return sizeof(struct aluminium_gem_create);
+        case ALUMINIUM_IOCTL_GEM_MMAP:      return sizeof(struct aluminium_gem_mmap);
+        case ALUMINIUM_IOCTL_GEM_FREE:      return sizeof(struct drm_gem_free);
+        case ALUMINIUM_IOCTL_SUBMIT:        return sizeof(struct aluminium_submit);
+        case ALUMINIUM_IOCTL_PRESENT:       return sizeof(struct aluminium_present);
+        case ALUMINIUM_IOCTL_GET_MODE:      return sizeof(struct aluminium_get_mode);
+        case ALUMINIUM_IOCTL_GET_CAPS:      return sizeof(struct aluminium_caps);
+        case ALUMINIUM_IOCTL_FENCE_WAIT:    return 0;
+        case ALUMINIUM_IOCTL_FENCE_SIGNAL:  return 0;
+        default:                            return (size_t)-1;
+    }
+}
+
 long aluminium_sys_ioctl(int fd, uint32_t op, void *arg)
 {
     (void)fd;
-    if (!arg)
+    size_t sz = aluminium_arg_size(op);
+    if (sz == (size_t)-1)
+        return -1;
+    if (sz == 0)
         return (long)aluminium_ioctl(op, 0);
+    if (!arg)
+        return -1;
     /* ioctl arguments live in userspace; copy into a kernel buffer so
        the handlers (which expect kernel pointers) operate on safe
        memory, then copy any in/out results back. */
     uint8_t buf[64];
-    if (copy_from_user(buf, arg, sizeof(buf)) < 0)
+    if (sz > sizeof(buf))
+        return -1;
+    if (copy_from_user(buf, arg, sz) < 0)
         return -1;
     long r = aluminium_ioctl(op, buf);
-    if (r >= 0)
-        copy_to_user(arg, buf, sizeof(buf));
+    if (r >= 0 && copy_to_user(arg, buf, sz) < 0)
+        return -1;
     return r;
 }

@@ -542,7 +542,6 @@ static long drm_ioctl_set_atomic(struct drm_file *file, void *arg)
    exactly that many bytes (in and out), not a fixed 64. */
 
 #define DRM_IOCTL_MAX_ARG 512
-static uint8_t g_drm_ioctl_buf[DRM_IOCTL_MAX_ARG];
 
 /* Returns the size of the ioctl argument buffer for `op`, 0 for ops that
    take no argument, or (size_t)-1 for an unknown op. */
@@ -577,6 +576,17 @@ static size_t drm_ioctl_arg_size(uint32_t op)
 
 int drm_ioctl(struct drm_file *file, uint32_t op, void *arg)
 {
+    /* Mutating KMS ops require the master file (or a SYSTEM caller):
+       previously any fd reaching this dispatcher could modeset and
+       flip scanout. SET_MASTER itself is SYSTEM-gated in its handler. */
+    if ((op == DRM_IOCTL_SET_CRTC || op == DRM_IOCTL_PAGE_FLIP ||
+         op == DRM_IOCTL_DIRTYFB || op == DRM_IOCTL_SET_ATOMIC) &&
+        file && !file->is_master)
+    {
+        struct thread *t = sched_current();
+        if (!t || t->role != ROLE_SYSTEM)
+            return -1;
+    }
     switch (op)
     {
         case DRM_IOCTL_GET_RESOURCES:
@@ -707,28 +717,38 @@ long drm_sys_ioctl(int fd, uint32_t op, void *arg)
     struct drm_file *file = drm_file_for_fd(fd);
     if (!file)
         return (uint64_t)-EBADF;
-    if (!arg)
-        return (uint64_t)drm_ioctl(file, op, 0);
+    /* Size first: ops that take an argument must not be dispatched
+       with arg==NULL (handlers deref it - GET_MODE wrote through
+       NULL). Unknown ops are rejected, not dispatched with 0. */
     size_t sz = drm_ioctl_arg_size(op);
     if (sz == (size_t)-1)
         return (uint64_t)-EINVAL;
     if (sz == 0)
         return (uint64_t)drm_ioctl(file, op, 0);
-    if (sz > sizeof(g_drm_ioctl_buf))
+    if (!arg)
         return (uint64_t)-EINVAL;
+    if (sz > DRM_IOCTL_MAX_ARG)
+        return (uint64_t)-EINVAL;
+    /* Per-call kernel buffer: the old single global 512 B buffer let
+       two CPUs/processes interleave copy-in/dispatch/copy-out and
+       cross-contaminate requests (freeing each other's handles). */
+    uint8_t *kbuf = kmalloc(sz);
+    if (!kbuf)
+        return (uint64_t)-ENOMEM;
     /* ioctl arguments live in userspace; copy into a kernel buffer so the
        ioctl handlers (which expect kernel pointers) operate on safe memory,
        then copy any in/out results back. Only the bytes the op's struct
        needs are copied, so a struct at the very end of a mapping is not
        rejected with EFAULT. */
-    if (copy_from_user(g_drm_ioctl_buf, arg, sz) < 0)
-        return (uint64_t)-EFAULT;
-    long r = drm_ioctl(file, op, g_drm_ioctl_buf);
-    if (r >= 0)
+    if (copy_from_user(kbuf, arg, sz) < 0)
     {
-        if (copy_to_user(arg, g_drm_ioctl_buf, sz) < 0)
-            return (uint64_t)-EFAULT;
+        kfree(kbuf);
+        return (uint64_t)-EFAULT;
     }
+    long r = drm_ioctl(file, op, kbuf);
+    if (r >= 0 && copy_to_user(arg, kbuf, sz) < 0)
+        r = -EFAULT;
+    kfree(kbuf);
     return r;
 }
 

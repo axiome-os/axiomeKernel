@@ -364,7 +364,7 @@ static uint64_t sys_gfx_submit_3d(uint64_t a1, uint64_t a2,
     uint32_t size = (uint32_t)a3;
     if (size && (buf < USERSPACE_BASE || buf > UINT64_MAX - size))
         return (uint64_t)-EFAULT;
-    if (size && user_range_ok(buf, size, 0) < 0)
+    if (size && !user_range_ok(buf, size, 0))
         return (uint64_t)-EFAULT;
     if (virtio_gpu_submit_3d(ctx_id, (void *)(uintptr_t)buf, size) < 0)
         return (uint64_t)-ENODEV;
@@ -398,15 +398,22 @@ static uint64_t sys_ioctl(uint64_t a1, uint64_t a2, uint64_t a3,
         return (uint64_t)pty_ioctl(idx, PTY_PRIV_IS_MASTER((uintptr_t)f->priv), op, arg);
     }
     /* Route ioctls on /devices/aluminium0 to the Aluminium dispatcher
-       (aluminium_ioctl); every other char device goes to the DRM
-       dispatcher (drm_sys_ioctl), which validates and dispatches. */
-    if (f->node->priv && f->node->sb && f->node->sb->fs_type == FS_DEV)
+       (aluminium_ioctl); ioctls on /devices/card0 go to DRM. Every
+       other fd (regular files, input0, fb0, ...) used to fall through
+       to DRM against one shared default file - any dev fd reached
+       modesetting/GEM ioctls. Gate by device identity, not path. */
+    if (f->node->sb && f->node->sb->fs_type == FS_DEV && f->node->priv)
     {
         struct dev_node *dn = (struct dev_node *)f->node->priv;
-        if (dn && dn->dev && dn->dev == aluminium_dev_node())
-            return (uint64_t)aluminium_sys_ioctl(fd, op, arg);
+        if (dn && dn->dev)
+        {
+            if (dn->dev == aluminium_dev_node())
+                return (uint64_t)aluminium_sys_ioctl(fd, op, arg);
+            if (strcmp(dn->dev->name, "card0") == 0)
+                return (uint64_t)drm_sys_ioctl(fd, op, arg);
+        }
     }
-    return (uint64_t)drm_sys_ioctl(fd, op, arg);
+    return (uint64_t)-EINVAL;
 }
 
 static void con_putchar(char c)
