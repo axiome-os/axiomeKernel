@@ -67,7 +67,7 @@ pm32:
 
     mov ecx, 0xC0000080           /* EFER */
     rdmsr
-    or eax, (1 << 8)              /* LME */
+    or eax, (1 << 8) | (1 << 11)  /* LME | NXE */
     wrmsr
 
     mov eax, dword ptr [tramp_cr0 - trampoline_start]
