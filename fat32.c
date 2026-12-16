@@ -598,11 +598,18 @@ static size_t fat32_write(struct vfs_super *sb, struct vnode *n, size_t off,
             return 0;
         n->size = off;
     }
+    size_t old_size = n->size;
     size_t w = fat_write_at(st, ino, off, (const uint8_t *)buf, len);
     if (w > 0 && off + w > n->size)
         n->size = off + w;
-    if (off + w > 0)
-        fat_update_dirent(st, ino, (uint32_t)n->size);
+    if (off + w > 0 && fat_update_dirent(st, ino, (uint32_t)n->size) != 0)
+    {
+        /* Dirent (size) could not be persisted: the clusters hold data
+           the directory doesn't know about. Report failure and roll
+           the in-core size back instead of claiming success. */
+        n->size = old_size;
+        return 0;
+    }
     return w;
 }
 

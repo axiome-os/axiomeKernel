@@ -401,7 +401,7 @@ int tcp_send(int sock, const void *buf, size_t len)
         {
             seg->seq = seq;
             seg->len = chunk;
-            seg->rexmit_time = 0;
+            seg->rexmit_time = (uint32_t)(clock_mono_ns() / 1000000ULL);
             seg->rexmit_count = 0;
             seg->next = 0;
             if (!ts->tx_queue)
