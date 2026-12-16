@@ -72,5 +72,8 @@ uint64_t syscall_dispatch(uint64_t n, uint64_t a1, uint64_t a2, uint64_t a3,
 int user_range_ok(uint64_t uptr, size_t n, int write);
 long copy_from_user(void *dst, const void *src, size_t n);
 long copy_to_user(void *dst, const void *src, size_t n);
+/* Per-thread SHM/GEM tracking for detach + exit cleanup (syscall.c). */
+void gem_track_owned(void *gem);
+void gem_track_mapped(void *gem);
 
 #endif

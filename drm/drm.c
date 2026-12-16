@@ -394,6 +394,7 @@ static long drm_ioctl_gem_create(struct drm_file *file, void *arg)
     if (!gem)
         return -1;
     gem->owner = file;
+    gem_track_owned(gem);
     req->handle = gem->handle;
     return 0;
 }
@@ -735,7 +736,8 @@ long drm_sys_mmap(int fd, uint64_t off, uint64_t virt, size_t len, uint64_t flag
     size_t npages = (skip + len + 0xFFF) >> 12;
     if (first + npages > gem->pages)
         return -1;
-    gem->refcount++;   /* pin: mapping holds a ref (no unmap hook yet) */
+    gem->refcount++;   /* pin: mapping holds a ref (dropped at thread exit) */
+    gem_track_mapped(gem);
     uint64_t virt_base = virt;
     for (size_t i = 0; i < npages; i++)
     {

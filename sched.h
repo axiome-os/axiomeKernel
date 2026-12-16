@@ -43,6 +43,14 @@ struct thread {
     struct thread *wait_next; /* sleeping-mutex waiter queue link */
     struct mutex *held_head;  /* kernel mutexes held (exit release) */
     struct xhci_mutex *xhci_held; /* xhci mutexes held (exit release) */
+    /* Per-thread SHM/GEM tracking for detach + exit cleanup (opaque
+       pointers owned by syscall.c; owner-thread-only access). */
+    void *shm_list[8];
+    int shm_n;
+    void *gem_owned[16];
+    int gem_owned_n;
+    void *gem_mapped[16];
+    int gem_mapped_n;
     struct thread *next;
     struct thread *prev;
     uint8_t *stack_base;

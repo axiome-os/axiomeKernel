@@ -2966,6 +2966,17 @@ static uint64_t sys_shm_attach(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a
             new_pages++;
         }
     }
+    /* Track this attachment for detach/exit cleanup (only when this
+       call created mapping pages - mirrors the refs++ below). */
+    if (new_pages && t->shm_n < 8)
+    {
+        int seen = 0;
+        for (int i = 0; i < t->shm_n; i++)
+            if ((int)(uintptr_t)t->shm_list[i] == o->id)
+                seen = 1;
+        if (!seen)
+            t->shm_list[t->shm_n++] = (void *)(uintptr_t)o->id;
+    }
     /* Count one reference per attach that actually created a mapping
        (the old code bumped refs on every idempotent re-attach, so
        segments leaked permanently after N attaches). The object may
@@ -2983,6 +2994,69 @@ static uint64_t sys_shm_attach(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a
         spin_unlock_irq(&g_shm_lock, flags);
     }
     return va;
+}
+
+/* Shared detach core: drop one attach ref and unmap the segment
+   window from `t`'s root (frames are SHARED: unmap only). */
+static int shm_detach_internal(struct thread *t, int id)
+{
+    unsigned long flags = spin_lock_irq(&g_shm_lock);
+    struct shm_obj *o = shm_obj_find(id);
+    if (!o || !o->phys)
+    {
+        spin_unlock_irq(&g_shm_lock, flags);
+        return -1;
+    }
+    uint64_t pages = o->pages;
+    int slot = o->slot;
+    if (o->refs > 0)
+        o->refs--;
+    spin_unlock_irq(&g_shm_lock, flags);
+    if (t && t->mmu)
+        vmm_unmap_range_in(t->mmu,
+                           SHM_BASE + (uint64_t)slot * SHM_SLOT, pages);
+    return 0;
+}
+
+static uint64_t sys_shm_detach(uint64_t a1, uint64_t a2, uint64_t a3,
+                               uint64_t a4, uint64_t a5, uint64_t a6)
+{
+    (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
+    int id = (int)a1;
+    struct thread *t = sched_current();
+    if (!t)
+        return (uint64_t)-EPERM;
+    int idx = -1;
+    for (int i = 0; i < t->shm_n; i++)
+        if ((int)(uintptr_t)t->shm_list[i] == id)
+            idx = i;
+    if (idx < 0)
+        return (uint64_t)-ENOENT;
+    t->shm_list[idx] = t->shm_list[--t->shm_n];
+    if (shm_detach_internal(t, id) != 0)
+        return (uint64_t)-ENOENT;
+    return 0;
+}
+
+/* GEM tracking helpers (called from drm/aluminium create+mmap paths):
+   record owned/mapped GEMs on the current thread for exit cleanup. */
+void gem_track_owned(void *gem)
+{
+    struct thread *t = sched_current();
+    if (!t || !gem || t->gem_owned_n >= 16)
+        return;
+    for (int i = 0; i < t->gem_owned_n; i++)
+        if (t->gem_owned[i] == gem)
+            return;
+    t->gem_owned[t->gem_owned_n++] = gem;
+}
+
+void gem_track_mapped(void *gem)
+{
+    struct thread *t = sched_current();
+    if (!t || !gem || t->gem_mapped_n >= 16)
+        return;
+    t->gem_mapped[t->gem_mapped_n++] = gem;
 }
 
 static uint64_t sys_shm_destroy(uint64_t a1, uint64_t a2, uint64_t a3,
@@ -3080,6 +3154,21 @@ void shm_thread_exit(struct thread *t)
         }
     }
     spin_unlock_irq(&g_shm_lock, flags);
+
+    /* Detach tracked SHM attachments (drop refs + unmap our window;
+       root is freed right after this in thread_destroy). */
+    for (int i = 0; i < t->shm_n; i++)
+        shm_detach_internal(t, (int)(uintptr_t)t->shm_list[i]);
+    t->shm_n = 0;
+
+    /* GEM exit cleanup: drop mmap pins first, then creator refs.
+       Frames reach zero only when no other thread maps/owns them. */
+    for (int i = 0; i < t->gem_mapped_n; i++)
+        drm_gem_free((struct drm_gem_object *)t->gem_mapped[i]);
+    t->gem_mapped_n = 0;
+    for (int i = 0; i < t->gem_owned_n; i++)
+        drm_gem_free((struct drm_gem_object *)t->gem_owned[i]);
+    t->gem_owned_n = 0;
 }
 
 static uint64_t sys_fcntl(uint64_t a1, uint64_t a2, uint64_t a3,
@@ -4082,6 +4171,7 @@ static syscall_fn syscall_table[] = {
     [SYS_SETQUOTA]          = sys_setquota,
     [SYS_SETMEMLIMIT]       = sys_setmemlimit,
     [SYS_SHM_STAT]          = sys_shm_stat,
+    [SYS_SHM_DETACH]        = sys_shm_detach,
 };
 
 /* ABI guard (issue #33): the table must cover every number defined in the

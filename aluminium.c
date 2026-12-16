@@ -75,6 +75,7 @@ static long al_ioctl_gem_create(void *arg)
     struct drm_gem_object *gem = drm_gem_alloc(g_al_dev, req->size);
     if (!gem)
         return -1;
+    gem_track_owned(gem);
     req->handle = gem->handle;
     return 0;
 }
@@ -299,6 +300,7 @@ static long al_dev_mmap(struct device *d, uint64_t off, uint64_t virt,
     if (first + npages > gem->pages)
         return -1;
     gem->refcount++;   /* pin against free-while-mapped */
+    gem_track_mapped(gem);
     uint64_t virt_base = virt;
     for (size_t i = 0; i < npages; i++)
     {
