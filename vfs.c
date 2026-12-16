@@ -432,15 +432,33 @@ static struct vnode *ramfs_lookup(struct vfs_super *sb, struct vnode *dir,
     return ramfs_walk(dir, relpath);
 }
 
+/* Ramfs file-size ceiling: attacker-controlled offsets/lengths reach
+   ensure_cap via write/truncate; the doubling loop used to wrap to 0
+   for need > 2^63 and spin forever under the VFS mutex. */
+#define RAMFS_MAX_FILE (256u << 20)
+
 static size_t ramfs_ensure_cap(struct vnode *n, size_t need)
 {
+    if (need > RAMFS_MAX_FILE)
+        return (size_t)-1;
     if (need <= n->cap)
         return 0;
     size_t ncap = n->cap ? n->cap : 64;
-    while (ncap < need) ncap *= 2;
+    while (ncap < need)
+    {
+        if (ncap > RAMFS_MAX_FILE / 2)
+        {
+            ncap = need;
+            break;
+        }
+        ncap *= 2;
+    }
     uint8_t *nd = kmalloc(ncap);
     if (!nd) return (size_t)-1;
     for (size_t i = 0; i < n->size; i++) nd[i] = n->data[i];
+    /* Zero the grown region: gap bytes must read as 0, not as stale
+       slab contents leaked to readers. */
+    for (size_t i = n->size; i < ncap; i++) nd[i] = 0;
     if (n->data) kfree(n->data);
     n->data = nd;
     n->cap = ncap;
@@ -468,9 +486,15 @@ static size_t ramfs_write(struct vfs_super *sb, struct vnode *n, size_t off,
     (void)sb;
     if (!n || n->type != VFS_FILE)
         return 0;
+    if (off > RAMFS_MAX_FILE || len > RAMFS_MAX_FILE - off)
+        return 0;
     size_t need = off + len;
     if (ramfs_ensure_cap(n, need) != 0)
         return 0;
+    /* Zero any gap between EOF and the write offset (stale bytes from
+       a previous longer content must not resurface after truncate). */
+    if (off > n->size)
+        for (size_t i = n->size; i < off; i++) n->data[i] = 0;
     for (size_t i = 0; i < len; i++)
         n->data[off + i] = ((const uint8_t *)buf)[i];
     if (off + len > n->size)

@@ -3031,14 +3031,25 @@ static uint64_t sys_lseek(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, ui
     struct vfs_file *f = &t->fds[fd];
     if (f->kind == FD_VNODE)
     {
-        long base = 0;
-        if (whence == SEEK_SET)
-            base = 0;
-        else if (whence == SEEK_CUR)
-            base = (long)f->off;
+        /* Checked arithmetic: (long) casts truncated u64 offsets and
+           base+offset overflowed signed (UB) for crafted values. */
+        int64_t base = 0;
+        if (whence == SEEK_CUR)
+        {
+            if (f->off > (uint64_t)INT64_MAX)
+                return (uint64_t)-EINVAL;
+            base = (int64_t)f->off;
+        }
         else if (whence == SEEK_END)
-            base = (long)f->node->size;
-        long pos = base + offset;
+        {
+            if (f->node->size > (uint64_t)INT64_MAX)
+                return (uint64_t)-EINVAL;
+            base = (int64_t)f->node->size;
+        }
+        if ((offset > 0 && base > INT64_MAX - offset) ||
+            (offset < 0 && base < INT64_MIN - offset))
+            return (uint64_t)-EINVAL;
+        int64_t pos = base + offset;
         if (pos < 0)
             return (uint64_t)-EINVAL;
         f->off = (size_t)pos;
