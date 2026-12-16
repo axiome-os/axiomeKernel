@@ -121,6 +121,7 @@ struct xhci_mutex {
     int depth;
     struct thread *wait_head;
     struct thread *wait_tail;
+    struct xhci_mutex *next_held;  /* linkage on owner's held list */
 };
 
 #define XHCI_BOOT_OWNER ((struct thread *)(uintptr_t)1)
@@ -145,6 +146,11 @@ static void xhci_mutex_lock(struct xhci_mutex *m)
         if (!m->owner) {
             m->owner = me;
             m->depth = 1;
+            if (me != XHCI_BOOT_OWNER)
+            {
+                m->next_held = me->xhci_held;
+                me->xhci_held = m;
+            }
             me->blocked_lock = 0;
             spin_unlock_irq(&m->guard, flags);
             return;
@@ -204,6 +210,16 @@ static void xhci_mutex_unlock(struct xhci_mutex *m)
     unsigned long flags = spin_lock_irq(&m->guard);
     if (m->owner == xhci_mutex_me() && m->depth > 0 && --m->depth == 0)
     {
+        struct thread *me = xhci_mutex_me();
+        if (me != XHCI_BOOT_OWNER)
+        {
+            struct xhci_mutex **pp = &me->xhci_held;
+            while (*pp && *pp != m)
+                pp = &(*pp)->next_held;
+            if (*pp == m)
+                *pp = m->next_held;
+            m->next_held = 0;
+        }
         m->owner = 0;
         next = m->wait_head;
         if (next)
@@ -217,6 +233,16 @@ static void xhci_mutex_unlock(struct xhci_mutex *m)
     spin_unlock_irq(&m->guard, flags);
     if (next)
         sched_wake(next);
+}
+
+/* Release every xhci mutex held by `me` (thread exit): bot/controller
+   transactions must not strand forever on a dead owner. */
+void xhci_mutex_release_all(struct thread *me)
+{
+    if (!me || me == XHCI_BOOT_OWNER)
+        return;
+    while (me->xhci_held)
+        xhci_mutex_unlock(me->xhci_held);
 }
 
 #define DEV_TYPE_NONE 0

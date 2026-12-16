@@ -42,6 +42,7 @@ struct thread {
     uint64_t last_tick;  /* cpu->ticks at last switch-in (vruntime charging) */
     struct thread *wait_next; /* sleeping-mutex waiter queue link */
     struct mutex *held_head;  /* kernel mutexes held (exit release) */
+    struct xhci_mutex *xhci_held; /* xhci mutexes held (exit release) */
     struct thread *next;
     struct thread *prev;
     uint8_t *stack_base;
