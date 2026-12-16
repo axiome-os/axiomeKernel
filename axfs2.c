@@ -1165,8 +1165,12 @@ out:
 static int axfs2_free_inode_blocks(struct axfs2_volume *v,
                                    const struct axfs2_inode *in)
 {
+    /* Symlink extent trees hold target data blocks just like file
+       trees; freeing only the tree skeleton leaked the data block
+       (and, with the reclaim pass, masked the missing mark). */
     if (axfs2_free_tree(v, in->extent_root,
-                        in->in_type == AXFS2_INODE_FILE) != 0)
+                        in->in_type == AXFS2_INODE_FILE ||
+                        in->in_type == AXFS2_INODE_SYMLINK) != 0)
         return -EIO;
     if (axfs2_free_tree(v, in->xattr_root, 0) != 0)
         return -EIO;
