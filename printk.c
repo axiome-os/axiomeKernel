@@ -6,6 +6,7 @@
 #include "splash.h"
 #include "vfs.h"
 #include "spinlock.h"
+#include "sched.h"
 #include "hal/cshim.h"
 #include "bugcheck/bugcheck.h"
 
@@ -338,6 +339,62 @@ void klog_init_late(void)
 void klog_flush(void)
 {
     flush_to_file();
+}
+
+/* ---- klog flush thread ----
+   The main loop used to call klog_flush() inline every few passes:
+   a wedged/slow disk (seconds of polling under the VFS mutex) stalled
+   the heartbeat-supervised loop and false-tripped the watchdog. The
+   flush now runs on its own thread (mirroring fbflush); the watchdog
+   supervises it via klog_progress_seq/zombie respawn. flush_to_file
+   self-guards concurrency (klog_flushing flag), so the early-boot
+   synchronous replay in klog_init remains safe. */
+static struct thread *s_klog_thread;
+static volatile uint64_t s_klog_seq;
+
+static void klog_thread_main(void *arg)
+{
+    (void)arg;
+    for (;;)
+    {
+        sched_sleep_ns(200000000ULL);
+        __atomic_add_fetch(&s_klog_seq, 1, __ATOMIC_RELAXED);
+        klog_flush();
+    }
+}
+
+void klog_start_thread(void)
+{
+    if (s_klog_thread)
+        return;
+    struct thread *t = sched_spawn(klog_thread_main, 0, "klogd");
+    if (!t)
+        return;
+    unsigned long flags = spin_lock_irq(&klog_lock);
+    s_klog_thread = t;
+    spin_unlock_irq(&klog_lock, flags);
+}
+
+struct thread *klog_thread(void)
+{
+    unsigned long flags = spin_lock_irq(&klog_lock);
+    struct thread *t = s_klog_thread;
+    spin_unlock_irq(&klog_lock, flags);
+    return t;
+}
+
+void klog_restart_if_dead(void)
+{
+    unsigned long flags = spin_lock_irq(&klog_lock);
+    if (s_klog_thread && s_klog_thread->state == THREAD_ZOMBIE)
+        s_klog_thread = 0;
+    spin_unlock_irq(&klog_lock, flags);
+    klog_start_thread();
+}
+
+uint64_t klog_progress_seq(void)
+{
+    return __atomic_load_n(&s_klog_seq, __ATOMIC_RELAXED);
 }
 
 int klog_is_ready(void)

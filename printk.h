@@ -2,6 +2,7 @@
 #define AXIOME_PRINTK_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 void printk(const char *fmt, ...);
 
@@ -23,6 +24,12 @@ void klog_init_late(void);
 
 /* Flush any ring-buffered log bytes that have not yet reached the file. */
 void klog_flush(void);
+/* Dedicated klog flush thread (started from kernel.c): keeps blocking
+   disk writes off the heartbeat-supervised main loop. */
+void klog_start_thread(void);
+void klog_restart_if_dead(void);
+struct thread *klog_thread(void);
+uint64_t klog_progress_seq(void);
 
 /* Copy the most recent bytes of the in-memory log ring into dst (oldest
  * first), for the bugcheck post-mortem dump. Lockless by design: the

@@ -331,6 +331,12 @@ static void supervision_scan(uint64_t now)
         printk("\nWARNING: watchdog: fbflush thread died; respawning\n");
         fb_restart_flush_thread_if_dead();
     }
+
+    struct thread *kt = klog_thread();
+    if (kt && kt->state == THREAD_ZOMBIE) {
+        printk("\nWARNING: watchdog: klogd thread died; respawning\n");
+        klog_restart_if_dead();
+    }
 }
 
 /* ---- main loop ---- */
@@ -386,6 +392,13 @@ static void watchdog_main(void *arg)
     uint64_t last_hb_seq = watchdog_heartbeat_seq();
     uint64_t hb_change_ns = clock_mono_ns();
     int hb_stalled = 0;
+    /* klogd progress: the flush thread increments its seq each loop
+       iteration BEFORE flushing, so a wedge inside the disk write
+       stalls the seq - a true positive for a stuck log disk, warn
+       only (never panics: log loss must not hang the machine). */
+    uint64_t last_klog_seq = klog_progress_seq();
+    uint64_t klog_change_ns = clock_mono_ns();
+    int klog_stalled = 0;
     unsigned scans = 0;
 
     for (;;) {
@@ -408,6 +421,21 @@ static void watchdog_main(void *arg)
                 bugcheck_fatal(AX_BUGCHECK_WATCHDOG,
                                "main-loop heartbeat stall", "watchdog",
                                "heartbeat");
+        }
+
+        {
+            uint64_t kseq = klog_progress_seq();
+            if (kseq != last_klog_seq) {
+                last_klog_seq = kseq;
+                klog_change_ns = now;
+                klog_stalled = 0;
+            } else if (!klog_stalled && now - klog_change_ns >= timeout_ns) {
+                klog_stalled = 1;
+                printk("\nWARNING: watchdog: klogd flush stalled "
+                       "(seq %lu unchanged for %lu s; disk wedge?)\n",
+                       (unsigned long)kseq,
+                       (unsigned long)((now - klog_change_ns) / 1000000000ULL));
+            }
         }
 
         check_cpu_ticks(now, timeout_ns);

@@ -320,6 +320,7 @@ void kmain(struct axboot_info *info)
     clock_init(boot_unix, tz_offset);
     watchdog_start();
     klog_flush();
+    klog_start_thread();   /* periodic flushes now on klogd (below) */
     sched_yield();    while (1)
     {
         watchdog_heartbeat();
@@ -335,7 +336,8 @@ void kmain(struct axboot_info *info)
         }
         if ((yield_count % 5) == 0)
         {
-            klog_flush();
+            /* klog flushing moved to the klogd thread: a wedged disk
+               must not stall this heartbeat-supervised loop. */
             fb_flush();
             sched_yield();
         }
