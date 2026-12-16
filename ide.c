@@ -316,8 +316,22 @@ static int gpt_read_partitions(struct block_dev *bd, struct partition *parts, in
     uint32_t entry_size = gpt_rd32le(hdr + 84);
     if (entry_size < 128 || entry_size > 512 || (512 % entry_size) != 0)
         return 0;
-    if (num_entries == 0)
+    if (num_entries == 0 || entry_lba < 1)
         return 0;
+    /* Bound the entry array to the device: a crafted header with a
+       huge num_entries/entry_lba made mount churn through billions
+       of failing sector reads before giving up. */
+    if (bd->total_sectors)
+    {
+        if (entry_lba >= bd->total_sectors)
+            return 0;
+        uint64_t fits = (bd->total_sectors - entry_lba) *
+                        (512 / entry_size);
+        if (fits == 0)
+            return 0;
+        if ((uint64_t)num_entries > fits)
+            num_entries = (uint32_t)fits;
+    }
     uint32_t per_sector = 512 / entry_size;
     /* Read several entry sectors per blk_read: one sector per call is one
        BOT transaction per sector on USB flash (32 transactions for a
@@ -343,7 +357,9 @@ static int gpt_read_partitions(struct block_dev *bd, struct partition *parts, in
                 continue;
             uint64_t start = gpt_rd64le(e + 32);
             uint64_t end = gpt_rd64le(e + 40);
-            if (end < start)
+            if (end < start || start == 0 || start > 0xFFFFFFFFULL ||
+                end - start + 1 > 0xFFFFFFFFULL ||
+                (bd->total_sectors && end >= bd->total_sectors))
                 continue;
             parts[n].type = gpt_type_to_mbr(e);
             parts[n].start_lba = (uint32_t)start;
@@ -382,6 +398,11 @@ int ide_read_partitions(struct block_dev *bd, struct partition *parts, int max)
                          ((uint32_t)pe[10] << 16) | ((uint32_t)pe[11] << 24);
         uint32_t num = (uint32_t)pe[12] | ((uint32_t)pe[13] << 8) |
                        ((uint32_t)pe[14] << 16) | ((uint32_t)pe[15] << 24);
+        if (start == 0 || num == 0)
+            continue;
+        if (bd->total_sectors &&
+            (uint64_t)start + num > bd->total_sectors)
+            continue;   /* crafted extent past end of device */
         parts[n].type = type;
         parts[n].start_lba = start;
         parts[n].num_sectors = num;
