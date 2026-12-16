@@ -58,33 +58,63 @@ void netdev_poll_all(void)
 
 void netdev_register(struct netdev *dev)
 {
+    unsigned long flags = spin_lock_irq(&g_netdev_queue_lock);
     dev->next = g_netdevs;
     g_netdevs = dev;
+    dev->live = 1;
+    spin_unlock_irq(&g_netdev_queue_lock, flags);
     printk("NET: registered %s (%x:%x:%x:%x:%x:%x)\n",
            dev->name,
            dev->mac[0], dev->mac[1], dev->mac[2],
            dev->mac[3], dev->mac[4], dev->mac[5]);
 }
 
+void netdev_unregister(struct netdev *dev)
+{
+    if (!dev)
+        return;
+    unsigned long flags = spin_lock_irq(&g_netdev_queue_lock);
+    dev->live = 0;
+    struct netdev **pp = &g_netdevs;
+    while (*pp && *pp != dev)
+        pp = &(*pp)->next;
+    if (*pp == dev)
+    {
+        *pp = dev->next;
+        dev->next = 0;
+    }
+    spin_unlock_irq(&g_netdev_queue_lock, flags);
+    printk("NET: unregistered %s\n", dev->name);
+}
+
 struct netdev *netdev_find(const char *name)
 {
     for (struct netdev *d = g_netdevs; d; d = d->next)
-        if (strcmp(d->name, name) == 0)
+        if (d->live && strcmp(d->name, name) == 0)
             return d;
     return 0;
 }
 
 struct netdev *netdev_first(void)
 {
-    return g_netdevs;
+    for (struct netdev *d = g_netdevs; d; d = d->next)
+        if (d->live)
+            return d;
+    return 0;
 }
 
 struct netdev *netdev_for_ip(ip4_addr_t dst)
 {
+    /* Skip dead devices and unconfigured ones (ip/mask 0 matched every
+       destination, shadowing real routes until DHCP completed). */
     for (struct netdev *d = g_netdevs; d; d = d->next)
-        if ((dst & d->netmask) == (d->ip & d->netmask))
+        if (d->live && d->netmask &&
+            (dst & d->netmask) == (d->ip & d->netmask))
             return d;
-    return g_netdevs;
+    for (struct netdev *d = g_netdevs; d; d = d->next)
+        if (d->live)
+            return d;
+    return 0;
 }
 
 static int netdev_is_loopback(const struct netdev *d)
@@ -95,7 +125,7 @@ static int netdev_is_loopback(const struct netdev *d)
 struct netdev *netdev_up(void)
 {
     for (struct netdev *d = g_netdevs; d; d = d->next)
-        if (d->ip != 0 && !netdev_is_loopback(d))
+        if (d->live && d->ip != 0 && !netdev_is_loopback(d))
             return d;
     return 0;
 }

@@ -42,6 +42,11 @@ int ethernet_send(struct netdev *dev, const uint8_t *dst,
     /* Update the first mbuf to represent the whole chain. */
     size_t total = mbuf_total_len(hdr_m);
 
+    if (!dev->live)
+    {
+        mbuf_free(hdr_m);
+        return -1;
+    }
     {
         struct module *mod = module_of_addr((void *)dev->tx);
         if (!module_try_get(mod))

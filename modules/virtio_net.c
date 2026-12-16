@@ -33,6 +33,7 @@
 #include "ioapic.h"
 #include "spinlock.h"
 #include "slab.h"
+#include "module.h"
 #include "dhcp.h"
 #include "driver.h"
 #include <axdrivers/axdrv.h>
@@ -740,6 +741,7 @@ struct vnet {
 
     volatile uint32_t cfg_changed;
     volatile uint32_t reset_pending;
+    volatile int stopping;      /* teardown in progress: refuse TX */
 };
 
 static struct vnet *g_vnet_list = NULL;
@@ -975,6 +977,12 @@ static int vnet_netdev_tx(struct netdev *dev, struct mbuf *m)
     if (m->len == 0 && !m->next_seg) { mbuf_free(m); return -1; }
 
     unsigned long flags = spin_lock_irq(&q->lock);
+    if (n->stopping)
+    {
+        spin_unlock_irq(&q->lock, flags);
+        mbuf_free(m);
+        return -1;
+    }
     vnet_tx_reclaim_locked(n);
     if (n->tx_nfree == 0)
     {
@@ -1516,6 +1524,17 @@ static void vnet_teardown(struct vnet *n)
     struct vnet_transport *t = &n->tp;
     struct pci_device *p = t->pdev;
 
+    /* Lifecycle: withdraw from the stack first (live=0 + unlink), then
+       refuse new TX and drain in-flight submissions under txq.lock
+       before touching queues/pools. Previously teardown freed rings
+       while another CPU could be inside vnet_netdev_tx. */
+    netdev_unregister(&n->netdev);
+    n->stopping = 1;
+    {
+        unsigned long flags = spin_lock_irq(&n->txq.lock);
+        spin_unlock_irq(&n->txq.lock, flags);
+    }
+
     netdev_stop_queue(&n->netdev);
 
     /* Stop the device. */
@@ -1545,15 +1564,20 @@ static void vnet_teardown(struct vnet *n)
         }
     }
 
-    /* Complete every Tx still owned by the device. */
-    for (uint16_t i = 0; i < n->txq.num; i++)
+    /* Complete every Tx still owned by the device (under txq.lock:
+       stopping=1 + drain above means no new submissions can race). */
     {
-        if (n->txq.cookie && n->txq.cookie[i])
+        unsigned long flags = spin_lock_irq(&n->txq.lock);
+        for (uint16_t i = 0; i < n->txq.num; i++)
         {
-            struct tx_req *r = (struct tx_req *)n->txq.cookie[i];
-            n->txq.cookie[i] = NULL;
-            if (r->tx.mbuf) mbuf_free(r->tx.mbuf);
+            if (n->txq.cookie && n->txq.cookie[i])
+            {
+                struct tx_req *r = (struct tx_req *)n->txq.cookie[i];
+                n->txq.cookie[i] = NULL;
+                if (r->tx.mbuf) mbuf_free(r->tx.mbuf);
+            }
         }
+        spin_unlock_irq(&n->txq.lock, flags);
     }
 
     for (uint16_t qi = 0; qi < 3; qi++) vnet_queue_disable(n, qi);
@@ -1646,7 +1670,12 @@ static void vnet_work(struct vnet *n)
             uint32_t cmd = pci_read32(p->bus, p->dev, p->func, PCI_COMMAND);
             pci_write32(p->bus, p->dev, p->func, PCI_COMMAND,
                         (uint32_t)(cmd | PCI_COMMAND_BUSMASTER));
-            if (vnet_bringup(n) == 0) netdev_wake_queue(&n->netdev);
+            if (vnet_bringup(n) == 0)
+            {
+                n->stopping = 0;
+                netdev_register(&n->netdev);
+                netdev_wake_queue(&n->netdev);
+            }
         }
     }
 }
@@ -1728,3 +1757,17 @@ void virtio_net_driver_init(void)
 {
     axdrv_driver_register(&virtio_net);
 }
+
+static void vnet_mod_exit(void)
+{
+    netdev_unregister_poll(vnet_poll_all);
+    while (g_vnet_list)
+    {
+        struct vnet *n = g_vnet_list;
+        g_vnet_list = n->next;
+        vnet_teardown(n);
+        kfree(n);
+    }
+}
+
+MODULE_EXIT(vnet_mod_exit);

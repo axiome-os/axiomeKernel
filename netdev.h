@@ -28,11 +28,15 @@ struct netdev {
     netdev_tx_fn tx;         /* driver-supplied TX entry point */
     void       *priv;        /* driver-private data (e.g. e1000_softc) */
     int         stopped;     /* TX queue stopped by the driver (flow control) */
+    volatile int live;       /* registered + usable (0 during teardown) */
     struct netdev *next;
 };
 
 /* Register a network device.  Returns 0 on success. */
 void netdev_register(struct netdev *dev);
+/* Withdraw a device: unlinks it and clears live so selection, TX and
+   RX dispatch stop reaching the driver. Idempotent. */
+void netdev_unregister(struct netdev *dev);
 
 /* TX flow control: drivers call these to stop/wake the upper stack's TX
    queue when the NIC ring is full / has drained. */

@@ -502,6 +502,10 @@ static void e1000_mod_exit(void)
        and data pages are freed, otherwise netdev_poll_all() dereferences a
        dangling function pointer. */
     netdev_unregister_poll(e1000_rx_poll);
+    /* Withdraw from the stack before freeing rings: selection and
+       ethernet_send check live, so no new TX/RX can reach the driver
+       after this point (in-flight holds drain via module quiesce). */
+    netdev_unregister(&g_e1000_sc.netdev);
     axdrv_driver_unregister(&e1000);
     e1000_teardown(&g_e1000_sc);
     g_e1000_sc.bound = 0;
