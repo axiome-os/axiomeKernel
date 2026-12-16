@@ -353,7 +353,9 @@ uint64_t smp_cpus_with_root(void *root)
     uint32_t n = cpu_count();
     for (uint32_t i = 0; i < n; i++)
     {
-        if (cpu_is_online(i) && (void *)g_cpus[i].loaded_root == root)
+        if (cpu_is_online(i) &&
+            (void *)__atomic_load_n(&g_cpus[i].loaded_root,
+                                    __ATOMIC_ACQUIRE) == root)
             mask |= (1ULL << i);
     }
     return mask;
@@ -381,20 +383,39 @@ static void tlb_publish(struct cpu *c, uint64_t gen, uint64_t virt, uint64_t npa
 uint64_t smp_tlb_shootdown_for(void *root, uint64_t virt, uint64_t npages,
                                uint64_t *ack_mask_out)
 {
-    uint64_t online = cpu_online_mask();
-    uint64_t targets = smp_cpus_with_root(root);
     struct cpu *me = cpu_current();
 
-    spin_lock(&s_tlb_lock);
+    unsigned long tlb_flags = spin_lock_irq(&s_tlb_lock);
     uint64_t gen = __atomic_add_fetch(&s_tlb_generation, 1, __ATOMIC_ACQ_REL);
     __atomic_store_n(&me->tlb_seen_gen, gen, __ATOMIC_RELEASE);
+
+    /* Snapshot targets under the publishing lock, after the generation
+       bump: mmu_switch publishes loaded_root (release) before writing
+       CR3, so a CPU that starts running this root after the snapshot
+       can only walk page tables already cleared by the unmap path
+       that precedes this call - it cannot cache a stale entry. */
+    uint64_t online = cpu_online_mask();
+    uint64_t targets = smp_cpus_with_root(root);
 
     uint64_t others = targets & online & ~(1ULL << me->id);
     uint32_t n = cpu_count();
     for (uint32_t i = 0; i < n; i++)
     {
         if (others & (1ULL << i))
-            tlb_publish(&g_cpus[i], gen, virt, npages);
+        {
+            /* Single mailbox slot: if the target hasn't drained the
+               previous shootdown yet, this publish would overwrite
+               its range while both generations get acked. Merge to a
+               full flush, which covers the overwritten range too. */
+            uint64_t pg = __atomic_load_n(&g_cpus[i].tlb_pending_gen,
+                                          __ATOMIC_ACQUIRE);
+            uint64_t seen = __atomic_load_n(&g_cpus[i].tlb_seen_gen,
+                                            __ATOMIC_ACQUIRE);
+            if (pg != 0 && pg > seen)
+                tlb_publish(&g_cpus[i], gen, ~0ULL, ~0ULL);
+            else
+                tlb_publish(&g_cpus[i], gen, virt, npages);
+        }
     }
     if (others)
     {
@@ -409,7 +430,7 @@ uint64_t smp_tlb_shootdown_for(void *root, uint64_t virt, uint64_t npages,
             }
         }
     }
-    spin_unlock(&s_tlb_lock);
+    spin_unlock_irq(&s_tlb_lock, tlb_flags);
 
     if (ack_mask_out)
         *ack_mask_out = targets;
@@ -464,36 +485,47 @@ void smp_ipi_tlb_handler(void *ctx, void *frame)
     (void)frame;
     struct cpu *c = cpu_current();
     c->stats_ipi_tlb++;
-    uint64_t gen, addr, len;
+    /* Drain loop: a newer publish can land while we flush. Re-read the
+       mailbox after each flush; anything beyond the generation we
+       just flushed gets a full flush (its range may have overwritten
+       the tuple we read). Terminates when pending == flushed. */
+    uint64_t flushed = 0;
     for (;;)
     {
-        uint64_t s1 = __atomic_load_n(&c->tlb_seq, __ATOMIC_ACQUIRE);
-        if (s1 & 1)
+        uint64_t gen, addr, len;
+        for (;;)
         {
-            hal_cpu_pause();
-            continue;
+            uint64_t s1 = __atomic_load_n(&c->tlb_seq, __ATOMIC_ACQUIRE);
+            if (s1 & 1)
+            {
+                hal_cpu_pause();
+                continue;
+            }
+            gen = __atomic_load_n(&c->tlb_pending_gen, __ATOMIC_RELAXED);
+            addr = __atomic_load_n(&c->tlb_pending_addr, __ATOMIC_RELAXED);
+            len = __atomic_load_n(&c->tlb_pending_len, __ATOMIC_RELAXED);
+            uint64_t s2 = __atomic_load_n(&c->tlb_seq, __ATOMIC_ACQUIRE);
+            if (s1 == s2)
+                break;
         }
-        gen = __atomic_load_n(&c->tlb_pending_gen, __ATOMIC_RELAXED);
-        addr = __atomic_load_n(&c->tlb_pending_addr, __ATOMIC_RELAXED);
-        len = __atomic_load_n(&c->tlb_pending_len, __ATOMIC_RELAXED);
-        uint64_t s2 = __atomic_load_n(&c->tlb_seq, __ATOMIC_ACQUIRE);
-        if (s1 == s2)
+        if (gen == flushed)
             break;
-    }
-    if (len == ~0ULL || len > 64)
-    {
-        smp_tlb_flush_local();
-    }
-    else
-    {
-        uint64_t base = addr & ~0xFFFULL;
-        for (uint64_t i = 0; i < len; i++)
+        if (flushed != 0 || len == ~0ULL || len > 64)
         {
-            uint64_t va = base + i * PAGE_SIZE;
-            __asm__ volatile("invlpg (%0)" : : "r"(va) : "memory");
+            smp_tlb_flush_local();
         }
+        else
+        {
+            uint64_t base = addr & ~0xFFFULL;
+            for (uint64_t i = 0; i < len; i++)
+            {
+                uint64_t va = base + i * PAGE_SIZE;
+                __asm__ volatile("invlpg (%0)" : : "r"(va) : "memory");
+            }
+        }
+        flushed = gen;
+        __atomic_store_n(&c->tlb_seen_gen, gen, __ATOMIC_RELEASE);
     }
-    __atomic_store_n(&c->tlb_seen_gen, gen, __ATOMIC_RELEASE);
     apic_eoi();
 }
 

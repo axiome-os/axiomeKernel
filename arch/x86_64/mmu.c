@@ -782,8 +782,13 @@ void mmu_switch(struct mmu_root *root)
 {
     if (!root)
         root = kernel_root;
+    /* Publish before CR3 (release): shootdown target snapshots taken
+       after this point include this CPU, and snapshots taken before
+       predate any page-table walk under the new root - the unmap path
+       clears PTEs before its snapshot, so a post-snapshot switcher
+       can only cache cleared/new entries, never stale ones. */
+    __atomic_store_n(&cpu_current()->loaded_root, root, __ATOMIC_RELEASE);
     write_cr3((uint64_t)(uintptr_t)root);
-    cpu_current()->loaded_root = root;
 }
 
 /* On-demand resident-set walk for OOM scoring (see arch_mmu.h). Walks
