@@ -338,9 +338,16 @@ int tcp_connect(int sock, ip4_addr_t dst_ip, uint16_t dst_port)
     ts->snd_una = ts->snd_nxt;
     tcp_enter_state(ts, TCP_STATE_SYN_SENT);
 
-    /* Send SYN. */
-    tcp_send_seg(ts, TCP_SYN, ts->snd_nxt, 0, TCP_WND_SIZE, 0);
-    ts->snd_nxt = tcp_seq_add(ts->snd_nxt, 1);
+    /* Send SYN. Advance snd_nxt BEFORE transmitting: loopback
+       delivery is synchronous, so the peer's SYN+ACK is processed
+       re-entrantly inside tcp_send_seg, and the SYN_SENT handler
+       requires ack == snd_nxt (ISN+1). Incrementing only after the
+       send returns made loopback connects always time out. */
+    {
+        uint32_t syn_seq = ts->snd_nxt;
+        ts->snd_nxt = tcp_seq_add(ts->snd_nxt, 1);
+        tcp_send_seg(ts, TCP_SYN, syn_seq, 0, TCP_WND_SIZE, 0);
+    }
 
     printk("TCP: connecting to %d.%d.%d.%d:%d (SYN sent, sport %u)\n",
            ip4_octet(dst_ip, 0), ip4_octet(dst_ip, 1),
@@ -715,9 +722,15 @@ void tcp_rx(struct netdev *dev, ip4_addr_t src, ip4_addr_t dst, struct mbuf *m)
                    would see CLOSED and drop the SYN). */
                 child->rcv_nxt = tcp_seq_add(seq, 1);
                 tcp_enter_state(child, TCP_STATE_SYN_RECEIVED);
-                tcp_send_seg(child, TCP_SYN | TCP_ACK, child->snd_nxt,
-                             child->rcv_nxt, TCP_WND_SIZE, 0);
-                child->snd_nxt = tcp_seq_add(child->snd_nxt, 1);
+                /* Advance snd_nxt before sending (see tcp_connect):
+                   the client's ACK is processed nested inside the
+                   send on loopback and must satisfy ack == snd_nxt. */
+                {
+                    uint32_t syn_seq = child->snd_nxt;
+                    child->snd_nxt = tcp_seq_add(child->snd_nxt, 1);
+                    tcp_send_seg(child, TCP_SYN | TCP_ACK, syn_seq,
+                                 child->rcv_nxt, TCP_WND_SIZE, 0);
+                }
                 mbuf_free(m);
                 return;
             }
@@ -741,9 +754,12 @@ void tcp_rx(struct netdev *dev, ip4_addr_t src, ip4_addr_t dst, struct mbuf *m)
                 clock_mono_ns() + 30ULL * 1000 * 1000 * 1000;
             ts->rcv_nxt = tcp_seq_add(seq, 1);
             tcp_enter_state(ts, TCP_STATE_SYN_RECEIVED);
-            tcp_send_seg(ts, TCP_SYN | TCP_ACK, ts->snd_nxt, ts->rcv_nxt,
-                         TCP_WND_SIZE, 0);
-            ts->snd_nxt = tcp_seq_add(ts->snd_nxt, 1);
+            {
+                uint32_t syn_seq = ts->snd_nxt;
+                ts->snd_nxt = tcp_seq_add(ts->snd_nxt, 1);
+                tcp_send_seg(ts, TCP_SYN | TCP_ACK, syn_seq, ts->rcv_nxt,
+                             TCP_WND_SIZE, 0);
+            }
         }
         break;
 
