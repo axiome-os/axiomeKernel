@@ -740,6 +740,7 @@ struct thread *sched_spawn(void (*func)(void*), void *arg, const char *name)
     struct thread *t = kmalloc(sizeof(struct thread));
     if (!t) return 0;
     memset(t, 0, sizeof(*t));
+    t->refcount = 1;   /* initial lifetime ref */
     thread_init_fpu(t);
 
     uint64_t stack_frames = (THREAD_STACK_SIZE + PAGE_SIZE - 1) / PAGE_SIZE;
@@ -797,6 +798,7 @@ struct thread *sched_spawn_user_in(struct mmu_root *mmu, void *rip, void *user_r
     struct thread *t = kmalloc(sizeof(struct thread));
     if (!t) return 0;
     memset(t, 0, sizeof(*t));
+    t->refcount = 1;   /* initial lifetime ref */
     thread_init_fpu(t);
 
     uint64_t stack_frames = (THREAD_STACK_SIZE + PAGE_SIZE - 1) / PAGE_SIZE;
@@ -965,6 +967,87 @@ int sched_thread_registered(struct thread *t, int pid)
     return ok;
 }
 
+void sched_thread_get(struct thread *t)
+{
+    if (t)
+        __atomic_add_fetch(&t->refcount, 1, __ATOMIC_ACQ_REL);
+}
+
+/* Threads whose last ref dropped on their own stack: struct memory
+   is freed by sched_reap_deferred from another thread's context. */
+static struct thread *s_deferred_free;
+
+extern void shm_thread_exit(struct thread *t);
+extern void sock_close_owner(int pid);
+
+static void thread_destroy(struct thread *t)
+{
+    shm_thread_exit(t);
+    sock_close_owner(t->pid);
+    if (t->stack_base)
+    {
+        uint64_t stack_frames = (THREAD_STACK_SIZE + PAGE_SIZE - 1) / PAGE_SIZE;
+        pmm_free_frames(t->stack_base, stack_frames);
+        t->stack_base = 0;
+    }
+    vmm_free_root(t->mmu);
+    t->mmu = 0;
+    kfree(t);
+}
+
+void sched_thread_put(struct thread *t)
+{
+    if (!t)
+        return;
+    int n = __atomic_sub_fetch(&t->refcount, 1, __ATOMIC_ACQ_REL);
+    if (n > 0)
+        return;
+    if (n < 0 || t->state != THREAD_ZOMBIE)
+    {
+        /* Over-put or live thread at zero: leak rather than corrupt.
+           Main/idle threads only reach here on a refcount bug (their
+           initial ref is never dropped). */
+        printk("SCHED BUG: thread refcount underflow pid=%d state=%d\n",
+               t->pid, t->state);
+        return;
+    }
+    if (t == sched_current())
+    {
+        unsigned long flags = spin_lock_irq(&s_sched_lock);
+        t->next = s_deferred_free;
+        s_deferred_free = t;
+        spin_unlock_irq(&s_sched_lock, flags);
+        return;
+    }
+    thread_destroy(t);
+}
+
+static void sched_reap_deferred(void)
+{
+    unsigned long flags = spin_lock_irq(&s_sched_lock);
+    struct thread *list = s_deferred_free;
+    s_deferred_free = 0;
+    spin_unlock_irq(&s_sched_lock, flags);
+    while (list)
+    {
+        struct thread *next = list->next;
+        thread_destroy(list);
+        list = next;
+    }
+}
+
+struct thread *sched_find_by_pid_held(int pid)
+{
+    if (pid <= 0)
+        return 0;
+    unsigned long flags = spin_lock_irq(&s_sched_lock);
+    struct thread *t = thread_find_locked(pid);
+    if (t)
+        __atomic_add_fetch(&t->refcount, 1, __ATOMIC_ACQ_REL);
+    spin_unlock_irq(&s_sched_lock, flags);
+    return t;
+}
+
 int sched_snapshot_thread(int pid, struct thread_snapshot *out)
 {
     if (!out || pid <= 0)
@@ -1008,17 +1091,10 @@ extern void sock_close_owner(int pid);
 
 static void thread_free_zombie(struct thread *z)
 {
-    shm_thread_exit(z);
-    sock_close_owner(z->pid);
-    if (z->stack_base)
-    {
-        uint64_t stack_frames = (THREAD_STACK_SIZE + PAGE_SIZE - 1) / PAGE_SIZE;
-        pmm_free_frames(z->stack_base, stack_frames);
-        z->stack_base = 0;
-    }
-    vmm_free_root(z->mmu);
-    z->mmu = 0;
-    kfree(z);
+    /* Drop only the initial ref: struct/stack/mm are freed by
+       thread_destroy when the LAST holder drops (holders may still
+       be reading fields - e.g. a foreach callback in flight). */
+    sched_thread_put(z);
 }
 
 static void reap_zombies(void)
@@ -1079,6 +1155,7 @@ static void sched_yield_impl(int from_irq)
        thread-context yield and blocking waits run this promptly. */
     if (!from_irq)
     {
+        sched_reap_deferred();
         reap_zombies();
         sched_check_init();
     }
@@ -1396,10 +1473,15 @@ void sched_foreach(void (*fn)(struct thread *, void *), void *arg)
     }
     uint32_t idx = 0;
     list[idx++] = &main_thread;
+    __atomic_add_fetch(&main_thread.refcount, 1, __ATOMIC_ACQ_REL);
     for (uint32_t i = 0; i < ncpu; i++)
     {
         if (g_cpus[i].idle)
-            list[idx++] = g_cpus[i].idle;
+        {
+            list[idx] = g_cpus[i].idle;
+            __atomic_add_fetch(&list[idx]->refcount, 1, __ATOMIC_ACQ_REL);
+            idx++;
+        }
         spin_lock(&g_cpus[i].rq.lock);
         struct thread *head = g_cpus[i].rq.head;
         if (head)
@@ -1407,7 +1489,11 @@ void sched_foreach(void (*fn)(struct thread *, void *), void *arg)
             struct thread *t = head;
             do {
                 if (t != &main_thread && idx < total)
-                    list[idx++] = t;
+                {
+                    list[idx] = t;
+                    __atomic_add_fetch(&t->refcount, 1, __ATOMIC_ACQ_REL);
+                    idx++;
+                }
                 t = t->next;
             } while (t != head);
         }
@@ -1415,8 +1501,12 @@ void sched_foreach(void (*fn)(struct thread *, void *), void *arg)
     }
     spin_unlock_irq(&s_sched_lock, flags);
 
+    /* Callbacks run with a held ref each: the struct (and its mmu/
+       stack) stays alive even if the thread exits mid-scan. */
     for (uint32_t i = 0; i < idx; i++)
         fn(list[i], arg);
+    for (uint32_t i = 0; i < idx; i++)
+        sched_thread_put(list[i]);
     kfree(list);
 }
 
@@ -1806,6 +1896,7 @@ static struct thread *make_idle_thread(struct cpu *cpu)
     if (!t)
         return 0;
     memset(t, 0, sizeof(*t));
+    t->refcount = 1;   /* initial lifetime ref */
     thread_init_fpu(t);
 
     uint64_t stack_frames = (THREAD_STACK_SIZE + PAGE_SIZE - 1) / PAGE_SIZE;
@@ -1857,6 +1948,7 @@ void sched_init(void)
     current->user_rsp = 0;
     current->ustack_base = 0;
     current->ustack_top = 0;
+    current->refcount = 1;
     current->pid = sched_new_pid();
     current->parent_pid = 0;
     current->exit_status = 0;

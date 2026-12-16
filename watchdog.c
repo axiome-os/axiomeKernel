@@ -276,13 +276,12 @@ static void oom_scan(void)
            scan.best_name, scan.best.pid,
            (unsigned long)(scan.best.rss_frames * 4),
            (unsigned long)free_frames, (unsigned long)total);
-    /* Re-resolve by pid instead of trusting the snapshot pointer:
-       the scan's best_t may have exited and been reaped (struct
-       reallocated) since sched_foreach dropped the lock. */
-    struct thread *victim = sched_find_by_pid(scan.best.pid);
-    int r = (victim && sched_thread_registered(victim, scan.best.pid))
-                ? sched_kill_thread(victim, SIGKILL)
-                : -1;
+    /* Re-resolve by pid with a held ref instead of trusting the
+       snapshot pointer. */
+    struct thread *victim = sched_find_by_pid_held(scan.best.pid);
+    int r = victim ? sched_kill_thread(victim, SIGKILL) : -1;
+    if (victim)
+        sched_thread_put(victim);
     if (r == 0) {
         s_oom_kills++;
         pmm_oom_clear();
@@ -418,8 +417,15 @@ static void watchdog_main(void *arg)
             memset(&hit, 0, sizeof(hit));
             sched_foreach(hung_scan_cb, &hit);
             if (hit.t) {
-                lockdebug_check_mutex_cycle(hit.t);
-                hung_report(&hit, clock_mono_ns());
+                /* Re-acquire a held ref for the report (foreach's
+                   refs were dropped): identity must still match. */
+                struct thread *held = sched_find_by_pid_held(hit.pid);
+                if (held && held == hit.t) {
+                    lockdebug_check_mutex_cycle(held);
+                    hung_report(&hit, clock_mono_ns());
+                }
+                if (held)
+                    sched_thread_put(held);
             }
             lockdebug_check(clock_mono_ns());
             oom_scan();

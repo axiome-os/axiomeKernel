@@ -2115,9 +2115,8 @@ static void kill_fn(struct thread *t, void *arg)
         return;
     if (sched_is_protected(t))
         return;
-    if (!sched_thread_registered(t, t->pid))
-        return;
-    /* Route through sched_kill_thread so blocked victims are woken
+    /* Foreach holds a ref on t for the callback duration. Route
+       through sched_kill_thread so blocked victims are woken
        (and remote CPUs IPI'd): a bare sig_pending store left a
        thread blocked in read/pipe/pty waiting forever. */
     sched_kill_thread(t, ka->sig);
@@ -2135,20 +2134,26 @@ static uint64_t sys_kill(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uin
     {
         if (pid > 0)
         {
-            struct thread *t = sched_find_by_pid(pid);
+            /* Held ref: the thread struct/mm stay alive until put,
+               even if it exits and is reaped concurrently. */
+            struct thread *t = sched_find_by_pid_held(pid);
             if (!t)
                 return (uint64_t)(-ESRCH);
             int pr = sched_protected_kill(t, self);
+            uint64_t rc;
             if (pr != 0)
-                return (uint64_t)pr;
-            if (t->uid != self->euid &&
-                self->role != ROLE_SYSTEM &&
-                !(self->caps_prm & (CAP_KILL_ANY | CAP_SIGNAL_OTHER)))
-                return (uint64_t)(-EPERM);
-            if (!sched_thread_registered(t, pid))
-                return (uint64_t)(-ESRCH);
-            sched_kill_thread(t, sig); /* pending + wake + IPI */
-            return 0;
+                rc = (uint64_t)pr;
+            else if (t->uid != self->euid &&
+                     self->role != ROLE_SYSTEM &&
+                     !(self->caps_prm & (CAP_KILL_ANY | CAP_SIGNAL_OTHER)))
+                rc = (uint64_t)(-EPERM);
+            else
+            {
+                sched_kill_thread(t, sig); /* pending + wake + IPI */
+                rc = 0;
+            }
+            sched_thread_put(t);
+            return rc;
         }
         if (pid == 0)
         {

@@ -70,18 +70,25 @@ void tty_input_char(int c)
         /* Prefer the shell's foreground child (set around waitpid);
            fall back to the blocked tty reader (shell at prompt). */
         struct thread *r = 0;
+        int held = 0;
         if (tty_fg_pid > 0)
-            r = sched_find_by_pid(tty_fg_pid);
-        if (!r)
-            r = tty_wait_read;
-        if (r && r != (struct thread *)0)
         {
-            r->sig_pending |= (1ULL << SIGINT);
-            sched_wake(r);
+            r = sched_find_by_pid_held(tty_fg_pid);
+            held = r != 0;
         }
+        if (!r && tty_wait_read)
+        {
+            r = tty_wait_read;
+            sched_thread_get(r);
+            held = 1;
+        }
+        if (r && r != (struct thread *)0)
+            sched_kill_thread(r, SIGINT);   /* pending + wake + IPI */
         if (r == tty_wait_read)
             tty_wait_read = 0;
         spin_unlock_irq(&tty_lock, flags);
+        if (held)
+            sched_thread_put(r);
         return;
     }
 

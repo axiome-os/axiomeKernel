@@ -29,6 +29,7 @@ struct thread {
     uint64_t ustack_top;    /* one-past-highest user stack address */
     int pid;
     int parent_pid;
+    volatile int refcount;      /* lifetime refs (find/foreach holders) */
     int exit_status;
     int state;
     int priority;
@@ -187,6 +188,13 @@ void sched_reap_zombie(struct thread *z);
 void sched_free_zombie(struct thread *z);
 struct thread *sched_find_by_pid(int pid);
 int sched_thread_registered(struct thread *t, int pid);
+/* Lifetime refs: find_by_pid_held/foreach snapshots hold a ref; the
+   struct (and its stack/mm) is freed only when the last ref drops
+   after zombie teardown. Put may defer the free if called by the
+   thread itself. */
+void sched_thread_get(struct thread *t);
+void sched_thread_put(struct thread *t);
+struct thread *sched_find_by_pid_held(int pid);
 
 /* Snapshot of thread fields for lock-free consumers (procfs): copied
    under s_sched_lock so readers never deref a thread that exits and
