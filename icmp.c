@@ -11,6 +11,7 @@
 static volatile uint16_t g_ping_id;
 static volatile uint16_t g_ping_seq;
 static volatile int g_ping_hit;
+static volatile ip4_addr_t g_ping_dst;   /* expected reply source */
 
 /* Serialises concurrent echo transactions: the id/seq/hit triple is global
    state, so two overlapping pings would otherwise accept/clobber each
@@ -28,10 +29,20 @@ void icmp_rx(struct netdev *dev, ip4_addr_t src, ip4_addr_t dst, struct mbuf *m)
 
     struct icmp_hdr *icmph = (struct icmp_hdr *)(m->data + m->data_off);
 
+    /* Verify the ICMP checksum before trusting type/id/seq (valid
+       packets fold to a zero ones-complement sum). */
+    if (inet_csum(icmph, (uint16_t)m->len) != 0)
+    {
+        mbuf_free(m);
+        return;
+    }
+
     if (icmph->type == ICMP_ECHO_REPLY && g_ping_hit == 0)
     {
-        /* Check whether this is the reply to our outstanding echo. */
-        if (m->len >= sizeof(struct icmp_echo))
+        /* Reply to our outstanding echo: id/seq match AND source is
+           the address we pinged (previously any host's reply with the
+           predictable clock-derived id satisfied the ping). */
+        if (m->len >= sizeof(struct icmp_echo) && src == g_ping_dst)
         {
             struct icmp_echo *e = (struct icmp_echo *)icmph;
             if (be16toh(e->id) == (uint16_t)g_ping_id &&
@@ -42,6 +53,16 @@ void icmp_rx(struct netdev *dev, ip4_addr_t src, ip4_addr_t dst, struct mbuf *m)
 
     if (icmph->type == ICMP_ECHO_REQUEST)
     {
+        /* Rate-limit echo replies: a flood previously triggered a
+           clone+ARP+TX per packet synchronously in RX context. */
+        static uint64_t last_echo_ns;
+        uint64_t now = clock_mono_ns();
+        if (now - last_echo_ns < 1000000ULL)   /* < 1 ms since last */
+        {
+            mbuf_free(m);
+            return;
+        }
+        last_echo_ns = now;
         printk("ICMP: echo request from %d.%d.%d.%d\n",
                ip4_octet(src, 0), ip4_octet(src, 1),
                ip4_octet(src, 2), ip4_octet(src, 3));
@@ -93,6 +114,7 @@ int icmp_echo(ip4_addr_t dst, uint32_t timeout_ms, uint32_t *rtt_us)
 
     g_ping_id = id;
     g_ping_seq = seq;
+    g_ping_dst = dst;
     g_ping_hit = 0;
     uint64_t sent_ns = clock_mono_ns();
 

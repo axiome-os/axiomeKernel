@@ -5,6 +5,7 @@
 #include "clock.h"
 #include "string.h"
 #include "printk.h"
+#include "random.h"
 
 #define DNS_PORT 53
 #define DNS_TYPE_A 1
@@ -129,7 +130,13 @@ int dns_resolve(struct netdev *dev, const char *name, ip4_addr_t *ip_out)
     if (nlen == 0 || nlen > 255) return -1;
 
     uint8_t q[512];
-    uint16_t id = ++g_dns_id;
+    /* Randomized per-query ID (was a sequential counter starting at
+       0, shared unlocked across threads: off-path spoofing needed
+       only the next counter value). */
+    uint16_t id;
+    if (random_fill(&id, sizeof(id)) != 0)
+        id = (uint16_t)(__atomic_add_fetch(&g_dns_id, 1, __ATOMIC_RELAXED) ^
+                        (uint16_t)(clock_mono_ns() >> 16));
 
     struct dns_hdr *h = (struct dns_hdr *)q;
     memset(h, 0, sizeof(*h));
@@ -167,6 +174,11 @@ int dns_resolve(struct netdev *dev, const char *name, ip4_addr_t *ip_out)
 
             const struct dns_hdr *rh = (const struct dns_hdr *)resp;
             uint16_t flags = be16toh(rh->flags);
+            /* Verify source is the server we queried (from/from_port
+               were captured then ignored: any LAN host could spoof a
+               QR response with the guessed id). */
+            if (from != server || from_port != DNS_PORT)
+                continue;
             if (be16toh(rh->id) != id || !(flags & DNS_FLAG_QR))
                 continue;                     /* not our response */
             if ((flags & 0x000F) != 0)        /* non-zero rcode */

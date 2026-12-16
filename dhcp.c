@@ -6,6 +6,7 @@
 #include "clock.h"
 #include "string.h"
 #include "printk.h"
+#include "random.h"
 
 #define DHCP_PORT_SERVER 67
 #define DHCP_PORT_CLIENT 68
@@ -56,6 +57,9 @@ static int sock_dhcp = -1;   /* UDP socket bound to port 68 */
 static uint32_t dhcp_make_xid(struct netdev *dev)
 {
     uint32_t x = (uint32_t)clock_mono_ns() ^ 0x9E3779B9;
+    uint32_t rnd = 0;
+    if (random_fill(&rnd, sizeof(rnd)) == 0)
+        x ^= rnd;
     for (int i = 0; i < 6; i++)
         x ^= ((uint32_t)dev->mac[i]) << (i * 4);
     return x;
@@ -126,7 +130,8 @@ static int dhcp_send(uint8_t type, ip4_addr_t req_ip, ip4_addr_t server_id)
    output pointers (all optional). */
 static int dhcp_parse_reply(const uint8_t *pkt, size_t len, ip4_addr_t *yiaddr,
                             uint32_t *lease, ip4_addr_t *netmask,
-                            ip4_addr_t *router, ip4_addr_t *dns)
+                            ip4_addr_t *router, ip4_addr_t *dns,
+                            ip4_addr_t *server_id)
 {
     if (len < BOOTP_HDR_LEN) return -1;
     const struct bootp *bp = (const struct bootp *)pkt;
@@ -164,6 +169,11 @@ static int dhcp_parse_reply(const uint8_t *pkt, size_t len, ip4_addr_t *yiaddr,
         case OPT_DNS:
             if (l >= 4 && dns) memcpy(dns, v, 4);
             break;
+        case OPT_SERVER_ID:
+            /* Option 54 was never parsed: REQUEST went out without the
+               server identifier, which strict servers NAK. */
+            if (l == 4 && server_id) memcpy(server_id, v, 4);
+            break;
         default:
             break;
         }
@@ -191,10 +201,31 @@ static int dhcp_wait_reply(ip4_addr_t *yiaddr, ip4_addr_t *server_id,
             int n = udp_recvfrom(sock_dhcp, buf, sizeof(buf), &from, &from_port);
             if (n < BOOTP_HDR_LEN) continue;
 
+            if (from_port != DHCP_PORT_SERVER)
+                continue;                 /* not a server reply */
             ip4_addr_t y = 0, sid = 0, nm = 0, rt = 0, dn = 0;
             uint32_t ls = 0;
-            int t = dhcp_parse_reply(buf, (size_t)n, &y, &ls, &nm, &rt, &dn);
+            int t = dhcp_parse_reply(buf, (size_t)n, &y, &ls, &nm, &rt, &dn, &sid);
             if (t < 0) continue;          /* wrong server / xid */
+            if (sid == 0) sid = from;     /* fall back to source addr */
+            /* Sanity-check the offered configuration before accepting:
+               a rogue/buggy server could hand us a broadcast/multicast
+               yiaddr, a non-contiguous or zero mask, or an off-subnet
+               gateway, all of which were installed verbatim. */
+            {
+                uint32_t host_y = be32toh(y);
+                uint32_t host_nm = be32toh(nm);
+                uint32_t inv = ~host_nm;
+                int usable = (host_y != 0 && (host_y >> 24) != 0 &&
+                              (host_y >> 24) < 224 && host_nm != 0 &&
+                              (inv & (inv + 1)) == 0);
+                if (!usable)
+                    continue;
+                if (rt && ((be32toh(rt) & host_nm) != (host_y & host_nm)))
+                    rt = 0;               /* off-subnet gateway: ignore */
+                if (dn && ((be32toh(dn) >> 24) == 0 || (be32toh(dn) >> 24) >= 224))
+                    dn = 0;
+            }
 
             if (t == DHCP_MSG_ACK || t == DHCP_MSG_OFFER)
             {
