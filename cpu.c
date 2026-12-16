@@ -53,11 +53,14 @@ static uint64_t cpu_tsc_hz_probe(void)
     uint32_t eax, ebx, ecx, edx;
     uint32_t max = cpu_max_leaf();
 
-    if (max >= 0x16)
+    if (max >= 0x15)
     {
         cpu_cpuid(0x15, 0, &eax, &ebx, &ecx, &edx);
-        if (ebx && ecx && edx)
-            return (uint64_t)ebx * edx / ecx;
+        if (eax && ebx && ecx)
+            return (uint64_t)ecx * eax / ebx;
+    }
+    if (max >= 0x16)
+    {
         cpu_cpuid(0x16, 0, &eax, &ebx, &ecx, &edx);
         if (eax)
             return (uint64_t)eax * 1000000ULL;
