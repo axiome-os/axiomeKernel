@@ -1,13 +1,17 @@
 #include "random.h"
+#include "spinlock.h"
 
 /* ChaCha20 CSPRNG (RFC 8439, 256-bit key, 64-bit block counter).
    Seeded once from TSC-derived entropy; the same RNG backs
-   SYS_GETRANDOM and the /dev/urandom device node. */
+   SYS_GETRANDOM and the /dev/urandom device node. All state access
+   is serialized: unlocked, two CPUs could read the same g_block_pos
+   and receive identical keystream bytes. */
 
 static uint32_t g_state[16];
 static uint8_t g_block[64];
 static size_t g_block_pos;
 static int g_seeded;
+static spinlock_t g_rng_lock = SPINLOCK_INIT;
 
 static uint64_t splitmix64(uint64_t *x)
 {
@@ -22,7 +26,16 @@ static uint64_t entropy_value(void)
     uint32_t lo, hi;
     __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
     uint64_t tsc = ((uint64_t)hi << 32) | lo;
-    return tsc ^ (g_block_pos * 0x9E3779B97F4A7C15ULL);
+    /* Second TSC read after a busy delay: the delta carries PIT/APIC
+       scheduling jitter beyond a bare boot-time TSC sample. */
+    for (volatile int i = 0; i < 1000; i++)
+        ;
+    uint32_t lo2, hi2;
+    __asm__ volatile("rdtsc" : "=a"(lo2), "=d"(hi2));
+    uint64_t tsc2 = ((uint64_t)hi2 << 32) | lo2;
+    return tsc ^ (tsc2 << 17) ^
+           (g_block_pos * 0x9E3779B97F4A7C15ULL) ^
+           (uint64_t)(uintptr_t)&tsc;
 }
 
 static uint32_t load_le32(const uint8_t *p)
@@ -99,8 +112,10 @@ static void rng_seed(void)
 
 void random_seed(void)
 {
+    unsigned long flags = spin_lock_irq(&g_rng_lock);
     if (!g_seeded)
         rng_seed();
+    spin_unlock_irq(&g_rng_lock, flags);
 }
 
 /* Fill buf[0..len) from the CSPRNG. */
@@ -127,10 +142,15 @@ static void rng_fill(void *buf, size_t len)
 
 int random_fill(void *buf, size_t len)
 {
+    unsigned long flags = spin_lock_irq(&g_rng_lock);
     if (!g_seeded)
         rng_seed();
     if (!g_seeded)
+    {
+        spin_unlock_irq(&g_rng_lock, flags);
         return -11;                          /* EAGAIN */
+    }
     rng_fill(buf, len);
+    spin_unlock_irq(&g_rng_lock, flags);
     return 0;
 }
