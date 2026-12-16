@@ -51,15 +51,28 @@ static int f_stricmp(const char *a, const char *b)
     return (int)(unsigned char)*a - (int)(unsigned char)*b;
 }
 
-/* Read `count` sectors at partition-relative LBA. */
-static int fat_read_sectors(struct fat32_state *st, uint32_t lba, uint32_t count, void *buf)
+/* Read `count` sectors at partition-relative LBA. Bounds-checked
+   against the volume size: LBAs are computed in u64 from on-disk
+   cluster numbers and cast to u32 at call sites used to wrap sectors
+   onto the BPB/FAT. Reject anything outside the partition. */
+static int fat_read_sectors(struct fat32_state *st, uint64_t lba, uint32_t count, void *buf)
 {
+    if (st->total_sectors &&
+        (lba > st->total_sectors || count > st->total_sectors - lba))
+        return -1;
     return blk_read(st->bd, (uint64_t)st->part_start + lba, count, buf);
+}
+
+static int fat_cluster_ok(struct fat32_state *st, uint32_t clus)
+{
+    return clus >= 2 && clus < st->data_clusters + 2;
 }
 
 /* Get the FAT entry for a cluster (next cluster or end marker). */
 static uint32_t fat_next(struct fat32_state *st, uint32_t cluster)
 {
+    if (!fat_cluster_ok(st, cluster))
+        return 0x0FFFFFFF;
     uint64_t fat_offset = (uint64_t)cluster * 4;
     uint32_t fat_sec = st->fat_lba + (uint32_t)(fat_offset / st->byts_per_sec);
     uint32_t off = (uint32_t)(fat_offset % st->byts_per_sec);
@@ -141,13 +154,14 @@ static int fat_find_in_dir(struct fat32_state *st, uint32_t dir_first,
     char lfn[256];
     int lfn_len = 0;
     uint32_t slot = 0;
+    uint32_t hops = 0;
 
-    while (clus >= 2 && clus < 0x0FFFFFF8)
+    while (fat_cluster_ok(st, clus) && hops++ <= st->data_clusters)
     {
         uint64_t lba = (uint64_t)st->data_start + (uint64_t)(clus - 2) * st->sec_per_clus;
         for (uint32_t s = 0; s < st->sec_per_clus; s++)
         {
-            if (fat_read_sectors(st, (uint32_t)(lba + s), 1, sec) != 0)
+            if (fat_read_sectors(st, (lba + s), 1, sec) != 0)
                 return -1;
             for (int e = 0; e < 16; e++, slot++)
             {
@@ -202,16 +216,18 @@ static size_t fat_read_chain(struct fat32_state *st, struct vnode *n,
         clus = st->rd_cluster;
         idx = st->rd_index;
     }
+    if (skip > st->data_clusters)
+        return 0;
     for (; idx < skip; idx++)
     {
         clus = fat_next(st, clus);
-        if (clus < 2 || clus >= 0x0FFFFFF8) return 0;
+        if (!fat_cluster_ok(st, clus)) return 0;
     }
     size_t done = 0;
     size_t in_off = off % clus_bytes;
     uint8_t *p = (uint8_t *)buf;
 
-    while (done < len && clus >= 2 && clus < 0x0FFFFFF8)
+    while (done < len && fat_cluster_ok(st, clus))
     {
         st->rd_node = n;
         st->rd_index = idx;
@@ -224,7 +240,7 @@ static size_t fat_read_chain(struct fat32_state *st, struct vnode *n,
         {
             /* Whole-cluster fast path: read straight into the caller
                buffer, no bounce allocation. */
-            if (fat_read_sectors(st, (uint32_t)lba, st->sec_per_clus,
+            if (fat_read_sectors(st, lba, st->sec_per_clus,
                                  p + done) != 0)
                 return done;
         }
@@ -232,7 +248,7 @@ static size_t fat_read_chain(struct fat32_state *st, struct vnode *n,
         {
             uint8_t *tmp = kmalloc(clus_bytes);
             if (!tmp) return done;
-            if (fat_read_sectors(st, (uint32_t)lba, st->sec_per_clus, tmp) != 0)
+            if (fat_read_sectors(st, lba, st->sec_per_clus, tmp) != 0)
             {
                 kfree(tmp);
                 return done;
@@ -342,13 +358,14 @@ static int fat32_list(struct vfs_super *sb, struct vnode *dir,
     uint8_t sec[512];
     char lfn[256];
     int lfn_len = 0;
+    uint32_t hops = 0;
 
-    while (clus >= 2 && clus < 0x0FFFFFF8)
+    while (fat_cluster_ok(st, clus) && hops++ <= st->data_clusters)
     {
         uint64_t lba = (uint64_t)st->data_start + (uint64_t)(clus - 2) * st->sec_per_clus;
         for (uint32_t s = 0; s < st->sec_per_clus; s++)
         {
-            if (fat_read_sectors(st, (uint32_t)(lba + s), 1, sec) != 0)
+            if (fat_read_sectors(st, (lba + s), 1, sec) != 0)
                 return count;
             for (int e = 0; e < 16; e++)
             {
@@ -381,8 +398,11 @@ static int fat32_list(struct vfs_super *sb, struct vnode *dir,
 }
 
 /* ---- write support ---- */
-static int fat_write_sectors(struct fat32_state *st, uint32_t lba, uint32_t count, const void *buf)
+static int fat_write_sectors(struct fat32_state *st, uint64_t lba, uint32_t count, const void *buf)
 {
+    if (st->total_sectors &&
+        (lba > st->total_sectors || count > st->total_sectors - lba))
+        return -1;
     return blk_write(st->bd, (uint64_t)st->part_start + lba, count, buf);
 }
 
@@ -433,7 +453,7 @@ static uint32_t fat_alloc_cluster(struct fat32_state *st)
             memset(zero, 0, sizeof(zero));
             uint64_t lba = (uint64_t)st->data_start + (uint64_t)(cluster - 2) * st->sec_per_clus;
             for (uint32_t k = 0; k < st->sec_per_clus; k++)
-                if (fat_write_sectors(st, (uint32_t)(lba + k), 1, zero) != 0)
+                if (fat_write_sectors(st, (lba + k), 1, zero) != 0)
                     return 0;
             return cluster;
         }
@@ -446,6 +466,8 @@ static uint32_t fat_alloc_cluster(struct fat32_state *st)
 static uint32_t fat_chain_at(struct fat32_state *st, struct fat_inode *ino,
                              uint64_t idx, int extend)
 {
+    if (idx > st->data_clusters)
+        return 0;
     uint32_t clus = ino->first_cluster;
     if (clus < 2)
     {
@@ -493,7 +515,7 @@ static int fat_update_dirent(struct fat32_state *st, struct fat_inode *ino, uint
         uint64_t lba = (uint64_t)st->data_start + (uint64_t)(clus - 2) * st->sec_per_clus;
         for (uint32_t s = 0; s < st->sec_per_clus; s++)
         {
-            if (fat_read_sectors(st, (uint32_t)(lba + s), 1, sec) != 0)
+            if (fat_read_sectors(st, (lba + s), 1, sec) != 0)
                 return -1;
             for (int e = 0; e < 16; e++, slot++)
             {
@@ -508,7 +530,7 @@ static int fat_update_dirent(struct fat32_state *st, struct fat_inode *ino, uint
                 de[27] = (uint8_t)((ino->first_cluster >> 8) & 0xFF);
                 de[20] = (uint8_t)((ino->first_cluster >> 16) & 0xFF);
                 de[21] = (uint8_t)((ino->first_cluster >> 24) & 0xFF);
-                return fat_write_sectors(st, (uint32_t)(lba + s), 1, sec);
+                return fat_write_sectors(st, (lba + s), 1, sec);
             }
         }
         clus = fat_next(st, clus);
@@ -537,19 +559,19 @@ static size_t fat_write_at(struct fat32_state *st, struct fat_inode *ino,
             chunk = len - done;
         if (src && sec_off == 0 && chunk == st->byts_per_sec)
         {
-            if (fat_write_sectors(st, (uint32_t)lba, 1, src + done) != 0)
+            if (fat_write_sectors(st, lba, 1, src + done) != 0)
                 break;
         }
         else
         {
             uint8_t sec[512];
-            if (fat_read_sectors(st, (uint32_t)lba, 1, sec) != 0)
+            if (fat_read_sectors(st, lba, 1, sec) != 0)
                 break;
             if (src)
                 __builtin_memcpy(sec + sec_off, src + done, chunk);
             else
                 memset(sec + sec_off, 0, chunk);
-            if (fat_write_sectors(st, (uint32_t)lba, 1, sec) != 0)
+            if (fat_write_sectors(st, lba, 1, sec) != 0)
                 break;
         }
         done += chunk;
@@ -693,7 +715,7 @@ static int fat32_create(struct vfs_super *sb, const char *relpath, int type)
         uint64_t base = (uint64_t)st->data_start + (uint64_t)(clus - 2) * st->sec_per_clus;
         for (uint32_t s = 0; s < st->sec_per_clus; s++)
         {
-            if (fat_read_sectors(st, (uint32_t)(base + s), 1, sec) != 0)
+            if (fat_read_sectors(st, (base + s), 1, sec) != 0)
                 return -1;
             for (int e = 0; e < 16; e++)
             {
@@ -716,13 +738,13 @@ static int fat32_create(struct vfs_super *sb, const char *relpath, int type)
                     if (!have_del && !has_next)
                         return -1;
                     uint8_t wsec[512];
-                    if (fat_read_sectors(st, (uint32_t)use_lba, 1, wsec) != 0)
+                    if (fat_read_sectors(st, use_lba, 1, wsec) != 0)
                         return -1;
                     uint8_t *wde = wsec + use_slot * 32;
                     memset(wde, 0, 32);
                     __builtin_memcpy(wde, rawname, 11);
                     wde[11] = 0x20;   /* archive */
-                    if (fat_write_sectors(st, (uint32_t)use_lba, 1, wsec) != 0)
+                    if (fat_write_sectors(st, use_lba, 1, wsec) != 0)
                         return -1;
                     if (!have_del)
                     {
@@ -730,7 +752,7 @@ static int fat32_create(struct vfs_super *sb, const char *relpath, int type)
                         if (use_slot < 15)
                         {
                             memset(wsec + (use_slot + 1) * 32, 0, 32);
-                            if (fat_write_sectors(st, (uint32_t)use_lba, 1, wsec) != 0)
+                            if (fat_write_sectors(st, use_lba, 1, wsec) != 0)
                                 return -1;
                         }
                         else
@@ -742,10 +764,10 @@ static int fat32_create(struct vfs_super *sb, const char *relpath, int type)
                                 nlba = (uint64_t)st->data_start +
                                        (uint64_t)(fat_next(st, clus) - 2) * st->sec_per_clus;
                             uint8_t nsec[512];
-                            if (fat_read_sectors(st, (uint32_t)nlba, 1, nsec) != 0)
+                            if (fat_read_sectors(st, nlba, 1, nsec) != 0)
                                 return -1;
                             memset(nsec, 0, 32);
-                            if (fat_write_sectors(st, (uint32_t)nlba, 1, nsec) != 0)
+                            if (fat_write_sectors(st, nlba, 1, nsec) != 0)
                                 return -1;
                         }
                     }
@@ -777,8 +799,10 @@ static struct vfs_fops g_fat32_ops = {
     .inode_free = fat32_inode_free,
 };
 
-/* Parse a FAT32 BPB; returns 0 on success. */
-static int fat32_parse_bpb(struct fat32_state *st, const uint8_t *bpb)
+/* Parse a FAT32 BPB; returns 0 on success. avail_sectors is the
+   partition size in sectors (0 = unknown: skip the fit check). */
+static int fat32_parse_bpb(struct fat32_state *st, const uint8_t *bpb,
+                           uint64_t avail_sectors)
 {
     st->byts_per_sec = (uint32_t)bpb[11] | ((uint32_t)bpb[12] << 8);
     st->sec_per_clus = bpb[13];
@@ -792,10 +816,15 @@ static int fat32_parse_bpb(struct fat32_state *st, const uint8_t *bpb)
                         ((uint32_t)bpb[34] << 16) | ((uint32_t)bpb[35] << 24);
     if (st->total_sectors == 0)
         st->total_sectors = (uint32_t)((uint32_t)bpb[19] | ((uint32_t)bpb[20] << 8));
-    st->fat_lba = st->rsvd_sec_cnt;
-    st->data_start = st->rsvd_sec_cnt + st->num_fats * st->fatsz32;
-    st->data_clusters = (st->total_sectors > st->data_start && st->sec_per_clus)
-                        ? (st->total_sectors - st->data_start) / st->sec_per_clus : 0;
+    /* Validate in u64 before narrowing: data_start used to wrap u32
+       (rsvd + num_fats*fatsz32), num_fats==0 made fat_set_entry a
+       silent no-op success, and nothing tied the claimed volume
+       size to the actual partition. */
+    uint64_t data_start64 = (uint64_t)st->rsvd_sec_cnt +
+                            (uint64_t)st->num_fats * st->fatsz32;
+    uint64_t clusters = 0;
+    if (st->total_sectors > data_start64 && st->sec_per_clus)
+        clusters = (st->total_sectors - data_start64) / st->sec_per_clus;
 
     /* FAT32 sanity checks: no 16-bit FAT, root dir entries == 0. */
     uint16_t fatsz16 = (uint16_t)((uint32_t)bpb[22] | ((uint32_t)bpb[23] << 8));
@@ -804,8 +833,24 @@ static int fat32_parse_bpb(struct fat32_state *st, const uint8_t *bpb)
         return -1;
     if (st->byts_per_sec != 512 || st->sec_per_clus == 0 || st->fatsz32 == 0)
         return -1;   /* sector plumbing below assumes 512-byte sectors */
-    if (st->root_clus < 2)
+    if ((st->sec_per_clus & (st->sec_per_clus - 1)) != 0)
+        return -1;   /* sectors/cluster must be a power of two */
+    if (st->num_fats == 0 || st->rsvd_sec_cnt == 0)
         return -1;
+    if (st->total_sectors == 0 || data_start64 >= st->total_sectors)
+        return -1;
+    if (avail_sectors && (uint64_t)st->total_sectors > avail_sectors)
+        return -1;
+    if (clusters == 0 || clusters > 0x0FFFFFF5ULL)
+        return -1;
+    if ((uint64_t)st->fatsz32 * st->byts_per_sec < (clusters + 2) * 4)
+        return -1;   /* FAT too small for the claimed cluster count */
+    if (st->root_clus < 2 || (uint64_t)st->root_clus >= clusters + 2)
+        return -1;
+
+    st->fat_lba = st->rsvd_sec_cnt;
+    st->data_start = (uint32_t)data_start64;
+    st->data_clusters = (uint32_t)clusters;
     return 0;
 }
 
@@ -828,7 +873,9 @@ static int fat32_try_mount(struct block_dev *bd, uint32_t part_start, const char
     st->mount_uid = 0;
     st->mount_gid = 0;
     st->mount_umask = 022;
-    if (fat32_parse_bpb(st, bpb) != 0)
+    uint64_t avail = bd->total_sectors > part_start
+                         ? bd->total_sectors - part_start : 0;
+    if (fat32_parse_bpb(st, bpb, avail) != 0)
     {
         kfree(st);
         return 0;
