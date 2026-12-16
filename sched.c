@@ -444,7 +444,7 @@ static void sched_enqueue(struct thread *t)
     struct cpu *cpu = &g_cpus[cpu_id];
 
     t->cpu_id = (int)cpu_id;
-    t->vruntime = s_min_vruntime[cpu_id];
+    t->vruntime = __atomic_load_n(&s_min_vruntime[cpu_id], __ATOMIC_ACQUIRE);
     spin_lock(&cpu->rq.lock);
     rq_insert_locked(cpu, t);
     spin_unlock(&cpu->rq.lock);
@@ -501,8 +501,10 @@ static int sched_migrate_to(struct thread *t, uint32_t to)
         {
             rq_remove_locked(from, t);
             t->cpu_id = (int)to;
-            if (t->vruntime < s_min_vruntime[to])
-                t->vruntime = s_min_vruntime[to];
+            uint64_t min_vruntime = __atomic_load_n(&s_min_vruntime[to],
+                                                     __ATOMIC_ACQUIRE);
+            if (t->vruntime < min_vruntime)
+                t->vruntime = min_vruntime;
             rq_insert_locked(&g_cpus[to], t);
             g_cpus[to].migrations++;
         }
@@ -609,8 +611,10 @@ static struct thread *sched_steal_move(struct cpu *cpu, int mark_running,
     {
         rq_remove_locked(victim, cand);
         cand->cpu_id = (int)cpu->id;
-        if (cand->vruntime < s_min_vruntime[cpu->id])
-            cand->vruntime = s_min_vruntime[cpu->id];
+        uint64_t min_vruntime = __atomic_load_n(&s_min_vruntime[cpu->id],
+                                                 __ATOMIC_ACQUIRE);
+        if (cand->vruntime < min_vruntime)
+            cand->vruntime = min_vruntime;
         rq_insert_locked(cpu, cand);
         cpu->migrations++;
         __atomic_fetch_add(&s_steal_moved, 1, __ATOMIC_RELAXED);
@@ -731,7 +735,8 @@ static void sched_switch_tail(struct cpu *cpu, struct thread *old,
     if (next != cpu->idle)
     {
         next->quantum = THREAD_QUANTUM;
-        s_min_vruntime[cpu->id] = next->vruntime;
+        __atomic_store_n(&s_min_vruntime[cpu->id], next->vruntime,
+                         __ATOMIC_RELEASE);
     }
     cpu->context_switches++;
     vmm_switch(next->mmu);
@@ -1741,8 +1746,10 @@ void sched_wake(struct thread *t)
     {
         blocked_clear(t);
         t->state = THREAD_READY;
-        if (t->vruntime < s_min_vruntime[cpu->id])
-            t->vruntime = s_min_vruntime[cpu->id];
+        uint64_t min_vruntime = __atomic_load_n(&s_min_vruntime[cpu->id],
+                                                 __ATOMIC_ACQUIRE);
+        if (t->vruntime < min_vruntime)
+            t->vruntime = min_vruntime;
         spin_unlock_irq(&cpu->rq.lock, flags);
         sched_notify_cpu(cpu);
         return;
@@ -1776,8 +1783,10 @@ void sched_wake(struct thread *t)
         t->state = THREAD_READY;
         /* Sleeper placement: never re-enter below the CPU's current
            min_vruntime, or a long sleeper would monopolize on wake. */
-        if (t->vruntime < s_min_vruntime[cpu->id])
-            t->vruntime = s_min_vruntime[cpu->id];
+        uint64_t min_vruntime = __atomic_load_n(&s_min_vruntime[cpu->id],
+                                                 __ATOMIC_ACQUIRE);
+        if (t->vruntime < min_vruntime)
+            t->vruntime = min_vruntime;
     }
     spin_unlock_irq(&cpu->rq.lock, flags);
 
@@ -2030,7 +2039,7 @@ static struct thread *make_idle_thread(struct cpu *cpu)
     t->quantum = THREAD_QUANTUM;
     t->cpu_id = (int)cpu->id;
     t->affinity = 1ULL << cpu->id;
-    t->vruntime = s_min_vruntime[cpu->id];
+    t->vruntime = __atomic_load_n(&s_min_vruntime[cpu->id], __ATOMIC_ACQUIRE);
     t->func = idle_func;
     t->arg = 0;
     t->stack_base = stack;
