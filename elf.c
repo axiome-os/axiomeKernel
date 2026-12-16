@@ -104,7 +104,7 @@ static int elf_map_image(struct mmu_root *mmu, const uint8_t *data, size_t size,
         return -1;
     }
     if (h->e_phentsize != sizeof(struct elf64_phdr) ||
-        h->e_phoff > size ||
+        h->e_phoff > size || h->e_phnum > 1024 ||
         (uint64_t)h->e_phnum > (size - h->e_phoff) / sizeof(struct elf64_phdr))
     {
         printk("ELF(%s): invalid program headers\n", img->name);
@@ -146,6 +146,33 @@ static int elf_map_image(struct mmu_root *mmu, const uint8_t *data, size_t size,
         {
             printk("ELF(%s): invalid segment\n", img->name);
             return -1;
+        }
+        /* Segments must live in the user window. The loader switches
+           to the new root, whose kernel-half entries are shared with
+           the kernel root: a PT_LOAD at a kernel VA would split
+           shared kernel huge pages or publish USER|WRITE entries in
+           shared kernel tables (global kernel-VA alias). */
+        if (ph[i].p_memsz > 0 &&
+            (ph[i].p_vaddr < USERSPACE_BASE ||
+             ph[i].p_vaddr + ph[i].p_memsz > 0x0000800000000000ULL))
+        {
+            printk("ELF(%s): segment outside user window\n", img->name);
+            return -1;
+        }
+        /* Byte-range overlap between PT_LOADs is malformed (adjacent
+           segments may share a boundary page, handled by the cover
+           pass, but overlapping bytes silently dropped data). */
+        for (uint16_t j = 0; j < i; j++)
+        {
+            if (ph[j].p_type != PT_LOAD || ph[j].p_memsz == 0 ||
+                ph[i].p_memsz == 0)
+                continue;
+            if (ph[i].p_vaddr < ph[j].p_vaddr + ph[j].p_memsz &&
+                ph[j].p_vaddr < ph[i].p_vaddr + ph[i].p_memsz)
+            {
+                printk("ELF(%s): overlapping segments\n", img->name);
+                return -1;
+            }
         }
         uint64_t vlo = ph[i].p_vaddr & ~0xFFFULL;
         uint64_t vhi = (ph[i].p_vaddr + ph[i].p_memsz + 0xFFFULL) & ~0xFFFULL;
