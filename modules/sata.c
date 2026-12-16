@@ -852,28 +852,9 @@ static int sata_probe(struct pci_device *pdev)
                 printk("SATA: self-test read LBA0 FAILED\n");
             }
 
-            /* Write/read-back round-trip on LBA 1 to validate the write path. */
-            memset(p0->buf.virt, 0, 512);
-            for (int i = 0; i < 512; i++)
-                ((uint8_t *)p0->buf.virt)[i] = (uint8_t)(0xA0 + (i & 0x0F));
-            if (sata_cmd(p0, ATA_CMD_WRITE_DMA_EX, 1, 1, 1) == 0 &&
-                sata_cmd(p0, ATA_CMD_READ_DMA_EX, 1, 1, 0) == 0)
-            {
-                int ok = 1;
-                for (int i = 0; i < 512; i++)
-                {
-                    if (((uint8_t *)p0->buf.virt)[i] != (uint8_t)(0xA0 + (i & 0x0F)))
-                    {
-                        ok = 0;
-                        break;
-                    }
-                }
-                printk("SATA: self-test write/read LBA1 %s\n", ok ? "OK" : "MISMATCH");
-            }
-            else
-            {
-                printk("SATA: self-test write/read LBA1 FAILED\n");
-            }
+            /* No write-path self-test here: it used to scribble a
+               pattern on LBA 1 of the first disk at every probe,
+               destroying the GPT header (LBA 1) on GPT volumes. */
         }
     }
 
