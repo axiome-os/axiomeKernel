@@ -218,17 +218,29 @@ void smp_init(void)
             prepared_mask |= (1ULL << i);
     }
 
-    /* Parallel bring-up: INIT all, one settle delay, SIPI all (twice,
-       200 us apart), then collect acknowledgements (already-online APs
-       return instantly; a dead AP costs one 2 s wait total, not per AP
-       in sequence). */
-    printk("SMP: starting %u AP(s) in parallel\n", cpu_online_count());
+    /* Parallel bring-up: INIT assert all, one 10 ms settle (per the
+       Intel MP spec, between INIT assert and deassert), INIT deassert
+       all, then SIPI all (twice, 200 us apart), then collect
+       acknowledgements (already-online APs return instantly; a dead
+       AP costs one 2 s wait total, not per AP in sequence). */
+    uint32_t started = 0;
     for (uint32_t i = 1; i < n; i++)
     {
         if (prepared_mask & (1ULL << i))
-            apic_send_init(g_cpus[i].apic_id);
+            started++;
+    }
+    printk("SMP: starting %u AP(s) in parallel\n", started);
+    for (uint32_t i = 1; i < n; i++)
+    {
+        if (prepared_mask & (1ULL << i))
+            apic_send_init_assert(g_cpus[i].apic_id);
     }
     smp_delay_ms(10);
+    for (uint32_t i = 1; i < n; i++)
+    {
+        if (prepared_mask & (1ULL << i))
+            apic_send_init_deassert(g_cpus[i].apic_id);
+    }
     for (uint32_t i = 1; i < n; i++)
     {
         if (prepared_mask & (1ULL << i))
@@ -264,7 +276,9 @@ void smp_init(void)
         struct cpu *cpu = &g_cpus[i];
         if (!cpu_is_online(i))
             continue;
+        printk("SMP: call-function IPI -> cpu%u\n", i);
         smp_call_function(i, smp_test_call, cpu);
+        printk("SMP: call-function IPI <- cpu%u\n", i);
         if (cpu->stats_ipi_call != 1)
             printk("SMP: WARNING cpu%u call-function self-test ran %lu times\n",
                    i, (unsigned long)cpu->stats_ipi_call);

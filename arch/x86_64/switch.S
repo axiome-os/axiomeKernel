@@ -1,7 +1,7 @@
 .intel_syntax noprefix
 .section .text
 
-/* context_switch(old_rsp*, new_rsp, new_kstack_top)
+/* context_switch(old_rsp*, new_rsp, new_kstack_top, enable_if)
  *
  * The outgoing/incoming kernel stack top and TSS.RSP0 are per-CPU state
  * reached through the GS base (&struct cpu): GS:[0] = self pointer,
@@ -31,7 +31,10 @@ context_switch:
     pop rbp
     pop rbx
 
+    test ecx, ecx
+    jz 1f
     sti
+1:
     ret
 
 .global user_iret_stub

@@ -34,6 +34,9 @@ struct thread {
     int state;
     int priority;
     int quantum;
+    /* IF state to use when this saved context is resumed. IRQ-preempted
+       contexts stay disabled until their interrupt epilogue executes iretq. */
+    int switch_if;
     /* SMP placement (see sched.c): runqueue this thread is linked into,
        affinity mask over logical CPU ids, and fair-scheduling vruntime. */
     int cpu_id;

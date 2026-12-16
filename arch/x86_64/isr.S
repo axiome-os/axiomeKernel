@@ -35,8 +35,13 @@ isr_common:
     push rcx
     push rax
 
-    mov rdi, rsp
+    /* Interrupts can arrive with any stack alignment. Preserve the raw
+       frame pointer, align the C call site, then restore the frame stack. */
+    mov rbx, rsp
+    and rsp, -16
+    mov rdi, rbx
     call isr_handler
+    mov rsp, rbx
 
     pop rax
     pop rcx

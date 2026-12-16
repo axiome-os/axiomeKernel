@@ -3,6 +3,7 @@
 #include "arch_mmu.h"
 #include "pmm.h"
 #include "input.h"
+#include "printk.h"
 #include <stddef.h>
 #include <string.h>
 
@@ -31,6 +32,15 @@ static struct {
     uint32_t dirty_w;
     uint32_t dirty_h;
 } fb;
+
+struct fb_dirty_rect {
+    uint32_t x;
+    uint32_t y;
+    uint32_t w;
+    uint32_t h;
+};
+
+static spinlock_t s_fb_dirty_lock = SPINLOCK_INIT;
 
 static inline uint8_t *fb_ptr(void)
 {
@@ -119,6 +129,7 @@ static void mark_dirty(uint32_t x, uint32_t y, uint32_t w, uint32_t h)
     if (w == 0 || h == 0)
         return;
 
+    unsigned long flags = spin_lock_irq(&s_fb_dirty_lock);
     uint32_t new_end_x = x + w;
     uint32_t new_end_y = y + h;
 
@@ -139,6 +150,7 @@ static void mark_dirty(uint32_t x, uint32_t y, uint32_t w, uint32_t h)
             fb.dirty_h = new_end_y - fb.dirty_y;
     }
     fb.dirty = 1;
+    spin_unlock_irq(&s_fb_dirty_lock, flags);
 }
 
 static void set_pixel(uint32_t x, uint32_t y, uint32_t color)
@@ -277,8 +289,6 @@ static void shift_rows_up(void)
     fill_lines(scroll_h, fb.height, fb.bg_color);
     /* One full-width dirty rect covers the scroll + clear, so fb_flush()
        can never leave the remainder strip stale. */
-    fb.dirty = 0;
-    fb.dirty_w = 0;
     mark_dirty(0, 0, fb.width, fb.height);
 }
 
@@ -291,8 +301,27 @@ uint64_t fb_flush_count(void)
 
 static void fb_flush_body(void)
 {
-    if (!fb.present || !fb.back_buffer || !fb.dirty)
+    if (!fb.present || !fb.back_buffer)
         return;
+
+    struct fb_dirty_rect rect;
+    unsigned long dirty_flags = spin_lock_irq(&s_fb_dirty_lock);
+    if (!fb.dirty)
+    {
+        spin_unlock_irq(&s_fb_dirty_lock, dirty_flags);
+        return;
+    }
+    rect.x = fb.dirty_x;
+    rect.y = fb.dirty_y;
+    rect.w = fb.dirty_w;
+    rect.h = fb.dirty_h;
+    /* Detach this batch before copying. Writers that dirty the buffer while
+       the copy is in progress create a new batch for the next flush. */
+    fb.dirty = 0;
+    fb.dirty_w = 0;
+    fb.dirty_h = 0;
+    spin_unlock_irq(&s_fb_dirty_lock, dirty_flags);
+
     __atomic_fetch_add(&s_fb_flush_count, 1, __ATOMIC_RELAXED);
 
     /* Copy only the dirty rectangle: a full-screen copy per glyph would
@@ -301,17 +330,13 @@ static void fb_flush_body(void)
     uint32_t bpp_bytes = (uint32_t)(fb.bpp / 8);
     if (bpp_bytes == 0)
         bpp_bytes = 4;
-    uint32_t x0 = fb.dirty_x;
-    uint32_t y0 = fb.dirty_y;
-    uint32_t w = fb.dirty_w;
-    uint32_t h = fb.dirty_h;
+    uint32_t x0 = rect.x;
+    uint32_t y0 = rect.y;
+    uint32_t w = rect.w;
+    uint32_t h = rect.h;
 
     if (x0 >= fb.width || y0 >= fb.height)
-    {
-        fb.dirty = 0;
-        fb.dirty_w = 0;
         return;
-    }
     if (x0 + w > fb.width)
         w = fb.width - x0;
     if (y0 + h > fb.height)
@@ -377,8 +402,6 @@ static void fb_flush_body(void)
         virtio_nesting = 0;
     }
 
-    fb.dirty = 0;
-    fb.dirty_w = 0;
 }
 
 /* Serializes the actual copies/submits (trylock: a re-entrant call
@@ -403,26 +426,44 @@ static void fb_flush_locked(void)
 static spinlock_t s_fb_state_lock = SPINLOCK_INIT;
 static struct thread *s_flush_thread;
 static volatile int s_flush_wanted;
+static int s_flush_skip;
+
+void fb_configure_cmdline(const char *cmdline)
+{
+    const char *p = cmdline;
+    while (p && *p)
+    {
+        while (*p == ' ' || *p == '\t')
+            p++;
+        const char *start = p;
+        while (*p && *p != ' ' && *p != '\t')
+            p++;
+        size_t len = (size_t)(p - start);
+        if (len >= 11 && __builtin_strncmp(start, "fbflushskip", 11) == 0 &&
+            (len == 11 ||
+             (len == 13 && start[11] == '=' && start[12] == '1') ||
+             (len == 14 && start[11] == '=' &&
+              __builtin_strncmp(start + 12, "on", 2) == 0)))
+        {
+            s_flush_skip = 1;
+            return;
+        }
+    }
+}
 
 void fb_flush(void)
 {
     struct thread *ft;
-    int signal = 0;
     unsigned long flags = spin_lock_irq(&s_fb_state_lock);
     ft = s_flush_thread;
-    if (ft && ft != sched_current() && !s_flush_wanted)
-    {
+    if (ft && ft != sched_current())
         s_flush_wanted = 1;
-        signal = 1;
-    }
     spin_unlock_irq(&s_fb_state_lock, flags);
     if (!ft || ft == sched_current())
     {
         fb_flush_locked();
         return;
     }
-    if (signal)
-        sched_wake(ft);
 }
 
 static void fb_flush_main(void *arg)
@@ -431,19 +472,13 @@ static void fb_flush_main(void *arg)
     for (;;)
     {
         unsigned long flags = spin_lock_irq(&s_fb_state_lock);
-        if (!s_flush_wanted)
-        {
-            struct thread *self = sched_current();
-            if (self)
-                self->blocked_on = "fbflush";
-            sched_prepare_block();
-            spin_unlock_irq(&s_fb_state_lock, flags);
-            sched_suspend_preblocked();
-            continue;
-        }
+        int wanted = s_flush_wanted;
         s_flush_wanted = 0;
         spin_unlock_irq(&s_fb_state_lock, flags);
-        fb_flush_locked();
+        if (wanted)
+            fb_flush_locked();
+        else
+            sched_sleep_ns(1000000ULL);
     }
 }
 
@@ -466,6 +501,11 @@ void fb_restart_flush_thread_if_dead(void)
 
 void fb_start_flush_thread(void)
 {
+    if (s_flush_skip)
+    {
+        printk("fbflush: worker disabled by fbflushskip\n");
+        return;
+    }
     if (s_flush_thread)
         return;
     struct thread *t = sched_spawn(fb_flush_main, 0, "fbflush");

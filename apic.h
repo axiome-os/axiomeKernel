@@ -22,7 +22,8 @@ int apic_use_x2apic(void);
 /* Inter-processor interrupts (fixed delivery, physical destination). */
 void apic_send_ipi(uint32_t apic_id, uint8_t vector);
 void apic_send_ipi_all_but_self(uint8_t vector);
-void apic_send_init(uint32_t apic_id);
+void apic_send_init_assert(uint32_t apic_id);
+void apic_send_init_deassert(uint32_t apic_id);
 void apic_send_sipi(uint32_t apic_id, uint8_t vector);
 /* LVT error interrupt (vector 0xFE): read ESR twice, then EOI. */
 void apic_error_handler(void);

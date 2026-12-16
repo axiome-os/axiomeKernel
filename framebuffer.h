@@ -11,6 +11,7 @@ extern "C" {
 
 void fb_init(uintptr_t addr, uint32_t width, uint32_t height,
              uint32_t pitch, uint8_t bpp, uint8_t type);
+void fb_configure_cmdline(const char *cmdline);
 void fb_init_buffers(void);
 void fb_putchar(char c);
 void fb_write(const char *s);

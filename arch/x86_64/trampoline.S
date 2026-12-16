@@ -99,7 +99,6 @@ lm64:
     mov rsp, qword ptr [rip + tramp_stack]
     lgdt [rip + tramp_gdtr]
     lidt [rip + tramp_idtr]
-    sti
     mov ax, 0x38                  /* per-CPU TSS selector (GDT index 7) */
     ltr ax
 

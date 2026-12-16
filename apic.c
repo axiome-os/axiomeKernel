@@ -452,12 +452,18 @@ void apic_send_ipi_all_but_self(uint8_t vector)
     apic_wait_delivery();
 }
 
-void apic_send_init(uint32_t apic_id)
+void apic_send_init_assert(uint32_t apic_id)
 {
-    /* INIT assert (delivery 101<<8, level, trigger) then deassert
-       (level bit clear), per SDM 10.6 / OSDev SMP. */
+    /* INIT assert (delivery 101<<8, level, trigger), per SDM 10.6.
+       The caller must wait the required 10 ms after this before
+       deasserting INIT. */
     apic_write(APIC_OFFSET_ESR, 0);
     apic_icr_write(apic_id, 0x0000C500u);
+}
+
+void apic_send_init_deassert(uint32_t apic_id)
+{
+    /* INIT deassert (level bit clear). */
     apic_icr_write(apic_id, 0x00008500u);
 }
 

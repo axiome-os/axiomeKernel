@@ -82,6 +82,7 @@ void kmain(struct axboot_info *info)
     /* Read debug/splash switches from the axboot kernel command line before
        the first printk so debug mode applies to the whole boot. */
     kernel_debug_init(info ? info->cmdline : "");
+    fb_configure_cmdline(info ? info->cmdline : "");
 
     printk("axiomeOS booting...\n");
 

@@ -20,7 +20,8 @@ extern void xhci_mutex_release_all(struct thread *me);
 extern void sock_ref_entry(int entry);
 extern void sock_release_entry(int entry);
 
-void context_switch(uint64_t *old_rsp, uint64_t new_rsp, uint64_t new_kstack_top);
+void context_switch(uint64_t *old_rsp, uint64_t new_rsp,
+                    uint64_t new_kstack_top, int enable_if);
 extern void user_iret_stub(void);
 extern char bootstrap_stack_top;
 
@@ -490,7 +491,13 @@ static int sched_migrate_to(struct thread *t, uint32_t to)
             cpu_preempt_enable();
             continue;
         }
-        if (t->state == THREAD_READY || t->state == THREAD_BLOCKED)
+        /* A thread can be marked BLOCKED by sched_prepare_block() while it
+           is still the source CPU's current thread. Do not migrate it until
+           the context switch has actually removed it from that CPU. A
+           concurrent wake could otherwise make it runnable on the target
+           while it is still executing on the source. */
+        if ((t->state == THREAD_READY || t->state == THREAD_BLOCKED) &&
+            from->current != t)
         {
             rq_remove_locked(from, t);
             t->cpu_id = (int)to;
@@ -716,8 +723,9 @@ void sched_fpu_restore_from(const void *area)
    cpu->current and marked RUNNING under its runqueue lock. Never
    returns to `old`. */
 static void sched_switch_tail(struct cpu *cpu, struct thread *old,
-                              struct thread *next)
+                              struct thread *next, int old_enable_if)
 {
+    old->switch_if = old_enable_if;
     sched_charge(cpu, old);
     next->last_tick = cpu->ticks;
     if (next != cpu->idle)
@@ -738,7 +746,7 @@ static void sched_switch_tail(struct cpu *cpu, struct thread *old,
         cpu->fpu_owner = 0;
     }
     fpu_set_ts(cpu->fpu_owner != next);
-    context_switch(&old->rsp, next->rsp, next->kstack_top);
+    context_switch(&old->rsp, next->rsp, next->kstack_top, next->switch_if);
 }
 
 /* Fill t->fpu_area with a default FXSAVE image (cwd=0x37f, MXCSR=0x1f80,
@@ -770,6 +778,7 @@ struct thread *sched_spawn(void (*func)(void*), void *arg, const char *name)
 
     uint64_t *rsp = (uint64_t *)(stack + THREAD_STACK_SIZE);
 
+    *--rsp = 0; /* fake return/padding word */
     *--rsp = (uint64_t)thread_trampoline;
     *--rsp = 0;
     *--rsp = 0;
@@ -780,6 +789,7 @@ struct thread *sched_spawn(void (*func)(void*), void *arg, const char *name)
 
     t->rsp = (uint64_t)rsp;
     t->state = THREAD_READY;
+    t->switch_if = 1;
     t->priority = 1;
     t->quantum = THREAD_QUANTUM;
     t->affinity = ~0ULL;
@@ -858,6 +868,7 @@ struct thread *sched_spawn_user_in(struct mmu_root *mmu, void *rip, void *user_r
     t->ustack_top = ustack_top;
 
     t->state = THREAD_READY;
+    t->switch_if = 0; /* user_iret_stub restores IF from the user frame */
     t->priority = 1;
     t->quantum = THREAD_QUANTUM;
     t->affinity = parent ? parent->affinity : ~0ULL;
@@ -1224,7 +1235,7 @@ static void sched_yield_impl(int from_irq)
             hal_cpu_irq_enable();
         return;
     }
-    sched_switch_tail(cpu, old, next);
+    sched_switch_tail(cpu, old, next, !from_irq);
 }
 
 void sched_yield(void)
@@ -1317,7 +1328,7 @@ void sched_exit(int status)
     if (parent)
         sched_wake(parent);
 
-    sched_switch_tail(cpu, self, next);
+    sched_switch_tail(cpu, self, next, 1);
 }
 
 static void blocked_clear(struct thread *t);
@@ -1684,7 +1695,7 @@ static void sched_suspend_impl(int preblocked)
         hal_cpu_irq_enable();
         return;
     }
-    sched_switch_tail(cpu, old, next);
+    sched_switch_tail(cpu, old, next, 1);
 }
 
 void sched_suspend(void)
@@ -1704,6 +1715,24 @@ void sched_wake(struct thread *t)
     if (t->cpu_id < 0 || (uint32_t)t->cpu_id >= cpu_count())
         return;
     struct cpu *cpu = &g_cpus[t->cpu_id];
+
+    /* sched_prepare_block() marks the current thread BLOCKED before
+       sched_suspend_preblocked() switches away. If a wake arrives in that
+       interval, make it runnable on its current CPU and let the suspend
+       path observe READY and return. Migration is safe only after it is no
+       longer current on the source CPU. */
+    unsigned long flags = spin_lock_irq(&cpu->rq.lock);
+    if (t->state == THREAD_BLOCKED && cpu->current == t)
+    {
+        blocked_clear(t);
+        t->state = THREAD_READY;
+        if (t->vruntime < s_min_vruntime[cpu->id])
+            t->vruntime = s_min_vruntime[cpu->id];
+        spin_unlock_irq(&cpu->rq.lock, flags);
+        sched_notify_cpu(cpu);
+        return;
+    }
+    spin_unlock_irq(&cpu->rq.lock, flags);
 
     /* Wakeup placement: if affinity excludes the current CPU, move
        unconditionally; otherwise move only to a strictly less-loaded
@@ -1725,7 +1754,7 @@ void sched_wake(struct thread *t)
         cpu = &g_cpus[t->cpu_id];
     }
 
-    unsigned long flags = spin_lock_irq(&cpu->rq.lock);
+    flags = spin_lock_irq(&cpu->rq.lock);
     if (t->state == THREAD_BLOCKED)
     {
         blocked_clear(t);
@@ -1970,6 +1999,7 @@ static struct thread *make_idle_thread(struct cpu *cpu)
     }
 
     uint64_t *rsp = (uint64_t *)(stack + THREAD_STACK_SIZE);
+    *--rsp = 0; /* fake return/padding word */
     *--rsp = (uint64_t)thread_trampoline;
     *--rsp = 0;
     *--rsp = 0;
@@ -1980,6 +2010,7 @@ static struct thread *make_idle_thread(struct cpu *cpu)
 
     t->rsp = (uint64_t)rsp;
     t->state = THREAD_READY;
+    t->switch_if = 1;
     t->priority = 0;
     t->quantum = THREAD_QUANTUM;
     t->cpu_id = (int)cpu->id;
@@ -2015,6 +2046,7 @@ void sched_init(void)
     current->parent_pid = 0;
     current->exit_status = 0;
     current->state = THREAD_RUNNING;
+    current->switch_if = 1;
     current->priority = 1;
     current->quantum = THREAD_QUANTUM;
     current->cpu_id = 0;
@@ -2060,7 +2092,8 @@ void sched_ap_start(struct cpu *cpu)
        its fresh area. */
     cpu->fpu_owner = 0;
     fpu_set_ts(1);
-    context_switch(&cpu->boot_rsp, idle->rsp, idle->kstack_top);
+    context_switch(&cpu->boot_rsp, idle->rsp, idle->kstack_top,
+                   idle->switch_if);
 
     for (;;)
         hal_cpu_halt();
