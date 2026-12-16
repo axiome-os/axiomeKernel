@@ -103,6 +103,8 @@ static uint64_t s_meta_age;
 
 static int axfs2_meta_read(struct axfs2_volume *v, uint64_t block, void *buf)
 {
+    if (!v || block >= v->total_blocks)
+        return -1;
     unsigned long fl = spin_lock_irq(&s_meta_lock);
     for (int i = 0; i < AXFS2_META_CACHE_N; i++) {
         struct axfs2_meta_ent *e = &s_meta_cache[i];
@@ -645,7 +647,15 @@ static int axfs2_extent_block_to_phys(struct axfs2_volume *v,
             (leaf_blk + 8 + i * sizeof(struct axfs2_extent));
         if (L >= e->logical_start &&
             L < e->logical_start + e->block_count) {
-            *phys = e->physical_start + (L - e->logical_start);
+            uint64_t off = L - e->logical_start;
+            if (e->physical_start >= v->total_blocks ||
+                off >= v->total_blocks - e->physical_start ||
+                e->block_count > v->total_blocks - e->physical_start)
+            {
+                kfree(leaf_blk);
+                return -1;
+            }
+            *phys = e->physical_start + off;
             kfree(leaf_blk);
             return 0;
         }
@@ -1977,6 +1987,18 @@ int axfs2_mount_block(struct block_dev *bd, int part, const char *mp)
             kfree(blk);
         }
         printk("axfs2: volume_open failed (sb_read=%d sb_check=%d)\n", rd, ck);
+        kfree(st);
+        return -1;
+    }
+    /* The superblock's claimed size must fit the device (8 sectors
+       per 4 KiB block); otherwise metadata/data block numbers would
+       address sectors past the end of the partition. */
+    if (bd->total_sectors &&
+        st->vol.total_blocks > bd->total_sectors / 8)
+    {
+        printk("axfs2: volume blocks %lu exceed device sectors %lu\n",
+               (unsigned long)st->vol.total_blocks,
+               (unsigned long)bd->total_sectors);
         kfree(st);
         return -1;
     }
