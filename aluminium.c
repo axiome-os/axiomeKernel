@@ -298,6 +298,7 @@ static long al_dev_mmap(struct device *d, uint64_t off, uint64_t virt,
     size_t npages = (skip + len + 0xFFF) >> 12;
     if (first + npages > gem->pages)
         return -1;
+    gem->refcount++;   /* pin against free-while-mapped */
     uint64_t virt_base = virt;
     for (size_t i = 0; i < npages; i++)
     {

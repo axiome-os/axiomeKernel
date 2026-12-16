@@ -78,6 +78,7 @@ struct drm_framebuffer *drm_framebuffer_alloc(struct drm_device *dev,
     fb->bpp = bpp;
     fb->format = format;
     fb->gem = gem;
+    gem->refcount++;   /* fb destroy drops this ref (kms free path) */
     fb->dirty = 0;
     fb->dirty_x = 0;
     fb->dirty_y = 0;

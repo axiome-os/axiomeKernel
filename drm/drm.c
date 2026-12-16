@@ -176,6 +176,48 @@ static struct drm_framebuffer *drm_fb_resolve(struct drm_file *file,
         return 0;
     if (!file || gem->owner != file)
         return 0;
+    /* Reuse the cached wrap for this GEM: previously every flip
+       allocated a fresh fb (id=1) that was never freed/registered -
+       a leak per flip at 60 fps, and fb destroy dropped a GEM ref
+       alloc never took (framebuffer_alloc now pins). */
+    {
+        static struct drm_framebuffer *cached_fb;
+        static struct drm_gem_object *cached_gem;
+        if (cached_fb && cached_gem == gem)
+            return cached_fb;
+        struct drm_framebuffer *old = cached_fb;
+        cached_fb = 0;
+        cached_gem = 0;
+        struct drm_framebuffer *fb = drm_framebuffer_alloc(g_drm_dev, 0, 0,
+                                                           0, 32,
+                                                           DRM_FORMAT_XRGB8888,
+                                                           gem);
+        if (fb)
+        {
+            cached_fb = fb;
+            cached_gem = gem;
+        }
+        if (old)
+            drm_framebuffer_free(old);
+        if (!fb)
+            return 0;
+        /* Fill geometry below via the shared path: fall through with
+           fb set by jumping over the alloc at the end. */
+        {
+            uint32_t w = 0, h = 0, pitch = gem->pitch;
+            if (g_drm_dev->num_crtcs > 0)
+            {
+                w = g_drm_dev->crtcs[0].width;
+                h = g_drm_dev->crtcs[0].height;
+            }
+            if (!pitch)
+                pitch = w ? w * 4 : 0;
+            fb->width = w;
+            fb->height = h;
+            fb->pitch = pitch;
+        }
+        return fb;
+    }
     /* Fall back to the first crtc's geometry when the gem does not
        carry pitch/height information. */
     uint32_t w = 0, h = 0, pitch = gem->pitch;
@@ -693,6 +735,7 @@ long drm_sys_mmap(int fd, uint64_t off, uint64_t virt, size_t len, uint64_t flag
     size_t npages = (skip + len + 0xFFF) >> 12;
     if (first + npages > gem->pages)
         return -1;
+    gem->refcount++;   /* pin: mapping holds a ref (no unmap hook yet) */
     uint64_t virt_base = virt;
     for (size_t i = 0; i < npages; i++)
     {
