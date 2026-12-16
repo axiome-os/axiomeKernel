@@ -88,13 +88,28 @@ static long input_read(struct device *d, uint64_t off, void *buf, size_t len)
     if (len < sizeof(struct axinput_event))
         return 0;
     /* While grabbed, only the owner reads the queue (a stray reader
-       would steal compositor events). A dead owner's grab lapses. */
-    if (g_grabbed && g_grab_owner_pid > 0 && current_pid() != g_grab_owner_pid)
+       would steal compositor events). A dead owner's grab lapses.
+       Snapshot under g_lock and revalidate before clearing: unlocked
+       check-then-clear raced two readers/writers (one could clear a
+       fresh owner's grab). */
     {
-        if (grab_owner_alive())
-            return 0;
-        g_grabbed = 0;
-        g_grab_owner_pid = 0;
+        int grabbed, owner;
+        unsigned long flags = spin_lock_irq(&g_lock);
+        grabbed = g_grabbed;
+        owner = g_grab_owner_pid;
+        spin_unlock_irq(&g_lock, flags);
+        if (grabbed && owner > 0 && current_pid() != owner)
+        {
+            if (grab_owner_alive())
+                return 0;
+            flags = spin_lock_irq(&g_lock);
+            if (g_grab_owner_pid == owner)
+            {
+                g_grabbed = 0;
+                g_grab_owner_pid = 0;
+            }
+            spin_unlock_irq(&g_lock, flags);
+        }
     }
     size_t max = len / sizeof(struct axinput_event);
     struct axinput_event *out = (struct axinput_event *)buf;
@@ -117,26 +132,45 @@ static long input_write(struct device *d, uint64_t off, const void *buf,
     if (len < sizeof(uint32_t) || !buf)
         return -1;
     uint32_t v = *(const volatile uint32_t *)buf;
-    int was = g_grabbed;
     int pid = current_pid();
-    if (v != 0)
+    /* Grab state machine under g_lock with alive-revalidation on the
+       snapshot (sched_find_by_pid runs unlocked - it takes the sched
+       lock; holding g_lock across it would invert lock order vs any
+       sched->input path). */
+    int was = 0;
+    for (int attempt = 0; attempt < 4; attempt++)
     {
-        /* Grab is owned: a second process cannot steal it while the
-           owner lives (evtest-style readers must grab under their own
-           pid only when the desktop is not running). */
-        if (g_grabbed && g_grab_owner_pid > 0 && g_grab_owner_pid != pid &&
-            grab_owner_alive())
+        int grabbed, owner;
+        unsigned long flags = spin_lock_irq(&g_lock);
+        grabbed = g_grabbed;
+        owner = g_grab_owner_pid;
+        spin_unlock_irq(&g_lock, flags);
+        if (grabbed && owner > 0 && owner != pid && grab_owner_alive())
             return -1;
-        g_grabbed = 1;
-        g_grab_owner_pid = pid;
-        return (long)len;
+        flags = spin_lock_irq(&g_lock);
+        if (g_grab_owner_pid != owner || g_grabbed != grabbed)
+        {
+            spin_unlock_irq(&g_lock, flags);
+            continue; /* changed under us: re-snapshot */
+        }
+        was = grabbed;
+        if (v != 0)
+        {
+            g_grabbed = 1;
+            g_grab_owner_pid = pid;
+        }
+        else
+        {
+            g_grabbed = 0;
+            g_grab_owner_pid = 0;
+        }
+        spin_unlock_irq(&g_lock, flags);
+        if (v != 0)
+            return (long)len;
+        break;
     }
-    /* Release: only the owner (or anyone when the owner is gone). */
-    if (g_grabbed && g_grab_owner_pid > 0 && g_grab_owner_pid != pid &&
-        grab_owner_alive())
-        return -1;
-    g_grabbed = 0;
-    g_grab_owner_pid = 0;
+    if (v != 0)
+        return -1; /* contended */
     if (was)
     {
         /* Hand a clean text console back: the desktop's pixels are still in

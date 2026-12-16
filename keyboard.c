@@ -191,7 +191,7 @@ static void handle_escape(int c, uint32_t mods)
     }
 }
 
-void keyboard_irq_handler(void)
+static void keyboard_irq_handle_one(void)
 {
     uint8_t status = inb(0x64);
     if (status & 1)
@@ -326,6 +326,19 @@ void keyboard_irq_handler(void)
                 }
             }
         }
+    }
+}
+
+/* Drain every queued byte per IRQ (bounded): reading a single byte
+   left a second queued byte with no new IRQ edge - it stuck in the
+   controller buffer until the next keypress. */
+void keyboard_irq_handler(void)
+{
+    for (int i = 0; i < 16; i++)
+    {
+        if (!(inb(0x64) & 1))
+            break;
+        keyboard_irq_handle_one();
     }
 }
 

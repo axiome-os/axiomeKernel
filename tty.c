@@ -101,6 +101,14 @@ void tty_input_char(int c)
         case TTY_KEY_DELETE: send_escape("\033[3~"); break;
         default: break;
         }
+        /* Escape sequences set tty_ready in send_escape but never woke
+           the reader (the newline path does): an arrow key at a blocked
+           prompt hung the reader until the next Enter. */
+        if (tty_wait_read)
+        {
+            sched_wake(tty_wait_read);
+            tty_wait_read = 0;
+        }
         spin_unlock_irq(&tty_lock, flags);
         return;
     }

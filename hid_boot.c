@@ -2,10 +2,16 @@
 #include "tty.h"
 #include "input.h"
 #include "printk.h"
+#include "spinlock.h"
 
 static uint8_t previous[6];
 static uint8_t prev_modifiers;
 static int hid_caps; /* CapsLock latch (usage 0x39 toggles on press) */
+/* Serializes the diff-vs-previous state machine: reports arrive from
+   both the kmain poll and the xHC IRQ/command-wait inline paths, and
+   interleaving produced duplicate/lost presses and double CapsLock
+   toggles. Trylock: dropping a report beats blocking IRQ context. */
+static spinlock_t hid_report_lock = SPINLOCK_INIT;
 
 static int key_present(const uint8_t keys[6], uint8_t key)
 {
@@ -76,9 +82,14 @@ void keyboard_hid_boot_report(uint8_t modifiers, const uint8_t keys[6])
         { 0x08, AXINPUT_KEY_META }, { 0x80, AXINPUT_KEY_META },
     };
     int i;
+    if (!spin_trylock(&hid_report_lock))
+        return;
     for (i = 0; i < 6; i++)
         if (keys[i] >= 1 && keys[i] <= 3)
+        {
+            spin_unlock(&hid_report_lock);
             return;
+        }
 
     {
         int shift = (modifiers & 0x22) != 0;
@@ -141,4 +152,5 @@ void keyboard_hid_boot_report(uint8_t modifiers, const uint8_t keys[6])
     prev_modifiers = modifiers;
     for (i = 0; i < 6; i++)
         previous[i] = keys[i];
+    spin_unlock(&hid_report_lock);
 }
