@@ -156,7 +156,18 @@ struct axfs2_state {
     struct axfs2_io io;
     struct axfs2_volume vol;
     struct vfs_super *sb;      /* set at mount (statfs bookkeeping) */
+    /* Per-volume inode cache (was one global cache shared by all
+       mounts: mounting a second volume overwrote the first one's
+       records, so its fds resolved extents in the wrong volume). */
+    struct axfs2_inode *ino_cache;
+    uint32_t ino_cache_count;
 };
+
+static struct axfs2_state *axfs2_state_of(struct axfs2_volume *v)
+{
+    return (struct axfs2_state *)((char *)v -
+                                  offsetof(struct axfs2_state, vol));
+}
 
 /* Small local string helpers (the paths here are bounded). */
 static size_t axfs2_slen(const char *s)
@@ -207,25 +218,26 @@ static void axfs2_scopy_range(char *dst, size_t cap, const char *src,
    refreshed per-inode after every committed mutation. The array
    is capacity-sized (whole table blocks); slots at or past
    v->inode_count are marked free. */
-static struct axfs2_inode *s_ino_cache;
-static uint32_t s_ino_cache_count;   /* allocated slots (capacity) */
+/* Cache storage lives in struct axfs2_state (per-volume). */
 
 /* Grow the inode cache to cover v->inode_count (rounded up to a
    whole number of table blocks). Existing records are kept. */
 static int axfs2_cache_ensure(struct axfs2_volume *v)
 {
+    struct axfs2_state *st = axfs2_state_of(v);
+    struct axfs2_inode *s_ino_cache = st->ino_cache;
     uint64_t per_block = AXFS2_BLOCK_SIZE / sizeof(struct axfs2_inode);
     uint64_t nblocks = (v->inode_count * sizeof(struct axfs2_inode) +
                         AXFS2_BLOCK_SIZE - 1) / AXFS2_BLOCK_SIZE;
     uint64_t cap = nblocks * per_block;
     if (cap < v->inode_count)
         cap = v->inode_count;
-    if (s_ino_cache && cap <= s_ino_cache_count)
+    if (s_ino_cache && cap <= st->ino_cache_count)
         return 0;
     struct axfs2_inode *nc = kmalloc((size_t)cap * sizeof(struct axfs2_inode));
     if (!nc)
         return -1;
-    uint32_t old = s_ino_cache_count;
+    uint32_t old = st->ino_cache_count;
     if (s_ino_cache) {
         __builtin_memcpy(nc, s_ino_cache,
                          (size_t)old * sizeof(struct axfs2_inode));
@@ -235,8 +247,8 @@ static int axfs2_cache_ensure(struct axfs2_volume *v)
         __builtin_memset(&nc[i], 0, sizeof(nc[i]));
         nc[i].inode_number = 0xFFFFFFFFu;
     }
-    s_ino_cache = nc;
-    s_ino_cache_count = (uint32_t)cap;
+    st->ino_cache = nc;
+    st->ino_cache_count = (uint32_t)cap;
     return 0;
 }
 
@@ -244,8 +256,11 @@ static int axfs2_cache_ensure(struct axfs2_volume *v)
    record no longer loads (freed inode) is marked free. */
 static void axfs2_cache_refresh(struct axfs2_volume *v, uint32_t ino)
 {
-    if (axfs2_cache_ensure(v) != 0 || ino >= s_ino_cache_count)
+    struct axfs2_state *st = axfs2_state_of(v);
+    struct axfs2_inode *s_ino_cache = st->ino_cache;
+    if (axfs2_cache_ensure(v) != 0 || ino >= st->ino_cache_count)
         return;
+    s_ino_cache = st->ino_cache;   /* ensure may have reallocated */
     struct axfs2_inode in;
     if (ino < v->inode_count && axfs2_inode_load(v, ino, &in) == 0)
         s_ino_cache[ino] = in;
@@ -326,8 +341,10 @@ static void axfs2_tx_abort(struct axfs2_state *st)
    boundary) into the cache. Returns 0 on success. */
 static int axfs2_load_inode_cache(struct axfs2_volume *v)
 {
+    struct axfs2_state *st = axfs2_state_of(v);
     if (axfs2_cache_ensure(v) != 0)
         return -1;
+    struct axfs2_inode *s_ino_cache = st->ino_cache;
     uint64_t nblocks = ((uint64_t)v->inode_count *
                         sizeof(struct axfs2_inode) +
                         AXFS2_BLOCK_SIZE - 1) / AXFS2_BLOCK_SIZE;
@@ -353,13 +370,26 @@ static int axfs2_load_inode_cache(struct axfs2_volume *v)
 static int axfs2_inode_load_v(struct axfs2_volume *v, uint32_t ino,
                                struct axfs2_inode *out)
 {
-    if (ino >= v->inode_count || !s_ino_cache ||
-        ino >= s_ino_cache_count)
+    struct axfs2_state *st = axfs2_state_of(v);
+    if (ino >= v->inode_count || !st->ino_cache ||
+        ino >= st->ino_cache_count)
         return -1;
-    if (s_ino_cache[ino].inode_number != ino)
+    if (st->ino_cache[ino].inode_number != ino)
         return -1;
-    *out = s_ino_cache[ino];
+    *out = st->ino_cache[ino];
     return 0;
+}
+
+/* Load the record for a vnode-opened inode and verify its generation
+   still matches the open: if the slot was unlinked and reallocated,
+   the fd is stale and must fail instead of aliasing the new file. */
+static int axfs2_load_for_node(struct axfs2_volume *v, struct vnode *node,
+                               struct axfs2_inode *out)
+{
+    uint32_t ino = (uint32_t)(uintptr_t)node->priv;
+    if (axfs2_inode_load_v(v, ino, out) != 0)
+        return -1;
+    return out->generation == node->v_gen ? 0 : -1;
 }
 
 /* Tree root block of the directory inode `ino`.
@@ -446,6 +476,7 @@ static struct vnode *axfs2_vnode_new(struct vfs_super *sb,
     n->size = (size_t)in.size;
     n->priv = (void *)(uintptr_t)ino;
     n->v_ino = ino;
+    n->v_gen = in.generation;
     n->v_nlink = in.link_count;
     n->v_uid = in.uid;
     n->v_gid = in.gid;
@@ -984,9 +1015,8 @@ static size_t axfs2_read(struct vfs_super *sb, struct vnode *node,
     struct axfs2_volume *v = &st->vol;
     if (!node || node->type != VFS_FILE)
         return 0;
-    uint32_t ino = (uint32_t)(uintptr_t)node->priv;
     struct axfs2_inode in;
-    if (axfs2_inode_load_v(v, ino, &in) != 0)
+    if (axfs2_load_for_node(v, node, &in) != 0)
         return 0;
     return axfs2_read_inode(v, &in, off, buf, len);
 }
@@ -1336,7 +1366,7 @@ static size_t axfs2_write(struct vfs_super *sb, struct vnode *node,
     uint32_t ino = (uint32_t)(uintptr_t)node->priv;
     struct axfs2_inode rec;
     if (axfs2_inode_load(v, ino, &rec) != 0 ||
-        rec.in_type != AXFS2_INODE_FILE)
+        rec.in_type != AXFS2_INODE_FILE || rec.generation != node->v_gen)
         return 0;
     size_t done = 0;
     int64_t now = vfs_now_sec();
@@ -1476,7 +1506,7 @@ static int axfs2_truncate_op(struct vfs_super *sb, struct vnode *node,
     uint32_t ino = (uint32_t)(uintptr_t)node->priv;
     struct axfs2_inode rec;
     if (axfs2_inode_load(v, ino, &rec) != 0 ||
-        rec.in_type != AXFS2_INODE_FILE)
+        rec.in_type != AXFS2_INODE_FILE || rec.generation != node->v_gen)
         return -EINVAL;
     if (len == rec.size)
         return 0;
@@ -1847,7 +1877,7 @@ static int axfs2_utime_op(struct vfs_super *sb, struct vnode *node,
         return -EINVAL;
     uint32_t ino = (uint32_t)(uintptr_t)node->priv;
     struct axfs2_inode in;
-    if (axfs2_inode_load(v, ino, &in) != 0)
+    if (axfs2_inode_load(v, ino, &in) != 0 || in.generation != node->v_gen)
         return -ENOENT;
     if (axfs2_transaction_begin(v) != 0)
         return -EIO;
@@ -1872,7 +1902,7 @@ static int axfs2_setattr_op(struct vfs_super *sb, struct vnode *node,
         return -EINVAL;
     uint32_t ino = (uint32_t)(uintptr_t)node->priv;
     struct axfs2_inode in;
-    if (axfs2_inode_load(v, ino, &in) != 0)
+    if (axfs2_inode_load(v, ino, &in) != 0 || in.generation != node->v_gen)
         return -ENOENT;
     if (axfs2_transaction_begin(v) != 0)
         return -EIO;
