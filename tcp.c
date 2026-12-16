@@ -206,6 +206,32 @@ static void tcp_flush_tx_queue(struct tcp_sock *ts)
     ts->tx_queue_len = 0;
 }
 
+/* Free a socket slot completely (closing-state expiry, abortive
+   close): flush queues, drop RX chain, release for reuse. */
+static void tcp_free_slot(struct tcp_sock *ts)
+{
+    struct mbuf *rx = ts->rx_buf;
+    ts->rx_buf = 0;
+    ts->rx_len = 0;
+    tcp_flush_tx_queue(ts);
+    while (rx)
+    {
+        struct mbuf *m = rx;
+        rx = m->next_seg;
+        mbuf_free_single(m);
+    }
+    ts->in_use = 0;
+    ts->state = TCP_STATE_CLOSED;
+    ts->parent = 0;
+    ts->accepted = 0;
+    ts->syn_deadline_ns = 0;
+}
+
+static void tcp_arm_close_deadline(struct tcp_sock *ts)
+{
+    ts->syn_deadline_ns = clock_mono_ns() + 30ULL * 1000 * 1000 * 1000;
+}
+
 /* ---- public API ---- */
 
 void tcp_init(void)
@@ -479,41 +505,71 @@ int tcp_close(int sock)
 {
     if (sock < 0 || sock >= TCP_SOCK_MAX) return -1;
     struct tcp_sock *slot = &g_tcp_socks[sock];
-    struct tcp_sock snap;
+
     unsigned long flags = spin_lock_irq(&s_tcp_lock);
     if (!slot->in_use)
     {
         spin_unlock_irq(&s_tcp_lock, flags);
         return -1;
     }
-    snap = *slot;
-    slot->in_use = 0;
-    slot->rx_buf = 0;
-    slot->rx_len = 0;
+    int st = slot->state;
+    struct thread *waiter = slot->wait_recv;
     slot->wait_recv = 0;
+
+    if (st == TCP_STATE_LISTEN)
+    {
+        /* Detach children (they become independent) and free now. */
+        for (int i = 0; i < TCP_SOCK_MAX; i++)
+            if (g_tcp_socks[i].parent == slot)
+                g_tcp_socks[i].parent = 0;
+        spin_unlock_irq(&s_tcp_lock, flags);
+        tcp_free_slot(slot);
+        if (waiter) sched_wake(waiter);
+        return 0;
+    }
+
+    int closing = (st == TCP_STATE_ESTABLISHED || st == TCP_STATE_CLOSE_WAIT ||
+                   st == TCP_STATE_FIN_WAIT_1 || st == TCP_STATE_FIN_WAIT_2 ||
+                   st == TCP_STATE_TIME_WAIT || st == TCP_STATE_LAST_ACK ||
+                   st == TCP_STATE_CLOSING);
+    if (!closing)
+    {
+        /* CLOSED/SYN_SENT/SYN_RECEIVED: abortive close, free now. */
+        spin_unlock_irq(&s_tcp_lock, flags);
+        tcp_free_slot(slot);
+        if (waiter) sched_wake(waiter);
+        return 0;
+    }
+
+    /* Graceful close on the REAL slot (the old code cleared in_use
+       under lock and drove the FIN handshake on a stack snapshot:
+       the peer's ACK/FIN matched no socket, there was no TIME_WAIT
+       protection, and CLOSE_WAIT (the normal peer-first close) sent
+       no FIN at all). Set the closing state under lock first so a
+       nested loopback ACK sees FIN_WAIT_1/LAST_ACK, then send FIN
+       from a stack copy. The slot stays allocated until the closing
+       handshake completes or the tick deadline expires. */
+    struct tcp_sock snap = *slot;
+    if (st == TCP_STATE_ESTABLISHED)
+    {
+        tcp_enter_state(slot, TCP_STATE_FIN_WAIT_1);
+        slot->snd_nxt = tcp_seq_add(slot->snd_nxt, 1); /* FIN seq */
+    }
+    else if (st == TCP_STATE_CLOSE_WAIT)
+    {
+        tcp_enter_state(slot, TCP_STATE_LAST_ACK);
+        slot->snd_nxt = tcp_seq_add(slot->snd_nxt, 1);
+    }
+    tcp_arm_close_deadline(slot);
     spin_unlock_irq(&s_tcp_lock, flags);
 
-    if (snap.state == TCP_STATE_ESTABLISHED)
+    if (st == TCP_STATE_ESTABLISHED || st == TCP_STATE_CLOSE_WAIT)
     {
         tcp_send_seg(&snap, TCP_ACK | TCP_FIN, snap.snd_nxt, snap.rcv_nxt,
                      TCP_WND_SIZE, 0);
-        snap.snd_nxt = tcp_seq_add(snap.snd_nxt, 1);
-        tcp_enter_state(&snap, TCP_STATE_FIN_WAIT_1);
     }
-
-    while (snap.rx_buf)
-    {
-        struct mbuf *m = snap.rx_buf;
-        snap.rx_buf = m->next_seg;
-        mbuf_free_single(m); /* detach: snap.rx_buf still walks the chain */
-    }
-    snap.rx_len = 0;
-
-    tcp_flush_tx_queue(&snap);
-
-    if (snap.wait_recv)
-        sched_wake(snap.wait_recv);
-
+    if (waiter)
+        sched_wake(waiter);
     return 0;
 }
 
@@ -785,19 +841,25 @@ void tcp_rx(struct netdev *dev, ip4_addr_t src, ip4_addr_t dst, struct mbuf *m)
         break;
 
     case TCP_STATE_FIN_WAIT_1:
-        if (flags & TCP_ACK)
+        if ((flags & TCP_ACK) && tcp_seq_leq(ack, ts->snd_nxt) &&
+            tcp_seq_leq(ts->snd_una, ack))
         {
             ts->snd_una = ack;
-            if (flags & TCP_FIN)
+            if (ack == ts->snd_nxt)
             {
-                ts->rcv_nxt = tcp_seq_add(ts->rcv_nxt, 1);
-                tcp_send_seg(ts, TCP_ACK, ts->snd_nxt, ts->rcv_nxt,
-                             TCP_WND_SIZE, 0);
-                tcp_enter_state(ts, TCP_STATE_TIME_WAIT);
-            }
-            else
-            {
-                tcp_enter_state(ts, TCP_STATE_FIN_WAIT_2);
+                if (flags & TCP_FIN)
+                {
+                    ts->rcv_nxt = tcp_seq_add(ts->rcv_nxt, 1);
+                    tcp_send_seg(ts, TCP_ACK, ts->snd_nxt, ts->rcv_nxt,
+                                 TCP_WND_SIZE, 0);
+                    tcp_enter_state(ts, TCP_STATE_TIME_WAIT);
+                    tcp_arm_close_deadline(ts);
+                }
+                else
+                {
+                    tcp_enter_state(ts, TCP_STATE_FIN_WAIT_2);
+                    tcp_arm_close_deadline(ts);
+                }
             }
         }
         break;
@@ -809,12 +871,14 @@ void tcp_rx(struct netdev *dev, ip4_addr_t src, ip4_addr_t dst, struct mbuf *m)
             tcp_send_seg(ts, TCP_ACK, ts->snd_nxt, ts->rcv_nxt,
                          TCP_WND_SIZE, 0);
             tcp_enter_state(ts, TCP_STATE_TIME_WAIT);
+            tcp_arm_close_deadline(ts);
         }
         break;
 
     case TCP_STATE_TIME_WAIT:
-        /* Just wait briefly and close. */
-        tcp_enter_state(ts, TCP_STATE_CLOSED);
+        /* Stale/duplicated segments during 2MSL: drop silently. The
+           tick frees the slot at the deadline (previously ANY packet
+           closed it instantly, defeating TIME_WAIT). */
         break;
 
     case TCP_STATE_CLOSE_WAIT:
@@ -822,18 +886,18 @@ void tcp_rx(struct netdev *dev, ip4_addr_t src, ip4_addr_t dst, struct mbuf *m)
         break;
 
     case TCP_STATE_LAST_ACK:
-        if (flags & TCP_ACK)
+        if ((flags & TCP_ACK) && ack == ts->snd_nxt)
         {
-            ts->snd_una = ack;
-            tcp_enter_state(ts, TCP_STATE_CLOSED);
+            tcp_free_slot(ts);
         }
         break;
 
     case TCP_STATE_CLOSING:
-        if (flags & TCP_ACK)
+        if ((flags & TCP_ACK) && ack == ts->snd_nxt)
         {
             ts->snd_una = ack;
             tcp_enter_state(ts, TCP_STATE_TIME_WAIT);
+            tcp_arm_close_deadline(ts);
         }
         break;
     }
@@ -883,6 +947,20 @@ void tcp_tick(uint32_t ticks_ms)
             ts->in_use = 0;
             ts->state = TCP_STATE_CLOSED;
             ts->parent = 0;
+        }
+
+        /* Closing-state expiry: FIN_WAIT/LAST_ACK/CLOSING/TIME_WAIT
+           slots are freed at their deadline (30 s from entry). */
+        if ((ts->state == TCP_STATE_FIN_WAIT_1 ||
+             ts->state == TCP_STATE_FIN_WAIT_2 ||
+             ts->state == TCP_STATE_LAST_ACK ||
+             ts->state == TCP_STATE_CLOSING ||
+             ts->state == TCP_STATE_TIME_WAIT) &&
+            ts->syn_deadline_ns &&
+            clock_mono_ns() > ts->syn_deadline_ns)
+        {
+            tcp_free_slot(ts);
+            continue;
         }
 
         /* Retransmit unACKed segments. */

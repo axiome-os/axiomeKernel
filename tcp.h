@@ -85,7 +85,7 @@ struct tcp_sock {
     /* Listen backlog (for server mode). */
     struct tcp_sock *parent;  /* non-NULL if this is an accepted child */
     uint8_t accepted;         /* accept() has handed this child out */
-    uint64_t syn_deadline_ns; /* SYN_RECEIVED expiry (half-open timeout) */
+    uint64_t syn_deadline_ns; /* state timer: SYN_RECEIVED expiry / closing-state expiry */
 };
 
 /* Initialise TCP: registers IP protocol handler, starts retransmit timer. */
