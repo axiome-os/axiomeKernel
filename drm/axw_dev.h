@@ -12,7 +12,7 @@ long axw_dev_write_conn(struct axw_conn *c, const void *buf, size_t len);
 
 /* Create a new axw connection (called from sys_open).
    `pid` is the pid of the opening thread, stored for identity checks. */
-int axw_dev_open_conn(int pid);
+int axw_dev_open_conn(int pid, int is_system);
 
 /* Get connection by index. */
 struct axw_conn *axw_dev_conn_at(int index);

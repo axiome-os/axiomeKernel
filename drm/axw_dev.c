@@ -174,6 +174,18 @@ long axw_dev_write_conn(struct axw_conn *c, const void *buf, size_t len)
         }
         if (srv_idx < 0)
             return -1;
+        /* Authenticate surface-shaped sender ids against the sending
+           connection's pid: surface ids encode (pid&0x7FFF)<<16|seq
+           (libaxw), and the server derives ownership from them - a
+           raw client could forge any victim's surface id. Well-known
+           globals (>= 0x80000000, AXW_ID_*) pass through. */
+        {
+            uint32_t sid;
+            __builtin_memcpy(&sid, buf, 4);
+            if (sid < 0x80000000u &&
+                (int)((sid >> 16) & 0x7FFFu) != (c->pid & 0x7FFF))
+                return -1;
+        }
         struct axw_conn *srv = conn_at(srv_idx);
         if (!srv)
             return -1;
@@ -196,7 +208,7 @@ long axw_dev_write_conn(struct axw_conn *c, const void *buf, size_t len)
     }
 }
 
-int axw_dev_open_conn(int pid)
+int axw_dev_open_conn(int pid, int is_system)
 {
     unsigned long flags = spin_lock_irq(&s_axw_lock);
     int found = -1;
@@ -217,7 +229,11 @@ int axw_dev_open_conn(int pid)
             c->lock.locked = 0;
             found = i;
             found_id = c->id;
-            if (g_server_conn < 0)
+            /* Only a SYSTEM process may claim the server role: the
+               first opener previously became the trusted compositor
+               endpoint (receiving every client's messages) with no
+               credential check at all. */
+            if (g_server_conn < 0 && is_system)
             {
                 c->is_server = 1;
                 g_server_conn = i;

@@ -1076,7 +1076,7 @@ static uint64_t sys_open(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uin
         if (dn->dev && dn->dev->type == DEV_CHAR &&
             dn->dev->major == 229 && dn->dev->minor == 0)
         {
-            int ci = axw_dev_open_conn(t->pid);
+            int ci = axw_dev_open_conn(t->pid, t->role == ROLE_SYSTEM);
             if (ci >= 0)
                 t->fds[fd].priv = (void *)(uintptr_t)(ci + 1); /* 1-based */
         }
