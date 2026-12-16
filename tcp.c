@@ -363,31 +363,71 @@ int tcp_send(int sock, const void *buf, size_t len)
         }
 
         uint32_t seq = ts->snd_nxt;
-        int r = tcp_send_seg(ts, TCP_ACK | TCP_PSH, seq, ts->rcv_nxt,
-                             TCP_WND_SIZE, m);
-        if (r < 0)
-        {
-            if (seg) { mbuf_free(seg->m); kfree(seg); }
-            return (int)sent;
-        }
+        /* Advance snd_nxt and enqueue the retransmit copy BEFORE
+           transmitting, in sequence order (tail append). The old
+           code sent first - on loopback the peer's ACK was processed
+           nested inside tcp_send_seg before the seg was even queued,
+           so acked segments entered the queue as unACKed and were
+           retransmitted as duplicates - and prepended (LIFO), which
+           broke head-only partial-ACK removal. */
         ts->snd_nxt = tcp_seq_add(ts->snd_nxt, chunk);
-
         if (seg)
         {
             seg->seq = seq;
             seg->len = chunk;
             seg->rexmit_time = 0;
             seg->rexmit_count = 0;
-            seg->next = ts->tx_queue;
-            ts->tx_queue = seg;
+            seg->next = 0;
+            if (!ts->tx_queue)
+                ts->tx_queue = seg;
+            else
+            {
+                struct tcp_seg *tail = ts->tx_queue;
+                while (tail->next) tail = tail->next;
+                tail->next = seg;
+            }
             ts->tx_queue_len++;
         }
 
-        /* Wait for the peer to ACK up to seq+chunk. */
+        int r = tcp_send_seg(ts, TCP_ACK | TCP_PSH, seq, ts->rcv_nxt,
+                             TCP_WND_SIZE, m);
+        if (r < 0)
+        {
+            /* Unlink our copy if it is still queued (a nested ACK may
+               already have removed and freed it - then `seg` dangles
+               and identity search simply won't find it... but
+               comparing against a freed pointer is itself the hazard:
+               only unlink when found by identity scan, and never
+               dereference seg after a successful send). */
+            if (seg)
+            {
+                struct tcp_seg **pp = &ts->tx_queue;
+                while (*pp && *pp != seg)
+                    pp = &(*pp)->next;
+                if (*pp == seg)
+                {
+                    *pp = seg->next;
+                    if (seg->m) mbuf_free(seg->m);
+                    kfree(seg);
+                    if (ts->tx_queue_len > 0) ts->tx_queue_len--;
+                }
+            }
+            ts->snd_nxt = seq; /* nothing went out: allow retry */
+            return (int)sent;
+        }
+
+        /* Wait for the peer to ACK up to seq+chunk. On timeout the
+           peer is gone: stop instead of piling more chunks into the
+           retransmit queue (the old code ignored the result). */
         struct tcp_wait_ack wa;
         wa.ts = ts;
         wa.target = tcp_seq_add(seq, chunk);
-        tcp_wait_for(pred_tcp_acked, &wa, 10000);
+        int wr = tcp_wait_for(pred_tcp_acked, &wa, 10000);
+        if (wr != 0)
+        {
+            sent += chunk;
+            break;
+        }
 
         sent += chunk;
     }
