@@ -120,11 +120,18 @@ static void timer_irq_wrapper(void *ctx, void *frame)
     {
         struct thread *cur = sched_current();
         if (cur && !cpu_preempt_disabled()) {
-            if (cur->state == THREAD_BLOCKED)
+            if (cur->state == THREAD_BLOCKED && cur->blocked_on &&
+                strcmp(cur->blocked_on, "quota") == 0)
                 /* sched_tick parked the interrupted thread (CPU quota
                  * exhaustion): switch away without sched_yield, which
                  * would resurrect it to READY. Resumes here when the
-                 * sleeper wake makes it READY again. */
+                 * sleeper wake makes it READY again. Only the quota
+                 * stamp qualifies: prepare-then-check waits (waitpid,
+                 tty/pipe reads, mutex) also set BLOCKED while the
+                 thread is still running its predicate check, and
+                 suspending those here loses the wakeup its own path
+                 is already acting on (observed: sh stuck BLOCKED in
+                 sys_waitpid after reaping a child). */
                 sched_suspend_preblocked();
             else if (cur->quantum <= 0 || cpu_current()->need_reschedule)
                 sched_yield_irq();
