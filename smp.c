@@ -326,7 +326,7 @@ void smp_call_function(uint32_t cpu_id, smp_call_fn_t fn, void *arg)
     if (!cpu_is_online(cpu_id))
         return;
 
-    spin_lock(&s_call_lock);
+    unsigned long call_flags = spin_lock_irq(&s_call_lock);
     uint64_t gen = __atomic_add_fetch(&s_call_generation, 1, __ATOMIC_ACQ_REL);
     target->call_fn = fn;
     target->call_arg = arg;
@@ -334,7 +334,7 @@ void smp_call_function(uint32_t cpu_id, smp_call_fn_t fn, void *arg)
     apic_send_ipi(target->apic_id, IPI_VECTOR_CALL);
     while (__atomic_load_n(&target->call_done, __ATOMIC_ACQUIRE) != gen)
         hal_cpu_pause();
-    spin_unlock(&s_call_lock);
+    spin_unlock_irq(&s_call_lock, call_flags);
 }
 
 void smp_tlb_flush_local(void)

@@ -319,9 +319,9 @@ static int rq_runnable_count_locked(struct cpu *cpu)
 
 static int rq_runnable_count(struct cpu *cpu)
 {
-    spin_lock(&cpu->rq.lock);
+    unsigned long flags = spin_lock_irq(&cpu->rq.lock);
     int n = rq_runnable_count_locked(cpu);
-    spin_unlock(&cpu->rq.lock);
+    spin_unlock_irq(&cpu->rq.lock, flags);
     return n;
 }
 
@@ -405,9 +405,9 @@ static uint32_t sched_choose_cpu(uint64_t affinity)
     {
         if (!cpu_is_online(i) || !(mask & (1ULL << i)))
             continue;
-        spin_lock(&g_cpus[i].rq.lock);
+        unsigned long lf = spin_lock_irq(&g_cpus[i].rq.lock);
         int c = rq_runnable_count_locked(&g_cpus[i]);
-        spin_unlock(&g_cpus[i].rq.lock);
+        spin_unlock_irq(&g_cpus[i].rq.lock, lf);
         if (best_count < 0 || c < best_count)
         {
             best_count = c;
@@ -456,8 +456,8 @@ static int sched_migrate_to(struct thread *t, uint32_t to)
     struct cpu *lo = to < (uint32_t)t->cpu_id ? &g_cpus[to] : from;
     struct cpu *hi = to < (uint32_t)t->cpu_id ? from : &g_cpus[to];
     cpu_preempt_disable();
-    spin_lock(&lo->rq.lock);
-    spin_lock(&hi->rq.lock);
+    unsigned long lo_flags = spin_lock_irq(&lo->rq.lock);
+    unsigned long hi_flags = spin_lock_irq(&hi->rq.lock);
     if (t->state == THREAD_READY || t->state == THREAD_BLOCKED)
     {
         rq_remove_locked(from, t);
@@ -467,8 +467,8 @@ static int sched_migrate_to(struct thread *t, uint32_t to)
         rq_insert_locked(&g_cpus[to], t);
         g_cpus[to].migrations++;
     }
-    spin_unlock(&hi->rq.lock);
-    spin_unlock(&lo->rq.lock);
+    spin_unlock_irq(&hi->rq.lock, hi_flags);
+    spin_unlock_irq(&lo->rq.lock, lo_flags);
     cpu_preempt_enable();
     return (int)to;
 }
@@ -518,14 +518,14 @@ static struct thread *sched_steal_move(struct cpu *cpu, int mark_running,
 
     int local_count = rq_runnable_count(cpu);
 
-    spin_lock(&s_sched_lock);
+    unsigned long sched_flags = spin_lock_irq(&s_sched_lock);
     for (uint32_t i = 0; i < n; i++)
     {
         if (i == cpu->id || !cpu_is_online(i))
             continue;
-        spin_lock(&g_cpus[i].rq.lock);
+        unsigned long lf = spin_lock_irq(&g_cpus[i].rq.lock);
         int c = rq_runnable_count_locked(&g_cpus[i]);
-        spin_unlock(&g_cpus[i].rq.lock);
+        spin_unlock_irq(&g_cpus[i].rq.lock, lf);
         if (c > victim_count)
         {
             victim_count = c;
@@ -542,14 +542,14 @@ static struct thread *sched_steal_move(struct cpu *cpu, int mark_running,
         victim = victim_ns;
     if (!victim || victim_count < local_count + min_advantage)
     {
-        spin_unlock(&s_sched_lock);
+        spin_unlock_irq(&s_sched_lock, sched_flags);
         return 0;
     }
 
     struct cpu *lo = cpu->id < victim->id ? cpu : victim;
     struct cpu *hi = cpu->id < victim->id ? victim : cpu;
-    spin_lock(&lo->rq.lock);
-    spin_lock(&hi->rq.lock);
+    unsigned long lo_flags = spin_lock_irq(&lo->rq.lock);
+    unsigned long hi_flags = spin_lock_irq(&hi->rq.lock);
 
     struct thread *cand = 0;
     struct thread *head = victim->rq.head;
@@ -582,9 +582,9 @@ static struct thread *sched_steal_move(struct cpu *cpu, int mark_running,
         }
     }
 
-    spin_unlock(&hi->rq.lock);
-    spin_unlock(&lo->rq.lock);
-    spin_unlock(&s_sched_lock);
+    spin_unlock_irq(&hi->rq.lock, hi_flags);
+    spin_unlock_irq(&lo->rq.lock, lo_flags);
+    spin_unlock_irq(&s_sched_lock, sched_flags);
     return cand;
 }
 
