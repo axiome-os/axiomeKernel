@@ -1480,18 +1480,49 @@ void sched_foreach(void (*fn)(struct thread *, void *), void *arg)
         spin_unlock(&g_cpus[i].rq.lock);
     }
 
-    struct thread **list = kmalloc(sizeof(struct thread *) * total);
-    if (!list)
+    /* Static snapshot buffer preferred: the old code kmalloc'd under
+       s_sched_lock (spin_irq) and silently skipped the whole scan
+       (watchdog supervision included) on allocation failure. Nested
+       foreach (depth>0, only possible from a callback) falls back to
+       the heap path so reentrancy keeps working. */
+    static struct thread *s_foreach_static[1024];
+    static int s_foreach_depth;
+    struct thread **list;
+    uint32_t cap_limit;
+    int heap_list = 0;
+    if (s_foreach_depth == 0)
     {
-        spin_unlock_irq(&s_sched_lock, flags);
-        return;
+        list = s_foreach_static;
+        cap_limit = 1024;
+        if (total > cap_limit)
+        {
+            static int warned;
+            if (!warned)
+            {
+                warned = 1;
+                printk("SCHED: foreach snapshot truncated at %u of %u threads\n",
+                       cap_limit, total);
+            }
+        }
     }
+    else
+    {
+        list = kmalloc(sizeof(struct thread *) * total);
+        if (!list)
+        {
+            spin_unlock_irq(&s_sched_lock, flags);
+            return;
+        }
+        heap_list = 1;
+        cap_limit = total;
+    }
+    s_foreach_depth++;
     uint32_t idx = 0;
     list[idx++] = &main_thread;
     __atomic_add_fetch(&main_thread.refcount, 1, __ATOMIC_ACQ_REL);
     for (uint32_t i = 0; i < ncpu; i++)
     {
-        if (g_cpus[i].idle)
+        if (g_cpus[i].idle && idx < cap_limit)
         {
             list[idx] = g_cpus[i].idle;
             __atomic_add_fetch(&list[idx]->refcount, 1, __ATOMIC_ACQ_REL);
@@ -1503,7 +1534,7 @@ void sched_foreach(void (*fn)(struct thread *, void *), void *arg)
         {
             struct thread *t = head;
             do {
-                if (t != &main_thread && idx < total)
+                if (t != &main_thread && idx < cap_limit)
                 {
                     list[idx] = t;
                     __atomic_add_fetch(&t->refcount, 1, __ATOMIC_ACQ_REL);
@@ -1522,7 +1553,11 @@ void sched_foreach(void (*fn)(struct thread *, void *), void *arg)
         fn(list[i], arg);
     for (uint32_t i = 0; i < idx; i++)
         sched_thread_put(list[i]);
-    kfree(list);
+    if (heap_list)
+        kfree(list);
+    flags = spin_lock_irq(&s_sched_lock);
+    s_foreach_depth--;
+    spin_unlock_irq(&s_sched_lock, flags);
 }
 
 /* Blocked-state bookkeeping (watchdog/hung-task detector). Only the
