@@ -62,8 +62,23 @@ static struct vfs_super *vfs_mount_locked(const char *mountpoint, int fs_type,
 {
     if (g_nmounts >= MAX_MOUNTS)
         return 0;
-    struct vfs_super *sb = &g_mounts[g_nmounts];
+    /* Fixed slots: superblocks never move (live vnodes point into
+       this array; the old umount compaction by struct copy silently
+       repointed survivors at the wrong superblock). */
+    struct vfs_super *sb = 0;
+    for (int i = 0; i < MAX_MOUNTS; i++)
+    {
+        if (!g_mounts[i].used)
+        {
+            sb = &g_mounts[i];
+            break;
+        }
+    }
+    if (!sb)
+        return 0;
+    memset(sb, 0, sizeof(*sb));
     vstrncpy(sb->mountpoint, mountpoint, MAX_NAME);
+    sb->used = 1;
     sb->fs_type = fs_type;
     sb->ops = ops;
     sb->priv = priv;
@@ -82,13 +97,36 @@ struct vfs_super *vfs_mount(const char *mountpoint, int fs_type, struct vfs_fops
     return sb;
 }
 
+/* Withdraw a registration without freeing priv/root (failed-mount
+   cleanup paths own those). Slot is cleared in place; the array
+   address stays valid for any lingering vnode->sb pointers. */
+void vfs_unregister_super(struct vfs_super *sb)
+{
+    if (!sb)
+        return;
+    vfs_lock();
+    for (int i = 0; i < MAX_MOUNTS; i++)
+    {
+        if (&g_mounts[i] == sb && sb->used)
+        {
+            memset(sb, 0, sizeof(*sb));
+            if (g_nmounts > 0)
+                g_nmounts--;
+            break;
+        }
+    }
+    vfs_unlock();
+}
+
 static struct vfs_super *mount_find(const char *abs)
 {
     struct vfs_super *best = 0;
     size_t bestlen = 0;
-    for (int i = 0; i < g_nmounts; i++)
+    for (int i = 0; i < MAX_MOUNTS; i++)
     {
         struct vfs_super *sb = &g_mounts[i];
+        if (!sb->used)
+            continue;
         size_t m = vstrlen(sb->mountpoint);
         if (vstrcmp(abs, sb->mountpoint) == 0)
         {
@@ -1759,12 +1797,43 @@ static void ramfs_destroy(struct vnode *n)
     kfree(n);
 }
 
+struct umount_scan {
+    struct vfs_super *sb;
+    const char *mountpoint;
+    int busy;
+};
+
+static void umount_scan_thread(struct thread *t, void *arg)
+{
+    struct umount_scan *sc = (struct umount_scan *)arg;
+    if (sc->busy || !t)
+        return;
+    for (int i = 0; i < MAX_FD; i++)
+    {
+        if (t->fds[i].used && t->fds[i].kind == FD_VNODE &&
+            t->fds[i].node && t->fds[i].node->sb == sc->sb)
+        {
+            sc->busy = 1;
+            return;
+        }
+    }
+    if (t->cwd && sc->mountpoint[0])
+    {
+        size_t m = vstrlen(sc->mountpoint);
+        if (vstrncmp_prefix(t->cwd, sc->mountpoint, m) &&
+            (sc->mountpoint[m - 1] == '/' || t->cwd[m] == 0 ||
+             t->cwd[m] == '/'))
+            sc->busy = 1;
+    }
+}
+
 static int vfs_umount_locked(const char *mountpoint)
 {
     int idx = -1;
-    for (int i = 0; i < g_nmounts; i++)
+    for (int i = 0; i < MAX_MOUNTS; i++)
     {
-        if (vstrcmp(g_mounts[i].mountpoint, mountpoint) == 0) { idx = i; break; }
+        if (g_mounts[i].used &&
+            vstrcmp(g_mounts[i].mountpoint, mountpoint) == 0) { idx = i; break; }
     }
     if (idx < 0)
         return -1;
@@ -1772,17 +1841,14 @@ static int vfs_umount_locked(const char *mountpoint)
     if (sb == g_ramfs_sb)
         return -1; /* cannot unmount the root filesystem */
 
-    /* Refuse if the current process still has an fd into this fs. */
-    struct thread *t = sched_current();
-    if (t)
-    {
-        for (int i = 0; i < MAX_FD; i++)
-        {
-            if (t->fds[i].used && t->fds[i].kind == FD_VNODE &&
-                t->fds[i].node && t->fds[i].node->sb == sb)
-                return -1;
-        }
-    }
+    /* Busy check across ALL threads (the old check only looked at
+       the caller's own fds, then freed/shifted superblocks other
+       processes were using): refuse while any fd, cwd, or the
+       cached root reference points into this mount. */
+    struct umount_scan sc = { sb, mountpoint, 0 };
+    sched_foreach(umount_scan_thread, &sc);
+    if (sc.busy || (sb->root && sb->root->refcount > 0))
+        return -1;
 
     if (sb->fs_type == FS_RAMFS)
         ramfs_destroy(sb->root);
@@ -1791,9 +1857,12 @@ static int vfs_umount_locked(const char *mountpoint)
         kfree(sb->priv);
         kfree(sb->root);
     }
-    for (int j = idx; j < g_nmounts - 1; j++)
-        g_mounts[j] = g_mounts[j + 1];
-    g_nmounts--;
+    /* Clear the slot in place (no compaction): surviving vnodes'
+       ->sb pointers keep addressing this (now empty) superblock
+       instead of a shifted different mount. */
+    memset(sb, 0, sizeof(*sb));
+    if (g_nmounts > 0)
+        g_nmounts--;
     printk("VFS: unmounted '%s'\n", mountpoint);
     return 0;
 }
@@ -1809,17 +1878,20 @@ int vfs_umount(const char *mountpoint)
 int vfs_mount_list(struct mount_info *out, int max)
 {
     vfs_lock();
-    int n = g_nmounts < max ? g_nmounts : max;
-    for (int i = 0; i < n; i++)
+    int n = 0;
+    for (int i = 0; i < MAX_MOUNTS && n < max; i++)
     {
+        if (!g_mounts[i].used)
+            continue;
         size_t k = 0;
-        while (g_mounts[i].mountpoint[k] && k < sizeof(out[i].mountpoint) - 1)
+        while (g_mounts[i].mountpoint[k] && k < sizeof(out[n].mountpoint) - 1)
         {
-            out[i].mountpoint[k] = g_mounts[i].mountpoint[k];
+            out[n].mountpoint[k] = g_mounts[i].mountpoint[k];
             k++;
         }
-        out[i].mountpoint[k] = 0;
-        out[i].fs_type = g_mounts[i].fs_type;
+        out[n].mountpoint[k] = 0;
+        out[n].fs_type = g_mounts[i].fs_type;
+        n++;
     }
     vfs_unlock();
     return n;

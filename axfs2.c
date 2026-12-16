@@ -2025,6 +2025,7 @@ int axfs2_mount_block(struct block_dev *bd, int part, const char *mp)
     struct vnode *root = axfs2_vnode_new(sb, &st->vol, root_ino, "/");
     if (!root)
     {
+        vfs_unregister_super(sb);
         kfree(st);
         return -1;
     }

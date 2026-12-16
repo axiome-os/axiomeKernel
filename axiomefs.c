@@ -624,7 +624,7 @@ int axiomefs_mount_block(struct block_dev *bd, int part, const char *mp)
     struct vfs_super *sb = vfs_mount(mp, FS_AXIOMEFS, &g_axfs_ops, st);
     if (!sb) { kfree(st); return -1; }
     st->root = axfs_make_vnode(sb, st, st->root_inode_block);
-    if (!st->root) { kfree(st); return -1; }
+    if (!st->root) { vfs_unregister_super(sb); kfree(st); return -1; }
     sb->root = st->root;
     printk("axiomefs: mounted '%s' root=%lu blocks=%lu txn=%lu\n",
            mp, (unsigned long)st->root_inode_block, (unsigned long)st->total_blocks,

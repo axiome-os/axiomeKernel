@@ -886,7 +886,7 @@ static int fat32_try_mount(struct block_dev *bd, uint32_t part_start, const char
     sb->sb_blocks = st->total_sectors;
     /* sb_bfree left 0 (unknown): no free-cluster scan exists yet */
     struct vnode *root = kmalloc(sizeof(struct vnode));
-    if (!root) { kfree(st); return 0; }
+    if (!root) { vfs_unregister_super(sb); kfree(st); return 0; }
     memset(root, 0, sizeof(*root));
     root->sb = sb;
     root->name[0] = '/';
@@ -894,7 +894,7 @@ static int fat32_try_mount(struct block_dev *bd, uint32_t part_start, const char
     root->type = VFS_DIR;
     root->size = 0;
     struct fat_inode *rino = kmalloc(sizeof(*rino));
-    if (!rino) { kfree(root); kfree(st); return 0; }
+    if (!rino) { vfs_unregister_super(sb); kfree(root); kfree(st); return 0; }
     rino->first_cluster = st->root_clus;
     rino->dir_cluster = 0;
     rino->dirent_index = 0;

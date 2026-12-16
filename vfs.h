@@ -122,6 +122,7 @@ struct vnode {
 /* Superblock / mount record. */
 struct vfs_super {
     char mountpoint[MAX_NAME + 1];  /* e.g. "/", "/boot" */
+    int used;                       /* slot occupied (slots never move) */
     int fs_type;
     struct vfs_fops *ops;
     void *priv;                     /* fs-private (g_root, or fat32 state) */
@@ -183,6 +184,9 @@ int vfs_mount_ramfs(const char *mountpoint);
 
 /* Unmount the filesystem mounted at `mountpoint`. 0/-1. */
 int vfs_umount(const char *mountpoint);
+/* Withdraw a mount registration without freeing priv/root (the
+   caller owns them): failed-mount cleanup. */
+void vfs_unregister_super(struct vfs_super *sb);
 
 /* Resolve a (possibly relative) path into a vnode. Returns NULL if missing. */
 struct vnode *vfs_lookup(const char *path, const char *cwd);
