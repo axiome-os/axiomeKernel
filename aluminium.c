@@ -282,9 +282,15 @@ static long al_dev_mmap(struct device *d, uint64_t off, uint64_t virt,
     for (size_t i = 0; i < npages; i++)
     {
         uint64_t pa = (uint64_t)(uintptr_t)gem->phys + (first + i) * 0x1000ULL;
+        /* MMU_SHARED: GEM-owned frames; munmap must not free them.
+           Roll back partial maps on failure. */
         if (vmm_map_page_in(t->mmu, virt_base + i * 0x1000ULL, pa,
-                            0x3 /* MMU_USER | MMU_WRITE */) < 0)
+                            MMU_USER | MMU_WRITE | MMU_SHARED) < 0)
+        {
+            if (i)
+                vmm_unmap_range_in(t->mmu, virt_base, i);
             return -1;
+        }
     }
     return 0;
 }

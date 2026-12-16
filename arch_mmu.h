@@ -67,6 +67,8 @@ int mmu_unmap_range(struct mmu_root *root, uint64_t virt, uint64_t npages);
 
 /* Translate a mapped virtual address (page offset preserved). */
 uint64_t mmu_virt_to_phys(struct mmu_root *root, uint64_t virt);
+/* Raw leaf PTE covering virt in root, or 0 if unmapped. */
+uint64_t mmu_virt_entry(struct mmu_root *root, uint64_t virt);
 
 /* True iff every page in [virt, virt+len) is mapped with the MMU_USER bit
    set in `root`, and (if write=1) the MMU_WRITE bit set. Used to validate

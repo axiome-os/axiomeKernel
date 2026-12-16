@@ -39,6 +39,7 @@ int vmm_unmap_range(uint64_t virt, uint64_t npages);
 int vmm_unmap_range_in(struct mmu_root *root, uint64_t virt, uint64_t npages);
 uint64_t vmm_virt_to_phys(uint64_t virt);
 uint64_t vmm_virt_to_phys_in(struct mmu_root *root, uint64_t virt);
+uint64_t vmm_virt_entry_in(struct mmu_root *root, uint64_t virt);
 int vmm_map_range(uint64_t virt, uint64_t phys, size_t pages, uint32_t flags);
 void *vmm_mmap_phys(uint64_t phys, size_t pages, uint32_t flags);
 int vmm_protect_page(struct mmu_root *root, uint64_t virt, uint32_t flags);

@@ -67,6 +67,11 @@ uint64_t vmm_virt_to_phys_in(struct mmu_root *root, uint64_t virt)
     return mmu_virt_to_phys(root, virt);
 }
 
+uint64_t vmm_virt_entry_in(struct mmu_root *root, uint64_t virt)
+{
+    return mmu_virt_entry(root, virt);
+}
+
 int vmm_map_range(uint64_t virt, uint64_t phys, size_t pages, uint32_t flags)
 {
     for (size_t i = 0; i < pages; i++)

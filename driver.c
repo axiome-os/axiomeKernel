@@ -534,6 +534,12 @@ static long fb_mmap(struct device *d, uint64_t off, uint64_t virt, size_t len, u
     struct thread *t = sched_current();
     if (!t || !t->mmu)
         return -1;
+    /* Bound [off, off+len) to the framebuffer: fb_addr()+off otherwise
+       translates ANY kernel VA (identity map / kernel half) and maps
+       arbitrary physical frames RW into userspace. */
+    uint64_t fb_bytes = (uint64_t)fb_pitch() * (uint64_t)fb_height();
+    if (off > fb_bytes || (uint64_t)len > fb_bytes - off)
+        return -1;
     size_t pages = (len + PAGE_SIZE - 1) >> PAGE_SHIFT;
     for (size_t i = 0; i < pages; i++)
     {
@@ -542,7 +548,7 @@ static long fb_mmap(struct device *d, uint64_t off, uint64_t virt, size_t len, u
         if (!pa)
             return -1;
         if (vmm_map_page_in(t->mmu, virt + i * PAGE_SIZE, pa,
-                             MMU_USER | MMU_WRITE) < 0)
+                             MMU_USER | MMU_WRITE | MMU_SHARED) < 0)
             return -1;
     }
     return 0;

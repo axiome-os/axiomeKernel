@@ -495,6 +495,24 @@ static uint64_t sys_uname(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, ui
     return (uint64_t)r;
 }
 
+/* User mappings live in [USERSPACE_BASE, USERSPACE_MAX): the low
+   canonical half above USERSPACE_BASE, never the shared kernel half.
+   Without the upper bound a wrapping virt+len lands in kernel PML4
+   slots whose entries are shared with the kernel root. */
+#define USERSPACE_MAX 0x0000800000000000ULL
+static int user_map_range_ok(uint64_t virt, size_t len)
+{
+    if ((virt & (PAGE_SIZE - 1)) != 0)
+        return 0;
+    if (virt < USERSPACE_BASE || virt >= USERSPACE_MAX)
+        return 0;
+    if (len > USERSPACE_MAX - USERSPACE_BASE)
+        return 0;
+    if (virt > USERSPACE_MAX - len)
+        return 0;
+    return 1;
+}
+
 static uint64_t sys_mmap(uint64_t a1, uint64_t a2, uint64_t a3,
                         uint64_t a4, uint64_t a5, uint64_t a6)
 {
@@ -508,16 +526,24 @@ static uint64_t sys_mmap(uint64_t a1, uint64_t a2, uint64_t a3,
         return (uint64_t)-EINVAL;
     vfs_ensure_proc();
     struct thread *t = sched_current();
+    if (!user_map_range_ok(virt, len))
+        return (uint64_t)-EINVAL;
     if (fd < 0) {
         /* Anonymous mapping: virt is the target address. */
-        if (virt == 0 || (virt & (PAGE_SIZE - 1)) != 0)
-            return (uint64_t)-EINVAL;
-        if (virt < USERSPACE_BASE)
-            return (uint64_t)-EFAULT;
         uint64_t npages = ((uint64_t)len + PAGE_SIZE - 1) / PAGE_SIZE;
         if (t && t->mem_limit_frames) {
             uint64_t cur = mmu_user_frame_count(t->mmu);
-            if (cur + npages > t->mem_limit_frames)
+            if (cur > t->mem_limit_frames ||
+                npages > t->mem_limit_frames - cur)
+                return (uint64_t)-ENOMEM;
+        }
+        struct mmu_root *root = (t && t->mmu) ? t->mmu : vmm_kernel_root();
+        /* Pre-check the whole range: failing mid-loop after freeing the
+           frames left PTEs pointing at reusable kernel frames. */
+        for (uint64_t i = 0; i < npages; i++)
+        {
+            if (vmm_virt_entry_in(root, virt + i * PAGE_SIZE) &
+                (1ULL << 0) /* PTE_PRESENT */)
                 return (uint64_t)-ENOMEM;
         }
         void *phys = pmm_alloc_frames(npages);
@@ -525,13 +551,15 @@ static uint64_t sys_mmap(uint64_t a1, uint64_t a2, uint64_t a3,
             return (uint64_t)-ENOMEM;
         for (uint64_t i = 0; i < npages; i++)
             memset((void *)((uint8_t *)phys + i * PAGE_SIZE), 0, PAGE_SIZE);
-        struct mmu_root *root = (t && t->mmu) ? t->mmu : vmm_kernel_root();
         for (uint64_t i = 0; i < npages; i++)
         {
             if (vmm_map_page_in(root, virt + i * PAGE_SIZE,
                                 (uint64_t)(uintptr_t)((uint8_t *)phys + i * PAGE_SIZE),
                                 MMU_USER | MMU_WRITE) < 0)
             {
+                /* Roll back only the pages this call mapped. */
+                if (i)
+                    vmm_unmap_range_in(root, virt, i);
                 pmm_free_frames(phys, npages);
                 return (uint64_t)-ENOMEM;
             }
@@ -540,6 +568,13 @@ static uint64_t sys_mmap(uint64_t a1, uint64_t a2, uint64_t a3,
     }
     if (fd >= MAX_FD || !t->fds[fd].used)
         return (uint64_t)-EBADF;
+    if (t && t->mem_limit_frames) {
+        uint64_t npages = ((uint64_t)len + PAGE_SIZE - 1) / PAGE_SIZE;
+        uint64_t cur = mmu_user_frame_count(t->mmu);
+        if (cur > t->mem_limit_frames ||
+            npages > t->mem_limit_frames - cur)
+            return (uint64_t)-ENOMEM;
+    }
     struct vfs_file *f = &t->fds[fd];
     if (f->kind != FD_VNODE || !f->node)
         return (uint64_t)-ENODEV;
@@ -2881,12 +2916,21 @@ static uint64_t sys_munmap(uint64_t a1, uint64_t a2, uint64_t a3,
         return (uint64_t)-EINVAL;
     if (addr > UINT64_MAX - len)
         return (uint64_t)-EFAULT;
+    /* The range must lie in the user window: user roots share kernel
+       PTEs by reference, so unmapping a kernel-half address would
+       clear kernel page tables globally and free kernel frames. */
+    uint64_t start = addr & ~(uint64_t)(PAGE_SIZE - 1);
+    if (start < USERSPACE_BASE || addr >= USERSPACE_MAX)
+        return (uint64_t)-EINVAL;
+    if (len > USERSPACE_MAX - addr)
+        return (uint64_t)-EINVAL;
     vfs_ensure_proc();
     struct thread *t = sched_current();
     struct mmu_root *root = (t && t->mmu) ? t->mmu : vmm_kernel_root();
-    uint64_t start = addr & ~(uint64_t)(PAGE_SIZE - 1);
     uint64_t end = (addr + len + (uint64_t)(PAGE_SIZE - 1))
                    & ~(uint64_t)(PAGE_SIZE - 1);
+    if (end <= start)
+        return (uint64_t)-EFAULT; /* rounding wrapped */
     uint64_t npages = (end - start) / PAGE_SIZE;
     if (npages == 0)
         return 0;
@@ -2901,8 +2945,18 @@ static uint64_t sys_munmap(uint64_t a1, uint64_t a2, uint64_t a3,
     if (phys_list)
     {
         uint64_t n = 0;
+        /* Never free SHARED frames (SHM/GEM/fb/device-owned): the owner
+           frees them, exactly like free_level on the exit path. Only
+           private anonymous frames are returned to the PMM here. A 0
+           entry (unmapped, or SHARED) is skipped by the deferred free. */
         for (uint64_t va = start; va < end; va += PAGE_SIZE)
-            phys_list[n++] = vmm_virt_to_phys_in(root, va);
+        {
+            uint64_t e = vmm_virt_entry_in(root, va);
+            if (!(e & (1ULL << 0)) || (e & (1ULL << 9) /* PTE_SHARED */))
+                phys_list[n++] = 0;
+            else
+                phys_list[n++] = vmm_virt_to_phys_in(root, va);
+        }
         vmm_unmap_range_in(root, start, npages);
         vmm_free_frames_deferred_list(root, phys_list, (size_t)n);
         if (phys_list != stack_list)
@@ -2912,6 +2966,9 @@ static uint64_t sys_munmap(uint64_t a1, uint64_t a2, uint64_t a3,
     {
         for (uint64_t va = start; va < end; va += PAGE_SIZE)
         {
+            uint64_t e = vmm_virt_entry_in(root, va);
+            if (!(e & (1ULL << 0)) || (e & (1ULL << 9) /* PTE_SHARED */))
+                continue;
             uint64_t phys = vmm_virt_to_phys_in(root, va);
             if (phys && vmm_unmap_page_in(root, va) == 0)
                 vmm_free_frame_deferred(phys);

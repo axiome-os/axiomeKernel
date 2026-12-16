@@ -505,6 +505,20 @@ int mmu_unmap_range(struct mmu_root *root, uint64_t virt, uint64_t npages)
     return 0;
 }
 
+static uint64_t range_pte(struct mmu_root *root, uint64_t virt);
+
+/* Raw leaf PTE covering virt (0 if unmapped); lets munmap tell
+   SHARED/owned frames from private ones before freeing. */
+uint64_t mmu_virt_entry(struct mmu_root *root, uint64_t virt)
+{
+    if (!root)
+        root = kernel_root;
+    unsigned long s_mmu_flags = spin_lock_irq(&s_mmu_lock);
+    uint64_t e = range_pte(root, virt);
+    spin_unlock_irq(&s_mmu_lock, s_mmu_flags);
+    return e;
+}
+
 uint64_t mmu_virt_to_phys(struct mmu_root *root, uint64_t virt)
 {
     if (!root)
