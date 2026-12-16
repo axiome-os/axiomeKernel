@@ -2077,7 +2077,7 @@ void sched_ap_start(struct cpu *cpu)
     if (!idle)
     {
         printk("SMP: cpu%u: no idle thread, parking\n", cpu->id);
-        cpu_update_state(cpu, CPU_ONLINE);
+        cpu_update_state(cpu, CPU_FAILED);
         for (;;)
             hal_cpu_halt();
     }
