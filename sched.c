@@ -1640,7 +1640,7 @@ void sched_cancel_block(struct thread *t)
     spin_unlock_irq(&cpu->rq.lock, flags);
 }
 
-static void sched_suspend_impl(int preblocked)
+static void sched_suspend_impl(int preblocked, int from_irq)
 {
     struct cpu *cpu = cpu_current();
     struct thread *old = cpu ? cpu->current : 0;
@@ -1660,7 +1660,8 @@ static void sched_suspend_impl(int preblocked)
            already flipped us READY under the rq lock, so there is
            nothing to wait for. */
         spin_unlock(&cpu->rq.lock);
-        hal_cpu_irq_enable();
+        if (!from_irq)
+            hal_cpu_irq_enable();
         return;
     }
     if (old->state != THREAD_BLOCKED)
@@ -1704,17 +1705,22 @@ static void sched_suspend_impl(int preblocked)
         hal_cpu_irq_enable();
         return;
     }
-    sched_switch_tail(cpu, old, next, 1);
+    sched_switch_tail(cpu, old, next, !from_irq);
 }
 
 void sched_suspend(void)
 {
-    sched_suspend_impl(0);
+    sched_suspend_impl(0, 0);
 }
 
 void sched_suspend_preblocked(void)
 {
-    sched_suspend_impl(1);
+    sched_suspend_impl(1, 0);
+}
+
+void sched_suspend_preblocked_irq(void)
+{
+    sched_suspend_impl(1, 1);
 }
 
 void sched_wake(struct thread *t)

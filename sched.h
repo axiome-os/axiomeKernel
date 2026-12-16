@@ -167,6 +167,7 @@ void sched_suspend(void);
 void sched_prepare_block(void);
 void sched_cancel_block(struct thread *t);
 void sched_suspend_preblocked(void);
+void sched_suspend_preblocked_irq(void);
 void sched_wake(struct thread *t);
 void sched_sleep_ns(uint64_t ns);
 void sched_tick(void);

@@ -132,7 +132,7 @@ static void timer_irq_wrapper(void *ctx, void *frame)
                  suspending those here loses the wakeup its own path
                  is already acting on (observed: sh stuck BLOCKED in
                  sys_waitpid after reaping a child). */
-                sched_suspend_preblocked();
+                sched_suspend_preblocked_irq();
             else if (cur->quantum <= 0 || cpu_current()->need_reschedule)
                 sched_yield_irq();
         }
