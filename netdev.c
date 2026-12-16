@@ -10,6 +10,7 @@
 #include "string.h"
 #include "slab.h"
 #include "spinlock.h"
+#include "module.h"
 
 static struct netdev *g_netdevs;
 static spinlock_t g_netdev_queue_lock = SPINLOCK_INIT;
@@ -46,7 +47,13 @@ void netdev_unregister_poll(void (*fn)(void))
 void netdev_poll_all(void)
 {
     for (int i = 0; i < g_net_poll_n; i++)
+    {
+        struct module *mod = module_of_addr((void *)g_net_poll[i]);
+        if (!module_try_get(mod))
+            continue;
         g_net_poll[i]();
+        module_put(mod);
+    }
 }
 
 void netdev_register(struct netdev *dev)

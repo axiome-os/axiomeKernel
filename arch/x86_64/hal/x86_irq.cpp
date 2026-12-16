@@ -2,6 +2,8 @@
 #include "../../../apic.h"
 #include "../../../ioapic.h"
 
+extern "C" int module_addr_dying(void *);
+
 namespace hal {
 namespace x86_64 {
 namespace {
@@ -59,6 +61,14 @@ public:
             (void **)&slots_[vector].fn, __ATOMIC_ACQUIRE);
         if (fn)
         {
+            /* Module quiesce: handlers belonging to a dying module
+               are skipped (and EOI'd) so unload never frees code
+               under an in-flight interrupt. */
+            if (module_addr_dying((void *)fn))
+            {
+                apic_eoi();
+                return;
+            }
             void *ctx = slots_[vector].ctx;
             fn(ctx, frame);
         }

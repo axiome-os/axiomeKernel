@@ -39,6 +39,15 @@ struct module;
 int  module_load_file(const char *path);   /* read ELF from VFS, then load   */
 int  module_load(const uint8_t *elf, size_t size, const char *name);
 int  module_unload(const char *name);
+
+/* --- Quiesce lifetime (kernel-internal dispatch layer) --- */
+struct device;
+struct module;
+struct module *module_of_device(struct device *dev);
+struct module *module_of_addr(void *fn);
+int module_try_get(struct module *m);
+void module_put(struct module *m);
+int module_addr_dying(void *fn);
 void module_list(void);                    /* printk the loaded modules      */
 void module_init_subsys(void);
 

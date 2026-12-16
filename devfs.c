@@ -4,6 +4,7 @@
 #include "slab.h"
 #include "printk.h"
 #include "string.h"
+#include "module.h"
 #include <stddef.h>
 
 /* Synthetic filesystem mounted at "/Devices". The device registry (driver.c)
@@ -100,7 +101,11 @@ static size_t dev_read(struct vfs_super *sb, struct vnode *n, size_t off,
         return 0;
     if (!dn->dev->ops.read)
         return 0;
+    struct module *mod = module_of_device(dn->dev);
+    if (!module_try_get(mod))
+        return 0;
     long r = dn->dev->ops.read(dn->dev, off, buf, len);
+    module_put(mod);
     /* size_t return: (size_t)-1 on error became a huge positive count
        to userspace (and advanced f->off by it). 0 = no progress. */
     return (r < 0) ? 0 : (size_t)r;
@@ -117,8 +122,14 @@ static size_t dev_write(struct vfs_super *sb, struct vnode *n, size_t off,
         return 0;
     if (!dn->dev->ops.write)
         return 0;
-    long r = dn->dev->ops.write(dn->dev, off, buf, len);
-    return (r < 0) ? 0 : (size_t)r;
+    {
+        struct module *mod = module_of_device(dn->dev);
+        if (!module_try_get(mod))
+            return 0;
+        long r = dn->dev->ops.write(dn->dev, off, buf, len);
+        module_put(mod);
+        return (r < 0) ? 0 : (size_t)r;
+    }
 }
 
 static int dev_list(struct vfs_super *sb, struct vnode *dir,
@@ -171,7 +182,14 @@ static long dev_mmap(struct vfs_super *sb, struct vnode *n, uint64_t off,
         return -1;
     if (!dn->dev->ops.mmap)
         return -1;
-    return dn->dev->ops.mmap(dn->dev, off, virt, len, flags);
+    {
+        struct module *mod = module_of_device(dn->dev);
+        if (!module_try_get(mod))
+            return -1;
+        long r = dn->dev->ops.mmap(dn->dev, off, virt, len, flags);
+        module_put(mod);
+        return r;
+    }
 }
 
 static struct vfs_fops g_dev_ops = {

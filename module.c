@@ -5,6 +5,8 @@
 #include "pmm.h"
 #include "vmm.h"
 #include "vfs.h"
+#include "driver.h"
+#include "sched.h"
 
 /* ===========================================================================
  * .kxt loader
@@ -86,11 +88,72 @@ struct module {
     uint64_t npages;
     uint64_t exit_addr;  /* module_exit, or 0 if none         */
     int      loaded;
+    volatile int refs;     /* in-flight dispatch holds */
+    volatile int dying;    /* unload in progress: new holds denied */
+    struct device *devs[8];/* devices registered during init */
+    int ndevs;
+    int dev_overflow;      /* init registered >8 unowned devices */
 };
 
 static struct module g_mods[MODULE_MAX];
 static int g_nmods;
 static uint64_t g_mod_va_cursor = MODULE_VA_BASE;
+
+/* --- Quiesce lifetime --- */
+struct module *module_of_device(struct device *dev)
+{
+    if (!dev)
+        return 0;
+    for (int i = 0; i < g_nmods; i++)
+    {
+        if (!g_mods[i].loaded)
+            continue;
+        for (int d = 0; d < g_mods[i].ndevs; d++)
+            if (g_mods[i].devs[d] == dev)
+                return &g_mods[i];
+    }
+    return 0;
+}
+
+struct module *module_of_addr(void *fn)
+{
+    uint64_t a = (uint64_t)(uintptr_t)fn;
+    for (int i = 0; i < g_nmods; i++)
+    {
+        if (g_mods[i].loaded && a >= g_mods[i].base &&
+            a < g_mods[i].base + g_mods[i].size)
+            return &g_mods[i];
+    }
+    return 0;
+}
+
+int module_try_get(struct module *m)
+{
+    if (!m)
+        return 1;   /* builtin code: nothing to hold */
+    if (!m->loaded || m->dying)
+        return 0;
+    __atomic_add_fetch(&m->refs, 1, __ATOMIC_ACQ_REL);
+    if (m->dying || !m->loaded)
+    {
+        __atomic_sub_fetch(&m->refs, 1, __ATOMIC_ACQ_REL);
+        return 0;
+    }
+    return 1;
+}
+
+void module_put(struct module *m)
+{
+    if (m)
+        __atomic_sub_fetch(&m->refs, 1, __ATOMIC_ACQ_REL);
+}
+
+int module_addr_dying(void *fn)
+{
+    struct module *m = module_of_addr(fn);
+    return m && m->dying;
+}
+
 
 static void *ksym_lookup(const char *name)
 {
@@ -514,6 +577,38 @@ int module_load(const uint8_t *elf, size_t size, const char *name)
     if (init_fn)
         init_fn();
 
+    /* Ownership marking for dispatch-layer quiescing: devices that
+       appeared during init (and belong to no other module) are owned
+       by this module. Overflow (>8) makes unload unsafe: refuse it
+       later rather than freeing code under live device callbacks. */
+    {
+        struct device *devs[64];
+        int nd = device_enumerate(devs, 64);
+        for (int i = 0; i < nd; i++)
+        {
+            struct device *d = devs[i];
+            int owned = 0;
+            for (int q = 0; q < g_nmods && !owned; q++)
+            {
+                if (!g_mods[q].loaded || &g_mods[q] == m)
+                    continue;
+                for (int k = 0; k < g_mods[q].ndevs; k++)
+                    if (g_mods[q].devs[k] == d)
+                        owned = 1;
+            }
+            if (owned)
+                continue;
+            if (m->ndevs < 8)
+                m->devs[m->ndevs++] = d;
+            else
+            {
+                m->dev_overflow = 1;
+                printk("KXT: module '%s' device ownership overflow at %s\n",
+                       name, d->name);
+            }
+        }
+    }
+
     return 0;
 }
 
@@ -552,6 +647,18 @@ int module_unload(const char *name)
         struct module *m = &g_mods[i];
         if (m->loaded && strcmp(m->name, name) == 0)
         {
+            if (m->dev_overflow)
+            {
+                printk("KXT: unload of '%s' refused: untracked devices\n", name);
+                return -1;
+            }
+            /* Quiesce: deny new dispatch holds, wait for in-flight
+               ones (devfs ops, netdev tx/poll, module IRQs) to drain,
+               then exit + unmap. Previously exit_fn ran and frames
+               were freed under any CPU still executing module code. */
+            __atomic_store_n(&m->dying, 1, __ATOMIC_RELEASE);
+            while (__atomic_load_n(&m->refs, __ATOMIC_ACQUIRE) > 0)
+                sched_yield();
             if (m->exit_addr)
             {
                 void (*exit_fn)(void) = (void (*)(void))m->exit_addr;
@@ -567,6 +674,8 @@ int module_unload(const char *name)
             }
             kfree(m->pages);
             m->loaded = 0;
+            m->dying = 0;
+            m->ndevs = 0;
             printk("KXT: unloaded '%s'\n", name);
             return 0;
         }

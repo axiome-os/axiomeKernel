@@ -3,6 +3,7 @@
 #include "string.h"
 #include "printk.h"
 #include "slab.h"
+#include "module.h"
 
 #define ETH_MAX_HANDLERS 8
 
@@ -41,7 +42,17 @@ int ethernet_send(struct netdev *dev, const uint8_t *dst,
     /* Update the first mbuf to represent the whole chain. */
     size_t total = mbuf_total_len(hdr_m);
 
-    return dev->tx(dev, hdr_m);
+    {
+        struct module *mod = module_of_addr((void *)dev->tx);
+        if (!module_try_get(mod))
+        {
+            mbuf_free(hdr_m);
+            return -1;
+        }
+        int r = dev->tx(dev, hdr_m);
+        module_put(mod);
+        return r;
+    }
 }
 
 void ethernet_rx(struct netdev *dev, struct mbuf *m)
