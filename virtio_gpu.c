@@ -34,29 +34,7 @@
 #define VRING_AVAIL_F_NO_INTERRUPT 1
 
 /* ---- split-ring structures (private) ---- */
-struct vring_desc {
-    uint64_t addr;
-    uint32_t len;
-    uint16_t flags;
-    uint16_t next;
-} __attribute__((packed));
-
-struct vring_avail {
-    uint16_t flags;
-    uint16_t idx;
-    uint16_t ring[];
-};
-
-struct vring_used_elem {
-    uint32_t id;
-    uint32_t len;
-};
-
-struct vring_used {
-    uint16_t flags;
-    uint16_t idx;
-    struct vring_used_elem ring[];
-};
+/* vring layout structs are defined in virtio_gpu.h */
 
 /* ---- virtio_pci_common_cfg (spec 4.1.4.3) ---- */
 struct vg_common_cfg {

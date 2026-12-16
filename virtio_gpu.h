@@ -9,9 +9,31 @@ extern "C" {
 #endif
 
 struct pci_device;
-struct vring_desc;   /* defined in virtio_gpu.c */
-struct vring_avail;
-struct vring_used;
+
+/* Vring layout (virtio spec 2.6): shared with virtio_gpu.c. */
+struct vring_desc {
+    uint64_t addr;
+    uint32_t len;
+    uint16_t flags;
+    uint16_t next;
+} __attribute__((packed));
+
+struct vring_avail {
+    uint16_t flags;
+    uint16_t idx;
+    uint16_t ring[];
+};
+
+struct vring_used_elem {
+    uint32_t id;
+    uint32_t len;
+};
+
+struct vring_used {
+    uint16_t flags;
+    uint16_t idx;
+    struct vring_used_elem ring[];
+};
 
 /* Modern (non-transitional) virtio-gpu: 0x1040 + device id 16. */
 #define VIRTIO_GPU_VENDOR      0x1AF4
