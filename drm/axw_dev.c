@@ -15,6 +15,7 @@
 #include "string.h"
 #include "sched.h"
 #include "vfs.h"
+#include "syscall.h"
 #include <stddef.h>
 
 #define AXW_MAX_CONNS 16
@@ -56,11 +57,38 @@ struct axw_conn *axw_dev_conn_at(int index)
     return conn_at(index);
 }
 
-/* Pid of the process that opened connection `index` (or -1). */
-int axw_dev_conn_pid(int index)
+/* Pid of the process that opened connection `conn_id` (or -1).
+   Connection ids are unique per open (monotonic counter), never
+   reused, so userspace caches keyed by conn_id cannot alias a
+   later connection in the same slot. */
+int axw_dev_conn_pid(uint32_t conn_id)
 {
-    struct axw_conn *c = conn_at(index);
-    return c ? c->pid : -1;
+    for (int i = 0; i < AXW_MAX_CONNS; i++)
+    {
+        struct axw_conn *c = conn_at(i);
+        if (c && c->id == conn_id)
+            return c->pid;
+    }
+    return -1;
+}
+
+static uint32_t g_axw_next_conn_id;
+
+/* AXW_IOC_CONN_PID: arg = struct axw_conn_pid* (in: conn_id, out: pid). */
+long axw_dev_ioctl(int conn_index, uint32_t op, void *arg)
+{
+    (void)conn_index;
+    if (op != AXW_IOC_CONN_PID || !arg)
+        return -22;
+    struct axw_conn_pid req;
+    if (copy_from_user(&req, arg, sizeof(req)) < 0)
+        return -14;
+    req.pid = axw_dev_conn_pid(req.conn_id);
+    if (req.pid < 0)
+        return -2;
+    if (copy_to_user(arg, &req, sizeof(req)) < 0)
+        return -14;
+    return 0;
 }
 
 /* Number of live connections. */
@@ -99,11 +127,12 @@ long axw_dev_read_conn(struct axw_conn *c, void *buf, size_t len)
     if (total > (uint16_t)len)
         total = (uint16_t)len;
     __builtin_memcpy(buf, h, total);
-    size_t args_size = (size_t)(h->size - 8u);
-    if (args_size > 0 && total > 8u)
+    size_t args_size = (size_t)(h->size - AXW_HDR_SIZE);
+    if (args_size > 0 && total > AXW_HDR_SIZE)
     {
-        size_t copy = args_size < (size_t)(total - 8u) ? args_size : (size_t)(total - 8u);
-        __builtin_memcpy((uint8_t *)buf + 8, c->rx_args[idx], copy);
+        size_t copy = args_size < (size_t)(total - AXW_HDR_SIZE) ?
+                          args_size : (size_t)(total - AXW_HDR_SIZE);
+        __builtin_memcpy((uint8_t *)buf + AXW_HDR_SIZE, c->rx_args[idx], copy);
     }
     c->rx_tail = (c->rx_tail + 1) % AXW_QUEUE_DEPTH;
     c->rx_count--;
@@ -120,7 +149,8 @@ long axw_dev_write_conn(struct axw_conn *c, const void *buf, size_t len)
     /* The per-message slots hold AXW_MAX_ARGS uint32 args (64 B). The
        old check only bounded total by the write length, so a client
        could memcpy tens of KB over neighbouring g_conns[] slots. */
-    if (total < 8u || total > 8u + AXW_MAX_ARGS * 4 ||
+    if (total < AXW_HDR_SIZE ||
+        total > AXW_HDR_SIZE + AXW_MAX_ARGS * 4 ||
         (size_t)total > len)
         return -1;
 
@@ -146,9 +176,12 @@ long axw_dev_write_conn(struct axw_conn *c, const void *buf, size_t len)
                    the queue drains once. */
                 int idx = (t->rx_tail + t->rx_count) % AXW_QUEUE_DEPTH;
                 __builtin_memcpy(&t->rxq[idx], h, sizeof(*h));
-                size_t args_size = (size_t)(total - 8u);
+                /* Kernel-stamped sender identity (client value ignored). */
+                t->rxq[idx].conn_id = c->id;
+                size_t args_size = (size_t)(total - AXW_HDR_SIZE);
                 if (args_size > 0)
-                    __builtin_memcpy(t->rx_args[idx], (const uint8_t *)buf + 8,
+                    __builtin_memcpy(t->rx_args[idx],
+                                     (const uint8_t *)buf + AXW_HDR_SIZE,
                                      args_size);
                 t->rx_count++;
                 delivered++;
@@ -194,9 +227,11 @@ long axw_dev_write_conn(struct axw_conn *c, const void *buf, size_t len)
         {
             int idx = (srv->rx_tail + srv->rx_count) % AXW_QUEUE_DEPTH;
             __builtin_memcpy(&srv->rxq[idx], h, sizeof(*h));
-            size_t args_size = (size_t)(total - 8u);
+            srv->rxq[idx].conn_id = c->id;   /* kernel-stamped sender */
+            size_t args_size = (size_t)(total - AXW_HDR_SIZE);
             if (args_size > 0)
-                __builtin_memcpy(srv->rx_args[idx], (const uint8_t *)buf + 8,
+                __builtin_memcpy(srv->rx_args[idx],
+                                 (const uint8_t *)buf + AXW_HDR_SIZE,
                                  args_size);
             /* Keep the sender_id set by the client (AXW_ID_SHM, AXW_ID_COMPOSITOR, etc.) */
             srv->rx_count++;
@@ -223,7 +258,7 @@ int axw_dev_open_conn(int pid, int is_system)
             c->used = 1;
             c->refs = 1;
             c->pid = pid;
-            c->id = (uint32_t)(i + 1);
+            c->id = ++g_axw_next_conn_id;
             c->rx_tail = 0;
             c->rx_count = 0;
             c->lock.locked = 0;

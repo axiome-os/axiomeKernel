@@ -411,6 +411,11 @@ static uint64_t sys_ioctl(uint64_t a1, uint64_t a2, uint64_t a3,
                 return (uint64_t)aluminium_sys_ioctl(fd, op, arg);
             if (strcmp(dn->dev->name, "card0") == 0)
                 return (uint64_t)drm_sys_ioctl(fd, op, arg);
+            if (strcmp(dn->dev->name, "axw0") == 0)
+            {
+                int ci = f->priv ? (int)(uintptr_t)f->priv - 1 : -1;
+                return (uint64_t)axw_dev_ioctl(ci, op, arg);
+            }
         }
     }
     return (uint64_t)-EINVAL;
@@ -3027,6 +3032,34 @@ static uint64_t sys_shm_destroy(uint64_t a1, uint64_t a2, uint64_t a3,
     return (uint64_t)-ENOENT;
 }
 
+/* SYS_SHM_STAT: report a segment's page count + owner pid by token
+   id. Lets the compositor validate client pool geometry against the
+   real segment size before mapping it (previously trusted dims). */
+static uint64_t sys_shm_stat(uint64_t a1, uint64_t a2, uint64_t a3,
+                             uint64_t a4, uint64_t a5, uint64_t a6)
+{
+    (void)a4; (void)a5; (void)a6;
+    int id = (int)a1;
+    uint64_t pages = 0;
+    int owner_pid = -1;
+    unsigned long flags = spin_lock_irq(&g_shm_lock);
+    struct shm_obj *o = shm_obj_find(id);
+    if (!o || !o->phys)
+    {
+        spin_unlock_irq(&g_shm_lock, flags);
+        return (uint64_t)-ENOENT;
+    }
+    pages = o->pages;
+    owner_pid = o->owner_pid;
+    spin_unlock_irq(&g_shm_lock, flags);
+    if (a2 && copy_to_user((void *)(uintptr_t)a2, &pages, sizeof(pages)) < 0)
+        return (uint64_t)-EFAULT;
+    if (a3 && copy_to_user((void *)(uintptr_t)a3, &owner_pid,
+                           sizeof(owner_pid)) < 0)
+        return (uint64_t)-EFAULT;
+    return 0;
+}
+
 /* Called from thread teardown: drop this thread's ownership claims.
    Segments it attached but did not own keep their frames (other
    processes may map them; there is no detach syscall yet), and
@@ -4048,6 +4081,7 @@ static syscall_fn syscall_table[] = {
     [SYS_WATCHDOG_PING]     = sys_watchdog_ping,
     [SYS_SETQUOTA]          = sys_setquota,
     [SYS_SETMEMLIMIT]       = sys_setmemlimit,
+    [SYS_SHM_STAT]          = sys_shm_stat,
 };
 
 /* ABI guard (issue #33): the table must cover every number defined in the
