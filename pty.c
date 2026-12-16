@@ -547,6 +547,11 @@ long pty_ioctl(int idx, int is_master, uint32_t op, void *arg)
         return copy_to_user(arg, &v, sizeof(v)) < 0 ? -14 : 0;
     }
     case PTY_IOC_SETFG:
+        /* Foreground routing is a master-side operation: any holder
+           of the (world-openable) slave fd could otherwise redirect
+           Ctrl-C SIGINT delivery for the session. */
+        if (!is_master)
+            return -1;
         {
             unsigned long f = spin_lock_irq(&s->lock);
             s->fg_pid = (int)(uintptr_t)arg;

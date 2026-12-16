@@ -1299,6 +1299,8 @@ static uint64_t sys_readdir(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, 
         return (uint64_t)-EFAULT;
     struct vfs_dirent *uents = (struct vfs_dirent *)a2;
     int max = (int)a3;
+    if (max < 0)
+        return (uint64_t)-EINVAL;
     vfs_ensure_proc();
     struct thread *t = sched_current();
 
@@ -2351,6 +2353,19 @@ static uint64_t sys_chown(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, ui
     {
         vfs_release(n);
         return (uint64_t)-EPERM;
+    }
+    /* Unprivileged owners may not give files to other uids, nor to
+       groups they do not belong to (POSIX): previously any owner
+       could chown to any uid/gid. */
+    if (t->role != ROLE_SYSTEM && !(t->caps_prm & CAP_SYS_ADMIN))
+    {
+        if ((uid_t)a2 != t->euid ||
+            ((gid_t)a3 != t->egid && (gid_t)a3 != n->v_gid))
+        {
+            vfs_release(n);
+            return (uint64_t)-EPERM;
+        }
+        n->v_mode &= (uint16_t)~(S_ISUID | S_ISGID);
     }
     n->v_uid = (uid_t)a2;
     n->v_gid = (gid_t)a3;
@@ -3662,8 +3677,12 @@ static uint64_t sys_getpwuid(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
         return (uint64_t)-ENOENT;
     size_t len = 0;
     while (u->name[len]) len++;
-    size_t n = len < bufsz ? len : bufsz;
+    /* Always NUL-terminate when there is room (previously the name
+       was copied raw and the tail of the user buffer left as-is). */
+    size_t n = len < bufsz ? len : (bufsz ? bufsz - 1 : 0);
     if (n && copy_to_user(uout, u->name, n) < 0)
+        return (uint64_t)-EFAULT;
+    if (bufsz && copy_to_user(uout + n, "", 1) < 0)
         return (uint64_t)-EFAULT;
     return 0;
 }
