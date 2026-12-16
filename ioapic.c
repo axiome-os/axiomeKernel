@@ -2,6 +2,7 @@
 #include "printk.h"
 #include "acpi.h"
 #include "hal/cshim.h"
+#include "spinlock.h"
 
 struct ioapic_regs {
     volatile uint32_t *base;
@@ -13,16 +14,26 @@ struct ioapic_regs {
 static struct ioapic_regs g_ioapics[MAX_IOAPICS];
 static int g_ioapic_count;
 
+/* The IOAPIC indirect window (select+data) is not atomic: concurrent
+   mask/route calls interleaved the select store and wrote the wrong
+   register. Serialize every select+data pair. */
+static spinlock_t g_ioapic_lock = SPINLOCK_INIT;
+
 static uint32_t ioapic_read(volatile uint32_t *base, unsigned int reg)
 {
+    unsigned long flags = spin_lock_irq(&g_ioapic_lock);
     base[0] = reg;
-    return base[4];
+    uint32_t v = base[4];
+    spin_unlock_irq(&g_ioapic_lock, flags);
+    return v;
 }
 
 static void ioapic_write(volatile uint32_t *base, unsigned int reg, uint32_t val)
 {
+    unsigned long flags = spin_lock_irq(&g_ioapic_lock);
     base[0] = reg;
     base[4] = val;
+    spin_unlock_irq(&g_ioapic_lock, flags);
 }
 
 static int ioapic_for_gsi(unsigned int gsi, volatile uint32_t **base_out, int *pin_out)

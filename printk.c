@@ -28,8 +28,13 @@ static spinlock_t s_printk_lock = SPINLOCK_INIT;
 
 static void ring_append(char c)
 {
+    /* console_putchar (tty echo from IRQ) appends without s_printk_lock;
+       serialize the prod-index update on klog_lock (flush snapshots
+       under it and never holds it across writes or takes s_printk_lock). */
+    unsigned long flags = spin_lock_irq(&klog_lock);
     klog_ring[klog_prod & (KLOG_RING - 1)] = c;
     klog_prod++;
+    spin_unlock_irq(&klog_lock, flags);
 }
 
 static char klog_snapshot[KLOG_RING];

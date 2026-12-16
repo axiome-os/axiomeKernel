@@ -409,6 +409,8 @@ static void apic_wait_delivery(void)
         hal_cpu_pause();
 }
 
+static spinlock_t s_icr_lock = SPINLOCK_INIT;
+
 static void apic_icr_write(uint32_t dest, uint32_t lo)
 {
     if (s_x2_hw)
@@ -417,9 +419,14 @@ static void apic_icr_write(uint32_t dest, uint32_t lo)
     }
     else
     {
-        /* ICR high first: the low write is what dispatches the IPI. */
+        /* Serialize hi+lo: an IRQ-nested IPI between the two writes
+           would dispatch the outer write's low word to the nested
+           destination (wrong CPU/vector, possibly a lost completion
+           spin in smp_call_function). x2APIC is a single MSR write. */
+        unsigned long flags = spin_lock_irq(&s_icr_lock);
         apic_write(APIC_OFFSET_ICR_HI, dest << 24);
         apic_write(APIC_OFFSET_ICR_LO, lo);
+        spin_unlock_irq(&s_icr_lock, flags);
     }
     apic_wait_delivery();
 }
