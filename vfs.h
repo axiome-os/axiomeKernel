@@ -258,7 +258,7 @@ int vfs_list(const char *path, const char *cwd, struct vfs_dirent *ents, int max
 
 /* Release a vnode returned by vfs_lookup (delegates to the fs). */
 void vfs_release(struct vnode *n);
-void vfs_truncate(struct vnode *n);
+int vfs_truncate(struct vnode *n);
 void vfs_lock(void);
 int vfs_trylock(void); /* 1 acquired, 0 contended (bugcheck dump path) */
 void vfs_unlock(void);

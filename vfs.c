@@ -1735,17 +1735,24 @@ void vfs_release(struct vnode *n)
 }
 
 /* O_TRUNC support: filesystems with a truncate op truncate
-   natively; ramfs-style nodes use the data/size/cap fields. */
-void vfs_truncate(struct vnode *n)
+   natively; ramfs-style nodes use the data/size/cap fields.
+   Returns 0 on success. Filesystems that cannot truncate (FAT32,
+   axiomefs v1, devfs, procfs) return -EINVAL instead of the old
+   behavior of clearing the vnode's size fields while leaving the
+   on-disk content untouched (the file "resurrected" on reopen). */
+int vfs_truncate(struct vnode *n)
 {
-    if (!n) return;
+    if (!n)
+        return -1;
     if (n->sb && n->sb->ops && n->sb->ops->truncate)
     {
         vfs_lock();
-        n->sb->ops->truncate(n->sb, n, 0);
+        int r = n->sb->ops->truncate(n->sb, n, 0);
         vfs_unlock();
-        return;
+        return r;
     }
+    if (!n->sb || n->sb->fs_type != FS_RAMFS)
+        return -1;
     vfs_lock();
     if (n->data) kfree(n->data);
     n->data = 0;
@@ -1753,6 +1760,7 @@ void vfs_truncate(struct vnode *n)
     n->cap = 0;
     n->v_mtime = n->v_ctime = vfs_now_sec();
     vfs_unlock();
+    return 0;
 }
 
 int vfs_mount_ramfs(const char *mountpoint)

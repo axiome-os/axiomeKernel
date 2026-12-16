@@ -1022,8 +1022,20 @@ static uint64_t sys_open(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uin
             vfs_release(n);
             return (uint64_t)-EACCES;
         }
-        if (flags & O_TRUNC)
-            vfs_truncate(n);
+        /* O_TRUNC modifies the file: require write permission even
+           for O_RDONLY opens (previously the write check only ran
+           for O_WRONLY|O_RDWR, so read-only open + O_TRUNC truncated
+           ramfs/AXFS2 files with only MAY_READ). */
+        if ((flags & O_TRUNC) && vfs_check_perms(n, VFS_MAY_WRITE) != 0)
+        {
+            vfs_release(n);
+            return (uint64_t)-EACCES;
+        }
+        if (flags & O_TRUNC && vfs_truncate(n) != 0)
+        {
+            vfs_release(n);
+            return (uint64_t)-EINVAL;
+        }
     }
     else
     {
