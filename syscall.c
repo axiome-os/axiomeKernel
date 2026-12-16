@@ -2685,13 +2685,18 @@ static uint64_t sys_ipc_recv(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
 #define SHM_SLOT 0x800000ULL
 
 struct shm_obj {
-    int id;
+    int id;             /* opaque token: (generation << 16) | slot+1 */
+    int slot;
     int used;
     void *phys;
     uint64_t pages;
     uint32_t refs;      /* shm_attach() callers: frames must live while > 0 */
+    uid_t owner_uid;
+    int owner_pid;
 };
 static struct shm_obj g_shm[SHM_MAX];
+static spinlock_t g_shm_lock = SPINLOCK_INIT;
+static uint32_t g_shm_gen_counter;
 
 static uint64_t sys_shm_create(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
@@ -2701,28 +2706,53 @@ static uint64_t sys_shm_create(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a
         return (uint64_t)-EINVAL;
     uint64_t pages = (bytes + PAGE_SIZE - 1) / PAGE_SIZE;
     /* A segment lives in its own SHM_SLOT (8 MiB). */
-    if (pages > SHM_SLOT / PAGE_SIZE)
+    if (pages == 0 || pages > SHM_SLOT / PAGE_SIZE)
         return (uint64_t)-E2BIG;
-    int s = -1;
+    struct thread *t = sched_current();
+    if (!t)
+        return (uint64_t)-EPERM;
+    /* Reserve a slot under the lock, allocate outside it (zeroing up
+       to 8 MiB should not stall other CPUs), then publish. */
+    unsigned long flags = spin_lock_irq(&g_shm_lock);
+    int slot = -1;
     for (int i = 0; i < SHM_MAX; i++)
-        if (!g_shm[i].used) { s = i; break; }
-    if (s < 0)
+        if (!g_shm[i].used) { slot = i; break; }
+    if (slot < 0)
+    {
+        spin_unlock_irq(&g_shm_lock, flags);
         return (uint64_t)-ENOMEM;
+    }
+    __builtin_memset(&g_shm[slot], 0, sizeof(g_shm[slot]));
+    g_shm[slot].used = 1;
+    g_shm[slot].slot = slot;
+    spin_unlock_irq(&g_shm_lock, flags);
+
     void *phys = pmm_alloc_frames(pages);
     if (!phys)
+    {
+        flags = spin_lock_irq(&g_shm_lock);
+        __builtin_memset(&g_shm[slot], 0, sizeof(g_shm[slot]));
+        spin_unlock_irq(&g_shm_lock, flags);
         return (uint64_t)-ENOMEM;
-    __builtin_memset(&g_shm[s], 0, sizeof(g_shm[s]));
+    }
     /* Zero the data: PMM frames are recycled, and a fresh segment must
        not inherit a previous client's pixels (stale window contents
        showing through in newly created surfaces before first draw). */
     __builtin_memset(phys, 0, (size_t)pages * PAGE_SIZE);
-    g_shm[s].used = 1;
-    /* The id is the slot index + 1, so a freed slot's id is reused by
-       the next create (VA = SHM_BASE + (id - 1) * SHM_SLOT stays valid). */
-    g_shm[s].id = s + 1;
-    g_shm[s].phys = phys;
-    g_shm[s].pages = pages;
-    return (uint64_t)g_shm[s].id;
+
+    flags = spin_lock_irq(&g_shm_lock);
+    g_shm[slot].phys = phys;
+    g_shm[slot].pages = pages;
+    g_shm[slot].owner_uid = t->euid;
+    g_shm[slot].owner_pid = t->pid;
+    /* Opaque token id: slot ids get reused after destroy, so pack a
+       per-create generation with the slot. Guessing another process's
+       current segment id (previously just 1..64) no longer works. */
+    g_shm[slot].id = (int)(((++g_shm_gen_counter & 0x7FFF) << 16) |
+                           (uint32_t)(slot + 1));
+    int id = g_shm[slot].id;
+    spin_unlock_irq(&g_shm_lock, flags);
+    return (uint64_t)id;
 }
 
 /* Returns the shm object for `id`, or 0. */
@@ -2741,11 +2771,20 @@ static uint64_t sys_shm_attach(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a
     struct thread *t = sched_current();
     if (!t)
         return (uint64_t)-EPERM;
-    struct shm_obj *o = shm_obj_find(id);
-    if (!o)
+    struct shm_obj *o;
+    uint64_t phys, seg_pages;
+    int slot;
+    {
+        unsigned long flags = spin_lock_irq(&g_shm_lock);
+        o = shm_obj_find(id);
+        phys = o ? (uint64_t)o->phys : 0;
+        seg_pages = o ? o->pages : 0;
+        slot = o ? o->slot : -1;
+        spin_unlock_irq(&g_shm_lock, flags);
+    }
+    if (!o || phys == 0)
         return (uint64_t)-ENOENT;
-    uint64_t va = SHM_BASE + (uint64_t)(o->id - 1) * SHM_SLOT;
-    uint64_t phys = (uint64_t)o->phys;
+    uint64_t va = SHM_BASE + (uint64_t)slot * SHM_SLOT;
     uint64_t new_pages = 0;
     /* Slot ids are reused after destroy, and this VA may still be mapped
        to the PREVIOUS segment's frames in this process (destroy drops
@@ -2760,9 +2799,9 @@ static uint64_t sys_shm_attach(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a
     {
         uint64_t cur = vmm_virt_to_phys_in(t->mmu, va);
         if (cur != 0 && (cur & ~(uint64_t)0xFFF) != (phys & ~(uint64_t)0xFFF))
-            vmm_unmap_range_in(t->mmu, va, o->pages);
+            vmm_unmap_range_in(t->mmu, va, seg_pages);
     }
-    for (uint64_t p = 0; p < o->pages; p++)
+    for (uint64_t p = 0; p < seg_pages; p++)
     {
         uint64_t vaddr = va + p * PAGE_SIZE;
         /* Idempotent: attaching the same id twice from one process is a
@@ -2783,8 +2822,22 @@ static uint64_t sys_shm_attach(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a
             new_pages++;
         }
     }
-    /* The segment's frames are now referenced by this mapping. */
-    o->refs++;
+    /* Count one reference per attach that actually created a mapping
+       (the old code bumped refs on every idempotent re-attach, so
+       segments leaked permanently after N attaches). The object may
+       have been destroyed meanwhile; refs++ under lock is harmless
+       on a cleared slot (destroy memsets under the same lock, so the
+       object is either still valid here or already reused - in the
+       reused case this attaches a reference to the new segment in
+       the same slot, which the caller's VA mapping also references
+       only if phys matched; phys was snapshot-checked). */
+    if (new_pages)
+    {
+        unsigned long flags = spin_lock_irq(&g_shm_lock);
+        if (o->used && o->phys == (void *)(uintptr_t)phys)
+            o->refs++;
+        spin_unlock_irq(&g_shm_lock, flags);
+    }
     return va;
 }
 
@@ -2793,10 +2846,22 @@ static uint64_t sys_shm_destroy(uint64_t a1, uint64_t a2, uint64_t a3,
 {
     (void)a2; (void)a3; (void)a4; (void)a5;
     int id = (int)a1;
+    struct thread *t = sched_current();
+    unsigned long flags = spin_lock_irq(&g_shm_lock);
     for (int i = 0; i < SHM_MAX; i++)
     {
         if (!g_shm[i].used || g_shm[i].id != id)
             continue;
+        /* Owner-only destroy (creator pid/uid, or SYSTEM): previously
+           any process could destroy any segment by guessing ids
+           1..64, freeing frames other processes still mapped. */
+        if (!t || (t->pid != g_shm[i].owner_pid &&
+                   t->euid != g_shm[i].owner_uid &&
+                   t->role != ROLE_SYSTEM))
+        {
+            spin_unlock_irq(&g_shm_lock, flags);
+            return (uint64_t)-EPERM;
+        }
         if (g_shm[i].refs > 0)
         {
             /* Another process still maps this segment: keep the frames
@@ -2804,13 +2869,45 @@ static uint64_t sys_shm_destroy(uint64_t a1, uint64_t a2, uint64_t a3,
                read for those mappings). */
             g_shm[i].refs--;
             if (g_shm[i].refs > 0)
+            {
+                spin_unlock_irq(&g_shm_lock, flags);
                 return 0;
+            }
         }
-        pmm_free_frames(g_shm[i].phys, g_shm[i].pages);
-        __builtin_memset(&g_shm[i], 0, sizeof(g_shm[i]));
-        return 0;
+        {
+            void *phys = g_shm[i].phys;
+            uint64_t pages = g_shm[i].pages;
+            __builtin_memset(&g_shm[i], 0, sizeof(g_shm[i]));
+            spin_unlock_irq(&g_shm_lock, flags);
+            if (phys)
+                pmm_free_frames(phys, pages);
+            return 0;
+        }
     }
+    spin_unlock_irq(&g_shm_lock, flags);
     return (uint64_t)-ENOENT;
+}
+
+/* Called from thread teardown: drop this thread's ownership claims.
+   Segments it attached but did not own keep their frames (other
+   processes may map them; there is no detach syscall yet), and
+   ownerless segments become destroyable by nobody - the pre-existing
+   immortal-segment behavior, now without leaking the refs count. */
+void shm_thread_exit(struct thread *t)
+{
+    if (!t)
+        return;
+    unsigned long flags = spin_lock_irq(&g_shm_lock);
+    for (int i = 0; i < SHM_MAX; i++)
+    {
+        if (g_shm[i].used && g_shm[i].owner_pid == t->pid)
+        {
+            g_shm[i].owner_pid = -1;
+            if (g_shm[i].refs > 0)
+                g_shm[i].refs--;
+        }
+    }
+    spin_unlock_irq(&g_shm_lock, flags);
 }
 
 static uint64_t sys_fcntl(uint64_t a1, uint64_t a2, uint64_t a3,

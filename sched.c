@@ -966,8 +966,11 @@ int sched_thread_registered(struct thread *t, int pid)
 
 /* Free a zombie's resources (list unlinking is the caller's job, under
    s_sched_lock). */
+extern void shm_thread_exit(struct thread *t);
+
 static void thread_free_zombie(struct thread *z)
 {
+    shm_thread_exit(z);
     if (z->stack_base)
     {
         uint64_t stack_frames = (THREAD_STACK_SIZE + PAGE_SIZE - 1) / PAGE_SIZE;
