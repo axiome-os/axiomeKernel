@@ -2,6 +2,7 @@
 #include "io.h"
 #include "printk.h"
 #include "mutex.h"
+#include "clock.h"
 
 /* Serializes every block transfer. ATA PIO command sequences (register
    setup + DRQ polling + data port) are not atomic: two CPUs (or a thread
@@ -63,6 +64,27 @@ static int wait_ready(uint16_t base, uint16_t ctrl)
         if (timeout-- == 0) return -1;
     } while (s & ST_BSY);
     return (s & ST_ERR) ? -1 : 0;
+}
+
+/* Time-bounded ready wait for long commands (FLUSH CACHE): the
+   count-based budget in wait_ready burns through a million fast
+   emulated port reads in well under a millisecond, while a real
+   flush (host fsync on QEMU, platter cache drain on hardware)
+   legitimately takes milliseconds - observed status=BSY at count
+   exhaustion on QEMU PIIX3, failing every other AXFS2 commit. */
+static int wait_ready_timed(uint16_t base, uint16_t ctrl, uint64_t timeout_ns)
+{
+    uint64_t deadline = clock_mono_ns() + timeout_ns;
+    uint8_t s;
+    for (;;)
+    {
+        s = inb(base + REG_STATUS);
+        if (!(s & ST_BSY))
+            return (s & ST_ERR) ? -1 : 0;
+        if (clock_mono_ns() >= deadline)
+            return -1;
+        __asm__ volatile("pause" ::: "memory");
+    }
 }
 
 static int wait_drq(uint16_t base, uint16_t ctrl)
@@ -425,12 +447,12 @@ static int blk_flush_unlocked(struct block_dev *bd)
     {
         uint16_t base = base_port(bd->bus);
         uint16_t ctrl = ctrl_port(bd->bus);
-        if (wait_ready(base, ctrl) != 0)
+        if (wait_ready_timed(base, ctrl, 5000000000ULL) != 0)
             return -1;
         outb(base + REG_DRIVE, (uint8_t)(0xE0 | (bd->drive << 4)));
         ata_delay_400ns(ctrl);
         outb(base + REG_CMD, CMD_FLUSH_CACHE);
-        return wait_ready(base, ctrl);
+        return wait_ready_timed(base, ctrl, 5000000000ULL);
     }
 }
 
