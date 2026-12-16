@@ -1462,7 +1462,7 @@ int sched_kill_thread(struct thread *victim, int sig)
         return -EINVAL;
     if (sched_is_protected(victim))
         return -EPERM;
-    victim->sig_pending |= (1ULL << sig);
+    __atomic_fetch_or(&victim->sig_pending, (1ULL << sig), __ATOMIC_RELEASE);
     if (victim->state == THREAD_BLOCKED)
         sched_wake(victim);
     struct cpu *me = cpu_current();

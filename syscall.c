@@ -2193,7 +2193,7 @@ static uint64_t sys_kill(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uin
         }
         if (pid == 0)
         {
-            self->sig_pending |= (1ULL << sig);
+            __atomic_fetch_or(&self->sig_pending, (1ULL << sig), __ATOMIC_RELEASE);
             return 0;
         }
         if (pid == -1)
@@ -2503,7 +2503,8 @@ static uint64_t sys_chown(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, ui
    down (sched_exit does not return). */
 static int deliver_signal_ctx(struct thread *t, struct sigframe *ctx)
 {
-    uint64_t pending = t->sig_pending & ~t->sig_mask;
+    uint64_t pending = __atomic_load_n(&t->sig_pending, __ATOMIC_ACQUIRE) &
+                       ~t->sig_mask;
     if (!pending)
         return 0;
     int sig = 0;
@@ -2512,7 +2513,7 @@ static int deliver_signal_ctx(struct thread *t, struct sigframe *ctx)
     if (!sig)
         return 0;
 
-    t->sig_pending &= ~((uint64_t)1 << sig);
+    __atomic_fetch_and(&t->sig_pending, ~((uint64_t)1 << sig), __ATOMIC_ACQ_REL);
     struct sigaction *sa = &t->sig_actions[sig];
 
     if (sig == SIGKILL) { sched_exit(137); return 1; }

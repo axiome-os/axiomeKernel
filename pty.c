@@ -331,10 +331,12 @@ long pty_write_master(int idx, const void *buf, size_t len)
             if (b == 3 && (s->iflag & PTY_IFLAG_ISIG))
             {
                 if (s->fg_pid > 0)
-                    sig_target = sched_find_by_pid(s->fg_pid);
+                    sig_target = sched_find_by_pid_held(s->fg_pid);
                 if (!sig_target)
                 {
                     sig_target = s->wait_slave_reader;
+                    if (sig_target)
+                        sched_thread_get(sig_target);
                     s->wait_slave_reader = 0;
                 }
                 else if (s->wait_slave_reader == sig_target)
@@ -401,8 +403,10 @@ long pty_write_master(int idx, const void *buf, size_t len)
     }
     if (sig_target)
     {
-        sig_target->sig_pending |= (1ULL << SIGINT);
+        __atomic_fetch_or(&sig_target->sig_pending, (1ULL << SIGINT),
+                          __ATOMIC_RELEASE);
         sched_wake(sig_target);
+        sched_thread_put(sig_target);
     }
     if (wake_reader)
         sched_wake(wake_reader);
