@@ -2797,8 +2797,21 @@ static uint64_t sys_shm_create(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a
        to 8 MiB should not stall other CPUs), then publish. */
     unsigned long flags = spin_lock_irq(&g_shm_lock);
     int slot = -1;
+    int mine = 0;
     for (int i = 0; i < SHM_MAX; i++)
-        if (!g_shm[i].used) { slot = i; break; }
+    {
+        if (!g_shm[i].used && slot < 0)
+            slot = i;
+        else if (g_shm[i].used && g_shm[i].owner_pid == t->pid)
+            mine++;
+    }
+    /* Per-owner segment cap (the global 64 slots / 512 MiB were
+       allocatable by a single process). */
+    if (mine >= 16)
+    {
+        spin_unlock_irq(&g_shm_lock, flags);
+        return (uint64_t)-ENOMEM;
+    }
     if (slot < 0)
     {
         spin_unlock_irq(&g_shm_lock, flags);
