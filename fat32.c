@@ -411,20 +411,44 @@ static int fat_set_entry(struct fat32_state *st, uint32_t cluster, uint32_t valu
     uint64_t fat_offset = (uint64_t)cluster * 4;
     uint32_t fat_sec = st->fat_lba + (uint32_t)(fat_offset / st->byts_per_sec);
     uint32_t off = (uint32_t)(fat_offset % st->byts_per_sec);
+    uint32_t saved_old = 0;
+    int have_old = 0;
     for (uint32_t copy = 0; copy < st->num_fats; copy++)
     {
         uint8_t sec[512];
         uint32_t lba = fat_sec + copy * st->fatsz32;
         if (fat_read_sectors(st, lba, 1, sec) != 0)
-            return -1;
+            goto rollback;
         uint32_t old;
         __builtin_memcpy(&old, sec + off, 4);
+        if (!have_old)
+        {
+            saved_old = old;
+            have_old = 1;
+        }
         uint32_t nv = (old & 0xF0000000u) | (value & 0x0FFFFFFFu);
         __builtin_memcpy(sec + off, &nv, 4);
         if (fat_write_sectors(st, lba, 1, sec) != 0)
-            return -1;
+            goto rollback;
     }
     return 0;
+
+rollback:
+    /* Restore the previous entry in every copy already written so a
+       mid-sequence failure cannot leave FAT copies diverged. */
+    if (have_old)
+    {
+        for (uint32_t copy = 0; copy < st->num_fats; copy++)
+        {
+            uint8_t sec[512];
+            uint32_t lba = fat_sec + copy * st->fatsz32;
+            if (fat_read_sectors(st, lba, 1, sec) != 0)
+                continue;
+            __builtin_memcpy(sec + off, &saved_old, 4);
+            fat_write_sectors(st, lba, 1, sec);
+        }
+    }
+    return -1;
 }
 
 /* Allocate one cluster: scan FAT1 for a free entry, mark it EOC in every
@@ -447,14 +471,17 @@ static uint32_t fat_alloc_cluster(struct fat32_state *st)
             __builtin_memcpy(&val, sec + i * 4, 4);
             if ((val & 0x0FFFFFFFu) != 0)
                 continue;
-            if (fat_set_entry(st, cluster, 0x0FFFFFF8u) != 0)
-                return 0;
+            /* Zero BEFORE marking in the FAT: a zero-write failure used
+               to leak the freshly-marked cluster (allocated but
+               unreachable). Zeroing a still-free cluster is harmless. */
             uint8_t zero[512];
             memset(zero, 0, sizeof(zero));
             uint64_t lba = (uint64_t)st->data_start + (uint64_t)(cluster - 2) * st->sec_per_clus;
             for (uint32_t k = 0; k < st->sec_per_clus; k++)
                 if (fat_write_sectors(st, (lba + k), 1, zero) != 0)
                     return 0;
+            if (fat_set_entry(st, cluster, 0x0FFFFFF8u) != 0)
+                return 0;
             return cluster;
         }
     }
@@ -490,7 +517,10 @@ static uint32_t fat_chain_at(struct fat32_state *st, struct fat_inode *ino,
             if (!nc)
                 return 0;
             if (fat_set_entry(st, clus, nc) != 0)
+            {
+                fat_set_entry(st, nc, 0);   /* hand the cluster back */
                 return 0;
+            }
             clus = nc;
         }
         else
