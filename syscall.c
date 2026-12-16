@@ -1695,10 +1695,23 @@ static int try_exec_path(const char *path, int argc, char **argv)
        (mode-000 ELFs ran). Check execute permission here too. */
     {
         struct thread *t = sched_current();
-        struct vnode *n = vfs_lookup(path, t ? t->cwd : "/");
-        if (!n || vfs_check_perms(n, VFS_MAY_EXEC) != 0)
+        struct vnode *n = 0;
+        /* Brief retry on lookup miss: early-boot spawns on SMP
+           occasionally race the rootfs mount/cache warmup and miss a
+           file that vfs_read_file (from "/") would find a moment
+           later; a single-shot spawn failure here is user-visible
+           (e.g. the display server never starting). */
+        for (int attempt = 0; attempt < 3 && !n; attempt++)
         {
-            if (n) vfs_release(n);
+            n = vfs_lookup(path, t ? t->cwd : "/");
+            if (!n)
+                sched_yield();
+        }
+        if (!n)
+            return -1;   /* not found: caller tries the next path */
+        if (vfs_check_perms(n, VFS_MAY_EXEC) != 0)
+        {
+            vfs_release(n);
             printk("SPAWN: exec permission denied for '%s'\n", path);
             return -1;
         }
