@@ -444,33 +444,48 @@ static int sched_migrate_to(struct thread *t, uint32_t to)
 {
     if (!t || t->cpu_id < 0 || (uint32_t)t->cpu_id >= cpu_count())
         return -1;
-    if (to == (uint32_t)t->cpu_id)
-        return (int)to;
-    struct cpu *from = &g_cpus[t->cpu_id];
+    if (to >= cpu_count())
+        return -1;
 
-    /* Lock both runqueues in ascending id order (sched lock order).
-       Preempt-disable around the move: callers may run with IF on and
-       plain rq locks, and a timer yield mid-move would switch away
-       with locks held. The tick's trylock sleep-scan makes this
-       deadlock-free (it skips rather than spins). */
-    struct cpu *lo = to < (uint32_t)t->cpu_id ? &g_cpus[to] : from;
-    struct cpu *hi = to < (uint32_t)t->cpu_id ? from : &g_cpus[to];
-    cpu_preempt_disable();
-    unsigned long lo_flags = spin_lock_irq(&lo->rq.lock);
-    unsigned long hi_flags = spin_lock_irq(&hi->rq.lock);
-    if (t->state == THREAD_READY || t->state == THREAD_BLOCKED)
+    /* Lock both runqueues in ascending id order (sched lock order),
+       preempt-disabled (a timer yield mid-move would switch away
+       with locks held; the tick's trylock sleep-scan skips rather
+       than spins). t->cpu_id is re-read and revalidated under both
+       locks: a concurrent steal/migrate in the gap used to make
+       rq_remove_locked splice the new list while fixing the old
+       CPU's head, corrupting both queues. Retry on mismatch. */
+    for (;;)
     {
-        rq_remove_locked(from, t);
-        t->cpu_id = (int)to;
-        if (t->vruntime < s_min_vruntime[to])
-            t->vruntime = s_min_vruntime[to];
-        rq_insert_locked(&g_cpus[to], t);
-        g_cpus[to].migrations++;
+        int from_id = t->cpu_id;
+        if ((uint32_t)from_id == to)
+            return (int)to;
+        struct cpu *from = &g_cpus[from_id];
+        struct cpu *lo = to < (uint32_t)from_id ? &g_cpus[to] : from;
+        struct cpu *hi = to < (uint32_t)from_id ? from : &g_cpus[to];
+        cpu_preempt_disable();
+        unsigned long lo_flags = spin_lock_irq(&lo->rq.lock);
+        unsigned long hi_flags = spin_lock_irq(&hi->rq.lock);
+        if (t->cpu_id != from_id)
+        {
+            spin_unlock_irq(&hi->rq.lock, hi_flags);
+            spin_unlock_irq(&lo->rq.lock, lo_flags);
+            cpu_preempt_enable();
+            continue;
+        }
+        if (t->state == THREAD_READY || t->state == THREAD_BLOCKED)
+        {
+            rq_remove_locked(from, t);
+            t->cpu_id = (int)to;
+            if (t->vruntime < s_min_vruntime[to])
+                t->vruntime = s_min_vruntime[to];
+            rq_insert_locked(&g_cpus[to], t);
+            g_cpus[to].migrations++;
+        }
+        spin_unlock_irq(&hi->rq.lock, hi_flags);
+        spin_unlock_irq(&lo->rq.lock, lo_flags);
+        cpu_preempt_enable();
+        return (int)to;
     }
-    spin_unlock_irq(&hi->rq.lock, hi_flags);
-    spin_unlock_irq(&lo->rq.lock, lo_flags);
-    cpu_preempt_enable();
-    return (int)to;
 }
 
 /* Move a READY/BLOCKED thread to the least-loaded affine CPU. Returns
