@@ -43,6 +43,11 @@ struct mbuf *mbuf_alloc0(void);
 /* Free an mbuf back to the pool (decrements refcount; frees when 0). */
 void mbuf_free(struct mbuf *m);
 
+/* Free only this mbuf, detaching (not freeing) its next_seg chain.
+   For consumers that walk a fragment chain node by node (tcp_recv):
+   mbuf_free() on the head frees the whole chain under them. */
+void mbuf_free_single(struct mbuf *m);
+
 /* Increment refcount. */
 void mbuf_ref(struct mbuf *m);
 

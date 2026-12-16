@@ -65,33 +65,60 @@ struct mbuf *mbuf_alloc0(void)
     return m;
 }
 
-void mbuf_free(struct mbuf *m)
+/* Link one detached mbuf onto the free list. Caller holds g_mbuf_lock
+   and has already saved/detached any next_seg it still needs. */
+static void mbuf_link_free_locked(struct mbuf *m)
+{
+    m->next_seg = 0;
+    m->refcount = 1;
+    m->len = 0;
+    m->data_off = 0;
+    m->next = g_mbuf_free;
+    g_mbuf_free = m;
+}
+
+void mbuf_free_single(struct mbuf *m)
 {
     if (!m) return;
+    unsigned long flags = spin_lock_irq(&g_mbuf_lock);
     if (m->refcount > 1)
     {
         m->refcount--;
+        spin_unlock_irq(&g_mbuf_lock, flags);
         return;
     }
-    /* Free any chained segments first. */
-    while (m->next_seg)
-    {
-        struct mbuf *seg = m->next_seg;
-        m->next_seg = seg->next_seg;
-        seg->refcount = 1;
-        seg->next = g_mbuf_free;
-        g_mbuf_free = seg;
-    }
-    m->refcount = 1;
+    mbuf_link_free_locked(m);
+    spin_unlock_irq(&g_mbuf_lock, flags);
+}
+
+void mbuf_free(struct mbuf *m)
+{
+    if (!m) return;
+    /* Whole chain under one lock hold. The old code linked segment
+       nodes into g_mbuf_free unlocked: a concurrent mbuf_alloc could
+       pop a segment mid-link and have it linked twice (double alloc). */
     unsigned long flags = spin_lock_irq(&g_mbuf_lock);
-    m->next = g_mbuf_free;
-    g_mbuf_free = m;
+    if (m->refcount > 1)
+    {
+        m->refcount--;
+        spin_unlock_irq(&g_mbuf_lock, flags);
+        return;
+    }
+    struct mbuf *seg = m->next_seg;
+    mbuf_link_free_locked(m);
+    while (seg)
+    {
+        struct mbuf *next = seg->next_seg;
+        mbuf_link_free_locked(seg);
+        seg = next;
+    }
     spin_unlock_irq(&g_mbuf_lock, flags);
 }
 
 void mbuf_ref(struct mbuf *m)
 {
-    if (m) m->refcount++;
+    if (m)
+        __atomic_fetch_add(&m->refcount, 1, __ATOMIC_ACQ_REL);
 }
 
 struct mbuf *mbuf_clone(struct mbuf *m)

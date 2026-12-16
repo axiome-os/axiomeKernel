@@ -405,7 +405,9 @@ int tcp_recv(int sock, void *buf, size_t max)
         {
             consumed -= m->len;
             ts->rx_buf = m->next_seg;
-            mbuf_free(m);
+            /* Detach before freeing: mbuf_free(m) would free the whole
+               remaining chain, leaving rx_buf dangling into the pool. */
+            mbuf_free_single(m);
         }
         else
         {
@@ -449,7 +451,7 @@ int tcp_close(int sock)
     {
         struct mbuf *m = snap.rx_buf;
         snap.rx_buf = m->next_seg;
-        mbuf_free(m);
+        mbuf_free_single(m); /* detach: snap.rx_buf still walks the chain */
     }
     snap.rx_len = 0;
 
@@ -478,6 +480,14 @@ void tcp_rx(struct netdev *dev, ip4_addr_t src, ip4_addr_t dst, struct mbuf *m)
     uint16_t wnd = be16toh(th->window);
     int ihl = ((th->data_off >> 4) & 0x0F) * 4;
 
+    /* Validate before subtracting: ihl>m->len underflowed payload_len
+       to ~2^64, wrapped past the rx_len cap, and copied kernel memory
+       out to userspace on recv. ihl<20 reinterprets header bytes. */
+    if (ihl < TCP_HDR_LEN || (size_t)ihl > m->len)
+    {
+        mbuf_free(m);
+        return;
+    }
     size_t payload_len = m->len - ihl;
     m->data_off += ihl;
     m->len = payload_len;

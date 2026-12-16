@@ -112,7 +112,8 @@ void ipv4_rx(struct netdev *dev, struct mbuf *m)
     struct ipv4_hdr *iph = (struct ipv4_hdr *)(m->data + m->data_off);
 
     int ihl = (iph->ver_ihl & 0x0F) * 4;
-    if (iph->ver_ihl >> 4 != 4 || m->len < (size_t)ihl)
+    if (iph->ver_ihl >> 4 != 4 || ihl < IP_HDR_MIN_LEN ||
+        m->len < (size_t)ihl)
     {
         mbuf_free(m);
         return;
