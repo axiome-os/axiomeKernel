@@ -509,6 +509,34 @@ static int ramfs_create(struct vfs_super *sb, const char *relpath, int type)
     return 0;
 }
 
+/* Free a detached ramfs node (v_nlink==0, no tree entry). Pipe ends
+   still open are marked dead and freed by the pipe close path. */
+static void ramfs_free_detached(struct vnode *n)
+{
+    if (!n || n == g_root)
+        return;
+    if (n->type == VFS_FIFO && n->priv)
+    {
+        struct pipe *p = (struct pipe *)n->priv;
+        if (p->nreaders == 0 && p->nwriters == 0)
+        {
+            if (p->buf) kfree(p->buf);
+            kfree(p);
+        }
+        else
+            p->dead = 1;   /* free when the last fd is closed */
+        n->priv = 0;
+    }
+    if (n->data) kfree(n->data);
+    kfree(n);
+}
+
+/* Drop one hard link (vfs_lock held). The node is freed only when it
+   is both unlinked and unreferenced: an open-but-unlinked file stays
+   alive until the last vfs_release (ramfs_inode_free), instead of
+   the old behavior of freeing under live open fds (UAF). */
+static void ramfs_unlink_locked(struct vnode *n);
+
 static int ramfs_remove(struct vfs_super *sb, const char *relpath)
 {
     const char *slash = 0;
@@ -536,31 +564,19 @@ static int ramfs_remove(struct vfs_super *sb, const char *relpath)
         parent->children[j] = parent->children[j + 1];
     parent->nchildren--;
     parent->v_mtime = parent->v_ctime = vfs_now_sec();
-    if (n->v_nlink > 1)
-    {
-        n->v_nlink--;          /* other hard links keep the inode alive */
-        return 0;
-    }
-    if (n->type == VFS_FIFO && n->priv)
-    {
-        struct pipe *p = (struct pipe *)n->priv;
-        if (p->nreaders == 0 && p->nwriters == 0)
-        {
-            if (p->buf) kfree(p->buf);
-            kfree(p);
-        }
-        else
-            p->dead = 1;   /* free when the last fd is closed */
-        n->priv = 0;
-    }
-    if (n->data) kfree(n->data);
-    kfree(n);
+    ramfs_unlink_locked(n);
     return 0;
 }
 
 static void ramfs_inode_free(struct vnode *n)
 {
-    (void)n; /* ramfs inodes are tree-resident; never freed via lookup */
+    /* Called by vfs_release when refcount reaches 0. Tree-resident
+       nodes (nlink > 0) are owned by the tree; detached nodes
+       (nlink == 0, unlinked while open) die here. */
+    if (!n || n == g_root)
+        return;
+    if (n->v_nlink == 0)
+        ramfs_free_detached(n);
 }
 
 static struct vfs_fops g_ramfs_ops = {
@@ -847,27 +863,17 @@ struct vnode *vfs_lookup_ex(const char *path, const char *cwd, int follow)
    ones. All return 0 or a negative errno. Locks are never held
    across function returns that re-enter the VFS. */
 
-/* Drop one hard link to a ramfs inode (vfs_lock held); frees at zero. */
+/* Drop one hard link to a ramfs inode (vfs_lock held); frees at zero
+   links AND zero open references. */
 static void ramfs_unlink_locked(struct vnode *n)
 {
     if (n->v_nlink == 0)
         n->v_nlink = 1;
     if (--n->v_nlink > 0)
         return;
-    if (n->type == VFS_FIFO && n->priv)
-    {
-        struct pipe *p = (struct pipe *)n->priv;
-        if (p->nreaders == 0 && p->nwriters == 0)
-        {
-            if (p->buf) kfree(p->buf);
-            kfree(p);
-        }
-        else
-            p->dead = 1;
-        n->priv = 0;
-    }
-    if (n->data) kfree(n->data);
-    kfree(n);
+    if (n->refcount > 0)
+        return; /* unlinked but open: ramfs_inode_free at last release */
+    ramfs_free_detached(n);
 }
 
 /* Detach the entry `name` from `parent` (vfs_lock held). Returns its node
