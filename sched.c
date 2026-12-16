@@ -1024,8 +1024,9 @@ void sched_thread_put(struct thread *t)
         /* Over-put or live thread at zero: leak rather than corrupt.
            Main/idle threads only reach here on a refcount bug (their
            initial ref is never dropped). */
-        printk("SCHED BUG: thread refcount underflow pid=%d state=%d\n",
-               t->pid, t->state);
+        printk("SCHED BUG: thread refcount underflow pid=%d state=%d n=%d caller=%p t=%p ppid=%d exit=%d name=%s\n",
+               t->pid, t->state, n, __builtin_return_address(0), (void *)t,
+               t->parent_pid, t->exit_status, t->name);
         return;
     }
     if (t == sched_current())
@@ -1246,7 +1247,11 @@ void sched_exit(int status)
     if (!self)
         return;
 
-    self->state = THREAD_ZOMBIE;
+    /* NOTE: state=THREAD_ZOMBIE is only assigned at unlink time below.
+       Assigning it here (pre-unlink, IRQs on) let a timer IRQ's yield
+       path resurrect the exiting thread to THREAD_RUNNING while it was
+       still current+in-rq, linking a RUNNING "zombie" (observed in
+       testing: refcount guard tripped on the dhcp thread). */
     self->exit_status = status;
     lockdebug_thread_exit(self);
     /* Release held kernel mutexes: waiters must not sleep forever
@@ -1266,6 +1271,7 @@ void sched_exit(int status)
     spin_lock(&s_sched_lock);
     spin_lock(&cpu->rq.lock);
     rq_remove_locked(cpu, self);
+    self->state = THREAD_ZOMBIE;
     self->next = s_zombie_head;
     s_zombie_head = self;
     spin_unlock(&cpu->rq.lock);
