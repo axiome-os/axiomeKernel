@@ -14,6 +14,7 @@
 #include "smp.h"
 #include "spinlock.h"
 #include "lockdebug.h"
+#include "mutex.h"
 extern void mce_process_pending(void);
 extern void sock_ref_entry(int entry);
 extern void sock_release_entry(int entry);
@@ -1247,6 +1248,9 @@ void sched_exit(int status)
     self->state = THREAD_ZOMBIE;
     self->exit_status = status;
     lockdebug_thread_exit(self);
+    /* Release held kernel mutexes: waiters must not sleep forever
+       on a dead owner (the mutex would stay locked forever). */
+    mutex_release_all_held(self);
     thread_close_fds(self);
     klog("Sched: '%s' (pid=%d) exiting status=%d\n", self->name, self->pid, status);
 

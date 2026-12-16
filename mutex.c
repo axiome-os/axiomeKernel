@@ -1,5 +1,37 @@
 #include "mutex.h"
 
+#define BOOT_SENTINEL ((struct thread *)(uintptr_t)1)
+
+/* Held-list maintenance: only the owner thread touches its own list
+   (acquire/release/exit all run on the owner), so no locking needed. */
+static void held_push(struct thread *me, mutex_t *m)
+{
+    if (!me || me == BOOT_SENTINEL)
+        return;
+    m->next_held = me->held_head;
+    me->held_head = m;
+}
+
+static void held_remove(struct thread *me, mutex_t *m)
+{
+    if (!me || me == BOOT_SENTINEL)
+        return;
+    mutex_t **pp = &me->held_head;
+    while (*pp && *pp != m)
+        pp = &(*pp)->next_held;
+    if (*pp == m)
+        *pp = m->next_held;
+    m->next_held = 0;
+}
+
+void mutex_release_all_held(struct thread *me)
+{
+    if (!me || me == BOOT_SENTINEL)
+        return;
+    while (me->held_head)
+        mutex_unlock(me->held_head);
+}
+
 void mutex_lock(mutex_t *m)
 {
     struct thread *me = sched_current();
@@ -15,6 +47,7 @@ void mutex_lock(mutex_t *m)
         {
             m->owner = me;
             me->blocked_lock = 0;
+            held_push(me, m);
             spin_unlock_irq(&m->lock, flags);
             return;
         }
@@ -89,6 +122,7 @@ void mutex_unlock(mutex_t *m)
         spin_unlock_irq(&m->lock, flags);
         return;
     }
+    held_remove(me, m);
     m->owner = 0;
     struct thread *next = m->wait_head;
     if (next)
@@ -113,6 +147,8 @@ int mutex_trylock(mutex_t *m)
     }
     struct thread *me = sched_current();
     m->owner = me ? me : (struct thread *)(uintptr_t)1;
+    if (me)
+        held_push(me, m);
     spin_unlock_irq(&m->lock, flags);
     return 1;
 }

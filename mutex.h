@@ -17,12 +17,16 @@ typedef struct mutex {
     struct thread *owner;
     struct thread *wait_head;
     struct thread *wait_tail;
+    struct mutex *next_held;  /* linkage on owner's held list */
 } mutex_t;
 
-#define MUTEX_INIT { SPINLOCK_INIT, 0, 0, 0 }
+#define MUTEX_INIT { SPINLOCK_INIT, 0, 0, 0, 0 }
 
 void mutex_lock(mutex_t *m);
 void mutex_unlock(mutex_t *m);
+/* Release every mutex held by `me` (thread exit): waiters must not
+   sleep forever on a dead owner. Called from sched_exit. */
+void mutex_release_all_held(struct thread *me);
 int mutex_trylock(mutex_t *m);
 
 #endif
