@@ -119,6 +119,8 @@ struct xhci_mutex {
     spinlock_t guard;
     struct thread *owner;
     int depth;
+    struct thread *wait_head;
+    struct thread *wait_tail;
 };
 
 #define XHCI_BOOT_OWNER ((struct thread *)(uintptr_t)1)
@@ -129,6 +131,12 @@ static struct thread *xhci_mutex_me(void)
     return me ? me : XHCI_BOOT_OWNER;
 }
 
+/* Owner-recursive mutex with a real sleep queue. The old version
+   yield-spun: correct only while the holder stayed runnable in its
+   poll loop, and it burned a CPU (with priority-inversion/starvation
+   risk against a low-priority holder). Waiters now block via the
+   prepare/plan pattern (blocked_lock marks queue membership, as in
+   kernel/mutex.c) and the unlocker wakes the FIFO head. */
 static void xhci_mutex_lock(struct xhci_mutex *m)
 {
     struct thread *me = xhci_mutex_me();
@@ -137,6 +145,7 @@ static void xhci_mutex_lock(struct xhci_mutex *m)
         if (!m->owner) {
             m->owner = me;
             m->depth = 1;
+            me->blocked_lock = 0;
             spin_unlock_irq(&m->guard, flags);
             return;
         }
@@ -145,20 +154,69 @@ static void xhci_mutex_lock(struct xhci_mutex *m)
             spin_unlock_irq(&m->guard, flags);
             return;
         }
-        spin_unlock_irq(&m->guard, flags);
-        if (sched_current())
-            sched_yield();
-        else
+        if (me == XHCI_BOOT_OWNER)
+        {
+            /* Pre-scheduler: serial boot path, spin briefly. */
+            spin_unlock_irq(&m->guard, flags);
             hal_cpu_pause();
+            continue;
+        }
+        if (me->blocked_lock != m)
+        {
+            me->wait_next = 0;
+            if (m->wait_tail)
+                m->wait_tail->wait_next = me;
+            else
+                m->wait_head = me;
+            m->wait_tail = me;
+            me->blocked_lock = m;
+        }
+        sched_prepare_block();
+        spin_unlock_irq(&m->guard, flags);
+        sched_suspend_preblocked();
+        /* Woken (unlock or signal): unlink if still queued. */
+        flags = spin_lock_irq(&m->guard);
+        if (me->blocked_lock == m)
+        {
+            struct thread **pp = &m->wait_head;
+            struct thread *prev = 0;
+            while (*pp && *pp != me)
+            {
+                prev = *pp;
+                pp = &(*pp)->wait_next;
+            }
+            if (*pp == me)
+            {
+                *pp = me->wait_next;
+                if (m->wait_tail == me)
+                    m->wait_tail = prev;
+                me->wait_next = 0;
+            }
+            me->blocked_lock = 0;
+        }
+        spin_unlock_irq(&m->guard, flags);
     }
 }
 
 static void xhci_mutex_unlock(struct xhci_mutex *m)
 {
+    struct thread *next = 0;
     unsigned long flags = spin_lock_irq(&m->guard);
     if (m->owner == xhci_mutex_me() && m->depth > 0 && --m->depth == 0)
+    {
         m->owner = 0;
+        next = m->wait_head;
+        if (next)
+        {
+            m->wait_head = next->wait_next;
+            if (!m->wait_head)
+                m->wait_tail = 0;
+            next->wait_next = 0;
+        }
+    }
     spin_unlock_irq(&m->guard, flags);
+    if (next)
+        sched_wake(next);
 }
 
 #define DEV_TYPE_NONE 0
@@ -601,7 +659,7 @@ static void xhci_irq_handler(void *ctx, void *frame)
         goto eoi;
     }
     xhci_ack_irq(c);
-    c->irq_pending = 1;
+    __atomic_store_n(&c->irq_pending, 1, __ATOMIC_RELEASE);
     /* Wakeup polling: event ring will be drained by transfer_wait/command
        which already calls event_current. No extra work here to keep IRQ fast. */
 eoi:
@@ -663,7 +721,7 @@ static int xhci_setup_irq(struct xhci_controller *c, struct pci_device *pdev)
             c->irq_vector = vector;
             c->irq_gsi = 0;
             c->irq_enabled = 1;
-            c->irq_pending = 0;
+            __atomic_store_n(&c->irq_pending, 0, __ATOMIC_RELEASE);
             /* Enable interrupter + HC INTE */
             {
                 volatile uint8_t *ir = c->runtime + 0x20;
@@ -699,7 +757,7 @@ static int xhci_setup_irq(struct xhci_controller *c, struct pci_device *pdev)
     c->irq_vector = vector;
     c->irq_gsi = (uint8_t)gsi;
     c->irq_enabled = 1;
-    c->irq_pending = 0;
+    __atomic_store_n(&c->irq_pending, 0, __ATOMIC_RELEASE);
     /* Now enable interrupter and HC INTE */
     {
         volatile uint8_t *ir = c->runtime + 0x20;
@@ -757,8 +815,8 @@ static int command_unlocked(struct xhci_controller *c, uint64_t parameter,
                 break;
             if ((guard & 0xFF) == 0) {
                 hal_cpu_pause();
-                if (c->irq_enabled && c->irq_pending) {
-                    c->irq_pending = 0;
+                if (c->irq_enabled &&
+                    __atomic_exchange_n(&c->irq_pending, 0, __ATOMIC_ACQ_REL)) {
                     xhci_ack_irq(c);
                 }
             }
@@ -771,7 +829,7 @@ static int command_unlocked(struct xhci_controller *c, uint64_t parameter,
         /* Ack IRQ if pending */
         if (c->irq_enabled) {
             xhci_ack_irq(c);
-            c->irq_pending = 0;
+            __atomic_store_n(&c->irq_pending, 0, __ATOMIC_RELEASE);
         }
         /* Transfer events arriving during a command wait must not be
            silently discarded: HID completions are dispatched inline
@@ -843,8 +901,8 @@ static int transfer_wait_unlocked(struct xhci_device *dev, uint64_t wanted,
                 break;
             if ((guard & 0xFF) == 0) {
                 hal_cpu_pause();
-                if (c->irq_enabled && c->irq_pending) {
-                    c->irq_pending = 0;
+                if (c->irq_enabled &&
+                    __atomic_exchange_n(&c->irq_pending, 0, __ATOMIC_ACQ_REL)) {
                     xhci_ack_irq(c);
                 }
             }
@@ -857,7 +915,7 @@ static int transfer_wait_unlocked(struct xhci_device *dev, uint64_t wanted,
         uint32_t remain = event->status & 0xffffffu;
         if (c->irq_enabled) {
             xhci_ack_irq(c);
-            c->irq_pending = 0;
+            __atomic_store_n(&c->irq_pending, 0, __ATOMIC_RELEASE);
         }
         /* HID interrupt completions may arrive while we are waiting for a
            bulk or control transfer. Handle them inline so they are not lost
@@ -2301,7 +2359,7 @@ void xhci_poll(void)
         }
         if (had_event && c->irq_enabled) {
             xhci_ack_irq(c);
-            c->irq_pending = 0;
+            __atomic_store_n(&c->irq_pending, 0, __ATOMIC_RELEASE);
         }
         /* Deferred HID endpoint recovery (flagged from inline contexts). */
         for (uint8_t i = 0; i < c->max_ports; i++) {
