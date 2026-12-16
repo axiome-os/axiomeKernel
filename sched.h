@@ -138,6 +138,8 @@ struct thread *sched_spawn_user_in(struct mmu_root *mmu, void *rip, void *user_r
 int sched_set_current_image(struct mmu_root *mmu, void *rip, void *user_rsp,
                             uint64_t rflags, const char *name);
 void sched_yield(void);
+/* sched_yield for interrupt context: no reap/respawn, no IRQ enable. */
+void sched_yield_irq(void);
 void sched_exit(int status);
 void sched_suspend(void);
 /* Prepare to block without a lost-wakeup window: mark current BLOCKED

@@ -1006,7 +1006,7 @@ static void reap_zombies(void)
     }
 }
 
-void sched_yield(void)
+static void sched_yield_impl(int from_irq)
 {
     struct cpu *cpu = cpu_current();
     struct thread *old = cpu ? cpu->current : 0;
@@ -1016,8 +1016,16 @@ void sched_yield(void)
         return;
     cpu->need_reschedule = 0;
 
-    reap_zombies();
-    sched_check_init();
+    /* Housekeeping does blocking work (init respawn reads/execs a
+       whole ELF via the VFS/block mutexes; zombie reap frees VM
+       roots): thread context only. IRQ-context yields (timer tick,
+       reschedule IPI) are pure pick+switch; the idle thread's
+       thread-context yield and blocking waits run this promptly. */
+    if (!from_irq)
+    {
+        reap_zombies();
+        sched_check_init();
+    }
 
     old = cpu->current;
     if (!old)
@@ -1058,10 +1066,27 @@ void sched_yield(void)
         old->state = THREAD_RUNNING;
         old->quantum = THREAD_QUANTUM;
         sched_charge(cpu, old);
-        hal_cpu_irq_enable();
+        /* From IRQ: IF was off on entry (interrupt gate) and the ISR
+           epilogue restores flags; enabling here would open a nested-
+           interrupt window inside the handler. */
+        if (!from_irq)
+            hal_cpu_irq_enable();
         return;
     }
     sched_switch_tail(cpu, old, next);
+}
+
+void sched_yield(void)
+{
+    sched_yield_impl(0);
+}
+
+/* Yield from interrupt context (timer tick, reschedule IPI): pick and
+   switch only, no zombie reap/init respawn, no IRQ enable on the
+   self-pick path. */
+void sched_yield_irq(void)
+{
+    sched_yield_impl(1);
 }
 
 void sched_exit(int status)
@@ -1525,9 +1550,9 @@ void sched_reschedule_check(void)
     if (cpu_preempt_disabled())
         return;
     if (cpu->current && cpu->current != cpu->idle)
-        sched_yield();
+        sched_yield_irq();
     else if (cpu->current)
-        sched_yield(); /* idle yields into freshly woken work */
+        sched_yield_irq(); /* idle yields into freshly woken work */
 }
 
 struct thread *sched_child_zombie(int parent_pid, int pid_filter)

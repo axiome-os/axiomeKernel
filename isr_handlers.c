@@ -127,7 +127,7 @@ static void timer_irq_wrapper(void *ctx, void *frame)
                  * sleeper wake makes it READY again. */
                 sched_suspend_preblocked();
             else if (cur->quantum <= 0 || cpu_current()->need_reschedule)
-                sched_yield();
+                sched_yield_irq();
         }
     }
 }
