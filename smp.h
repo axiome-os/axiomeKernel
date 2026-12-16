@@ -24,9 +24,10 @@ void smp_ap_entry(struct cpu *cpu);
 void smp_send_reschedule(uint32_t cpu_id);
 
 /* Synchronous call-function IPI: run fn(arg) on the target CPU and wait
-   for completion. Calling the current CPU runs fn inline. */
+   for completion. Returns -1 if target does not respond before the bound.
+   The caller must keep arg valid until completion even after timeout. */
 typedef void (*smp_call_fn_t)(void *arg);
-void smp_call_function(uint32_t cpu_id, smp_call_fn_t fn, void *arg);
+int smp_call_function(uint32_t cpu_id, smp_call_fn_t fn, void *arg);
 
 /* Asynchronous TLB shootdown: bump the shared generation, publish it
    to the CPUs that must ack (all online CPUs for the kernel root;

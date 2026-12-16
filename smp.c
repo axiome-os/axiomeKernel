@@ -277,7 +277,8 @@ void smp_init(void)
         if (!cpu_is_online(i))
             continue;
         printk("SMP: call-function IPI -> cpu%u\n", i);
-        smp_call_function(i, smp_test_call, cpu);
+        if (smp_call_function(i, smp_test_call, cpu) != 0)
+            printk("SMP: cpu%u failed call-function self-test\n", i);
         printk("SMP: call-function IPI <- cpu%u\n", i);
         if (cpu->stats_ipi_call != 1)
             printk("SMP: WARNING cpu%u call-function self-test ran %lu times\n",
@@ -327,18 +328,18 @@ void smp_send_reschedule(uint32_t cpu_id)
     apic_send_ipi(target->apic_id, IPI_VECTOR_RESCHEDULE);
 }
 
-void smp_call_function(uint32_t cpu_id, smp_call_fn_t fn, void *arg)
+int smp_call_function(uint32_t cpu_id, smp_call_fn_t fn, void *arg)
 {
     struct cpu *target = cpu_by_id(cpu_id);
     if (!target || !fn)
-        return;
+        return -1;
     if (target == cpu_current())
     {
         fn(arg);
-        return;
+        return 0;
     }
     if (!cpu_is_online(cpu_id))
-        return;
+        return -1;
 
     unsigned long call_flags = spin_lock_irq(&s_call_lock);
     uint64_t gen = __atomic_add_fetch(&s_call_generation, 1, __ATOMIC_ACQ_REL);
@@ -346,9 +347,20 @@ void smp_call_function(uint32_t cpu_id, smp_call_fn_t fn, void *arg)
     target->call_arg = arg;
     __atomic_store_n(&target->call_gen, gen, __ATOMIC_RELEASE);
     apic_send_ipi(target->apic_id, IPI_VECTOR_CALL);
-    while (__atomic_load_n(&target->call_done, __ATOMIC_ACQUIRE) != gen)
+    uint64_t spins = 100000000ULL;
+    while (__atomic_load_n(&target->call_done, __ATOMIC_ACQUIRE) != gen &&
+           spins--)
         hal_cpu_pause();
+    int rc = __atomic_load_n(&target->call_done, __ATOMIC_ACQUIRE) == gen
+                 ? 0 : -1;
+    if (rc != 0)
+    {
+        /* Stop routing future work to an AP that failed to service this IPI. */
+        cpu_update_state(target, CPU_FAILED);
+        printk("SMP: call-function timeout on cpu%u\n", cpu_id);
+    }
     spin_unlock_irq(&s_call_lock, call_flags);
+    return rc;
 }
 
 void smp_tlb_flush_local(void)
