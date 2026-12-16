@@ -26,10 +26,24 @@ static struct vnode *dev_new(int kind, struct device *dev, const char *name)
     memset(n, 0, sizeof(*n));
     dcopy(n->name, name);
     n->type = (kind == DEV_ROOT) ? VFS_DIR : VFS_FILE;
-    /* Default device permissions: rw-rw-rw- (char devices r/w by all). */
+    /* Per-device permissions (root-owned, gid 0). ROLE_SYSTEM bypasses
+       mode checks in the VFS, so daemons are unaffected; unprivileged
+       users get nothing on sensitive devices. Previously every node
+       was 0666: raw block write, fb mmap and keystroke capture were
+       open()s away for any user. */
     n->v_uid = 0;
     n->v_gid = 0;
-    n->v_mode = S_IRUSR | S_IWUSR | S_IRGRP | S_IWGRP | S_IROTH | S_IWOTH;
+    if (kind == DEV_ROOT)
+        n->v_mode = 0755;
+    else if ((dev && dev->type == DEV_BLOCK) ||
+             strcmp(name, "fb0") == 0 || strcmp(name, "ttyS0") == 0 ||
+             strcmp(name, "card0") == 0 ||
+             /* input grab captures every keystroke incl. passwords */
+             (name[0] == 'i' && name[1] == 'n' && name[2] == 'p' &&
+              name[3] == 'u' && name[4] == 't'))
+        n->v_mode = 0600;
+    else
+        n->v_mode = 0660;
     n->priv = kmalloc(sizeof(struct dev_node));
     if (!n->priv) { kfree(n); return 0; }
     struct dev_node *dn = (struct dev_node *)n->priv;
