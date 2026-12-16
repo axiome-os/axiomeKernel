@@ -7,6 +7,7 @@
 #include "slab.h"
 #include "clock.h"
 #include "spinlock.h"
+#include "mutex.h"
 #include "random.h"
 
 #define TCP_EPHEMERAL_START 49152
@@ -18,6 +19,44 @@ static uint32_t g_tcp_isn;  /* initial sequence number */
    state machine itself (tcp_rx/timer processing) remains racy across
    CPUs - see docs/smp.md. */
 static spinlock_t s_tcp_lock = SPINLOCK_INIT;
+
+/* Per-socket recursive sleep mutex (struct in tcp.h). The state
+   machine (RX), tick retransmits, send enqueue and close all mutate
+   tx_queue/rx_buf/state; without serialization, close-vs-tick and
+   RX-vs-tick walked and freed the same tcp_seg concurrently.
+   Recursive because loopback TCP delivery is synchronous:
+   tcp_send -> send_seg -> peer rx -> ACK rx on THIS socket nests on
+   the same thread. */
+
+static void tcp_sock_lock(struct tcp_sock *ts)
+{
+    struct thread *me = sched_current();
+    if (!me)
+        me = (struct thread *)(uintptr_t)1;
+    if (__atomic_load_n(&ts->mutex.owner, __ATOMIC_ACQUIRE) == me)
+    {
+        ts->mutex.depth++;
+        return;
+    }
+    mutex_lock(&ts->mutex.m);
+    __atomic_store_n(&ts->mutex.owner, me, __ATOMIC_RELEASE);
+    ts->mutex.depth = 1;
+}
+
+static void tcp_sock_unlock(struct tcp_sock *ts)
+{
+    struct thread *me = sched_current();
+    if (!me)
+        me = (struct thread *)(uintptr_t)1;
+    if (__atomic_load_n(&ts->mutex.owner, __ATOMIC_ACQUIRE) != me)
+        return;
+    if (--ts->mutex.depth == 0)
+    {
+        __atomic_store_n(&ts->mutex.owner, (struct thread *)0,
+                         __ATOMIC_RELEASE);
+        mutex_unlock(&ts->mutex.m);
+    }
+}
 
 /* ---- helpers ---- */
 static uint32_t tcp_seq_add(uint32_t seq, uint32_t n) { return seq + n; }
@@ -389,6 +428,7 @@ int tcp_send(int sock, const void *buf, size_t len)
         }
 
         uint32_t seq = ts->snd_nxt;
+        tcp_sock_lock(ts);
         /* Advance snd_nxt and enqueue the retransmit copy BEFORE
            transmitting, in sequence order (tail append). The old
            code sent first - on loopback the peer's ACK was processed
@@ -439,8 +479,10 @@ int tcp_send(int sock, const void *buf, size_t len)
                 }
             }
             ts->snd_nxt = seq; /* nothing went out: allow retry */
+            tcp_sock_unlock(ts);
             return (int)sent;
         }
+        tcp_sock_unlock(ts);
 
         /* Wait for the peer to ACK up to seq+chunk. On timeout the
            peer is gone: stop instead of piling more chunks into the
@@ -470,6 +512,7 @@ int tcp_recv(int sock, void *buf, size_t max)
 
     if (ts->rx_len == 0) return 0; /* connection closed */
 
+    tcp_sock_lock(ts);
     size_t n = ts->rx_len;
     if (n > max) n = max;
 
@@ -497,6 +540,7 @@ int tcp_recv(int sock, void *buf, size_t max)
         }
     }
     ts->rx_len -= copied;
+    tcp_sock_unlock(ts);
 
     return (int)copied;
 }
@@ -512,6 +556,7 @@ int tcp_close(int sock)
         spin_unlock_irq(&s_tcp_lock, flags);
         return -1;
     }
+    tcp_sock_lock(slot);
     int st = slot->state;
     struct thread *waiter = slot->wait_recv;
     slot->wait_recv = 0;
@@ -524,6 +569,7 @@ int tcp_close(int sock)
                 g_tcp_socks[i].parent = 0;
         spin_unlock_irq(&s_tcp_lock, flags);
         tcp_free_slot(slot);
+        tcp_sock_unlock(slot);
         if (waiter) sched_wake(waiter);
         return 0;
     }
@@ -537,6 +583,7 @@ int tcp_close(int sock)
         /* CLOSED/SYN_SENT/SYN_RECEIVED: abortive close, free now. */
         spin_unlock_irq(&s_tcp_lock, flags);
         tcp_free_slot(slot);
+        tcp_sock_unlock(slot);
         if (waiter) sched_wake(waiter);
         return 0;
     }
@@ -562,6 +609,7 @@ int tcp_close(int sock)
     }
     tcp_arm_close_deadline(slot);
     spin_unlock_irq(&s_tcp_lock, flags);
+    tcp_sock_unlock(slot);
 
     if (st == TCP_STATE_ESTABLISHED || st == TCP_STATE_CLOSE_WAIT)
     {
@@ -678,11 +726,12 @@ void tcp_rx(struct netdev *dev, ip4_addr_t src, ip4_addr_t dst, struct mbuf *m)
 
     if (!ts) { mbuf_free(m); return; }
 
-    /* ---- State machine ---- */
+    /* ---- State machine (per-socket lock held) ---- */
+    tcp_sock_lock(ts);
     switch (ts->state)
     {
     case TCP_STATE_CLOSED:
-        if (flags & TCP_RST) { mbuf_free(m); return; }
+        if (flags & TCP_RST) { mbuf_free(m); m = 0; }
         break;
 
     case TCP_STATE_LISTEN:
@@ -737,7 +786,8 @@ void tcp_rx(struct netdev *dev, ip4_addr_t src, ip4_addr_t dst, struct mbuf *m)
                 ts->wait_recv = 0;
             }
             mbuf_free(m);
-            return;
+            m = 0;
+            break;
         }
 
         /* Process ACK: only in-window ACKs (snd_una <= ack <= snd_nxt)
@@ -902,6 +952,7 @@ void tcp_rx(struct netdev *dev, ip4_addr_t src, ip4_addr_t dst, struct mbuf *m)
         break;
     }
 
+    tcp_sock_unlock(ts);
     if (m) mbuf_free(m);
 }
 
@@ -914,6 +965,12 @@ void tcp_tick(uint32_t ticks_ms)
     {
         struct tcp_sock *ts = &g_tcp_socks[i];
         if (!ts->in_use) continue;
+        tcp_sock_lock(ts);
+        if (!ts->in_use)
+        {
+            tcp_sock_unlock(ts);
+            continue;
+        }
 
         /* SYN_SENT retransmit: if we're still in SYN_SENT after a while,
            resend the SYN. */
@@ -960,22 +1017,27 @@ void tcp_tick(uint32_t ticks_ms)
             clock_mono_ns() > ts->syn_deadline_ns)
         {
             tcp_free_slot(ts);
+            tcp_sock_unlock(ts);
             continue;
         }
 
-        /* Retransmit unACKed segments. */
-        struct tcp_seg *seg = ts->tx_queue;
-        while (seg)
+        /* Retransmit unACKed segments. Rescan from the head after
+           each send: a nested loopback ACK during tcp_send_seg may
+           have freed the segment (and its successors) we just sent. */
+        for (;;)
         {
-            if (seg->rexmit_count < TCP_RETX_MAX &&
-                (int)(ticks_ms - seg->rexmit_time) > TCP_RETX_MS)
-            {
-                seg->rexmit_time = ticks_ms;
-                seg->rexmit_count++;
-                tcp_send_seg(ts, TCP_ACK | TCP_PSH, seg->seq, ts->rcv_nxt,
-                             TCP_WND_SIZE, mbuf_clone(seg->m));
-            }
-            seg = seg->next;
+            struct tcp_seg *seg = ts->tx_queue;
+            while (seg &&
+                   !(seg->rexmit_count < TCP_RETX_MAX &&
+                     (int)(ticks_ms - seg->rexmit_time) > TCP_RETX_MS))
+                seg = seg->next;
+            if (!seg)
+                break;
+            seg->rexmit_time = ticks_ms;
+            seg->rexmit_count++;
+            tcp_send_seg(ts, TCP_ACK | TCP_PSH, seg->seq, ts->rcv_nxt,
+                         TCP_WND_SIZE, mbuf_clone(seg->m));
         }
+        tcp_sock_unlock(ts);
     }
 }
