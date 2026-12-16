@@ -3,6 +3,7 @@
 #include "acpi.h"
 #include "hal/cshim.h"
 #include "spinlock.h"
+#include "cpu.h"
 
 struct ioapic_regs {
     volatile uint32_t *base;
@@ -65,6 +66,9 @@ void ioapic_set_entry(unsigned int gsi, uint8_t vector, uint8_t dest,
         printk("IOAPIC: no IOAPIC for GSI %u\n", gsi);
         return;
     }
+    struct cpu *bsp = cpu_by_id(0);
+    if (dest == 0 && bsp)
+        dest = (uint8_t)bsp->apic_id;
     uint64_t entry = vector;
     entry |= (uint64_t)dest << 56;
     if (masked)
@@ -139,7 +143,7 @@ void ioapic_init(void)
         uint16_t flags = 0;
         if (acpi_iso_lookup(1, &gsi, &flags) != 0)
             gsi = 1;
-        ioapic_set_entry(gsi, 0x21, 0, 1);
+        ioapic_set_entry_flags(gsi, 0x21, 0, 1, flags);
         printk("IOAPIC: keyboard GSI=%u\n", gsi);
     }
     {
@@ -147,7 +151,7 @@ void ioapic_init(void)
         uint16_t flags = 0;
         if (acpi_iso_lookup(12, &gsi, &flags) != 0)
             gsi = 12;
-        ioapic_set_entry(gsi, 0x22, 0, 1);
+        ioapic_set_entry_flags(gsi, 0x22, 0, 1, flags);
         printk("IOAPIC: mouse GSI=%u\n", gsi);
     }
     {
@@ -155,7 +159,7 @@ void ioapic_init(void)
         uint16_t flags = 0;
         if (acpi_iso_lookup(4, &gsi, &flags) != 0)
             gsi = 4;
-        ioapic_set_entry(gsi, 0x24, 0, 1);
+        ioapic_set_entry_flags(gsi, 0x24, 0, 1, flags);
         printk("IOAPIC: serial GSI=%u\n", gsi);
     }
 
@@ -169,12 +173,19 @@ void ioapic_set_entry_flags(unsigned int gsi, uint8_t vector, uint8_t dest,
     int pin;
     if (ioapic_for_gsi(gsi, &base, &pin) != 0)
         return;
+    struct cpu *bsp = cpu_by_id(0);
+    if (dest == 0 && bsp)
+        dest = (uint8_t)bsp->apic_id;
     uint64_t entry = vector;
     entry |= (uint64_t)dest << 56;
     if (masked)
         entry |= (1ULL << 16);
-    entry |= (uint64_t)(flags & 3) << 13;
-    entry |= (uint64_t)((flags >> 2) & 1) << 15;
+    /* MADT ISO polarity/trigger are 2-bit encodings: 3 means active-low /
+       level-triggered; 0 means conforming (high/edge for ISA sources). */
+    if ((flags & 3) == 3)
+        entry |= 1ULL << 13;
+    if (((flags >> 2) & 3) == 3)
+        entry |= 1ULL << 15;
 
     ioapic_write(base, 0x10 + pin * 2, entry & 0xFFFFFFFF);
     ioapic_write(base, 0x10 + pin * 2 + 1, entry >> 32);
