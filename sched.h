@@ -185,6 +185,7 @@ void sched_reap_zombie(struct thread *z);
 /* sched_child_zombie claims (unlinks) its result; free it with this. */
 void sched_free_zombie(struct thread *z);
 struct thread *sched_find_by_pid(int pid);
+int sched_thread_registered(struct thread *t, int pid);
 void sched_foreach(void (*fn)(struct thread *, void *), void *arg);
 
 struct proc_info {

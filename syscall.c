@@ -2036,7 +2036,12 @@ static void kill_fn(struct thread *t, void *arg)
         return;
     if (sched_is_protected(t))
         return;
-    t->sig_pending |= (1ULL << ka->sig);
+    if (!sched_thread_registered(t, t->pid))
+        return;
+    /* Route through sched_kill_thread so blocked victims are woken
+       (and remote CPUs IPI'd): a bare sig_pending store left a
+       thread blocked in read/pipe/pty waiting forever. */
+    sched_kill_thread(t, ka->sig);
 }
 
 static uint64_t sys_kill(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
@@ -2061,7 +2066,9 @@ static uint64_t sys_kill(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uin
                 self->role != ROLE_SYSTEM &&
                 !(self->caps_prm & (CAP_KILL_ANY | CAP_SIGNAL_OTHER)))
                 return (uint64_t)(-EPERM);
-            t->sig_pending |= (1ULL << sig);
+            if (!sched_thread_registered(t, pid))
+                return (uint64_t)(-ESRCH);
+            sched_kill_thread(t, sig); /* pending + wake + IPI */
             return 0;
         }
         if (pid == 0)

@@ -276,7 +276,13 @@ static void oom_scan(void)
            scan.best_name, scan.best.pid,
            (unsigned long)(scan.best.rss_frames * 4),
            (unsigned long)free_frames, (unsigned long)total);
-    int r = sched_kill_thread(scan.best_t, SIGKILL);
+    /* Re-resolve by pid instead of trusting the snapshot pointer:
+       the scan's best_t may have exited and been reaped (struct
+       reallocated) since sched_foreach dropped the lock. */
+    struct thread *victim = sched_find_by_pid(scan.best.pid);
+    int r = (victim && sched_thread_registered(victim, scan.best.pid))
+                ? sched_kill_thread(victim, SIGKILL)
+                : -1;
     if (r == 0) {
         s_oom_kills++;
         pmm_oom_clear();
@@ -297,15 +303,23 @@ static void wd_scan_cb(struct thread *t, void *arg)
     uint64_t now = *(uint64_t *)arg;
     if (t->wd_period_ns == 0 || t->wd_deadline_ns == 0)
         return;
-    if (now <= t->wd_deadline_ns)
+    /* Load the deadline ONCE: re-reading it at stamp/kill time let a
+       thread that pinged in time (deadline extended) still be killed
+       against the fresh deadline. */
+    uint64_t dl = t->wd_deadline_ns;
+    if (now <= dl)
         return;
-    if (t->wd_warned_deadline == t->wd_deadline_ns)
+    if (t->wd_warned_deadline == dl)
         return; /* already acted on this deadline */
-    t->wd_warned_deadline = t->wd_deadline_ns;
+    t->wd_warned_deadline = dl;
     s_wd_timeouts++;
     printk("\nWARNING: watchdog: '%s' pid=%d missed heartbeat deadline "
            "(%lu ms period) -> SIGKILL\n",
            t->name, t->pid, (unsigned long)(t->wd_period_ns / 1000000ULL));
+    if (t->wd_deadline_ns != dl)
+        return; /* pinged meanwhile */
+    if (!sched_thread_registered(t, t->pid))
+        return; /* exited/reaped since the snapshot */
     sched_kill_thread(t, SIGKILL);
 }
 

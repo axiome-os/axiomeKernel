@@ -950,6 +950,20 @@ struct thread *sched_find_by_pid(int pid)
     return thread_find_by_pid(pid);
 }
 
+/* Is `t` still the registered thread for `pid`? Pointer-identity
+   check under s_sched_lock: snapshot/find callers dereference the
+   result later, and a reaped+reallocated thread struct would pass a
+   naive pid compare. Call immediately before acting on t. */
+int sched_thread_registered(struct thread *t, int pid)
+{
+    if (!t || pid <= 0)
+        return 0;
+    unsigned long flags = spin_lock_irq(&s_sched_lock);
+    int ok = (thread_find_locked(pid) == t);
+    spin_unlock_irq(&s_sched_lock, flags);
+    return ok;
+}
+
 /* Free a zombie's resources (list unlinking is the caller's job, under
    s_sched_lock). */
 static void thread_free_zombie(struct thread *z)
@@ -1238,7 +1252,15 @@ void sched_sleep_ns(uint64_t ns)
     if (!cur)
         return;
     cur->sleep_deadline_ns = clock_mono_ns() + ns;
-    sched_suspend();
+    sched_prepare_block();
+    if (clock_mono_ns() >= cur->sleep_deadline_ns)
+    {
+        sched_cancel_block(cur);
+        cur->sleep_deadline_ns = 0;
+        return;
+    }
+    sched_suspend_preblocked();
+    cur->sleep_deadline_ns = 0;
 }
 
 void sched_mark_init(struct thread *t)
