@@ -7,6 +7,7 @@
 #include "slab.h"
 #include "clock.h"
 #include "spinlock.h"
+#include "random.h"
 
 #define TCP_EPHEMERAL_START 49152
 #define TCP_EPHEMERAL_END   65535
@@ -68,7 +69,8 @@ static int pred_tcp_accept(void *arg)
     for (int i = 0; i < TCP_SOCK_MAX; i++)
     {
         struct tcp_sock *s = &g_tcp_socks[i];
-        if (s->in_use && s->parent == parent && s->state == TCP_STATE_ESTABLISHED)
+        if (s->in_use && s->parent == parent && s->state == TCP_STATE_ESTABLISHED &&
+            !s->accepted)
             return 1;
     }
     return 0;
@@ -209,7 +211,11 @@ static void tcp_flush_tx_queue(struct tcp_sock *ts)
 void tcp_init(void)
 {
     memset(g_tcp_socks, 0, sizeof(g_tcp_socks));
-    g_tcp_isn = 0x12345678; /* would be random in production */
+    /* Random ISN base (was the constant 0x12345678, +1000 per connect:
+       trivially predictable, aiding blind injection). alloc steps
+       atomically from here. */
+    if (random_fill(&g_tcp_isn, sizeof(g_tcp_isn)) != 0)
+        g_tcp_isn = 0x9E3779B9u ^ (uint32_t)(clock_mono_ns() >> 16);
     ip_proto_register(IP_PROTO_TCP, (ip_proto_fn)tcp_rx);
 }
 
@@ -263,8 +269,7 @@ int tcp_connect(int sock, ip4_addr_t dst_ip, uint16_t dst_port)
 
     ts->remote_ip = dst_ip;
     ts->remote_port = dst_port;
-    ts->snd_nxt = g_tcp_isn;
-    g_tcp_isn += 1000;
+    ts->snd_nxt = __atomic_add_fetch(&g_tcp_isn, 1000, __ATOMIC_ACQ_REL) - 1000;
     ts->snd_una = ts->snd_nxt;
     tcp_enter_state(ts, TCP_STATE_SYN_SENT);
 
@@ -307,14 +312,23 @@ int tcp_accept(int sock)
     if (tcp_wait_for(pred_tcp_accept, parent, 10000) != 0)
         return -1;
 
-    for (int i = 0; i < TCP_SOCK_MAX; i++)
+    /* Claim the child atomically: previously nothing marked it
+       accepted, so every accept() returned the SAME child (two
+       acceptors aliased one connection). */
     {
-        struct tcp_sock *ts = &g_tcp_socks[i];
-        if (ts->in_use && ts->parent == parent &&
-            ts->state == TCP_STATE_ESTABLISHED)
+        unsigned long flags = spin_lock_irq(&s_tcp_lock);
+        for (int i = 0; i < TCP_SOCK_MAX; i++)
         {
-            return i;
+            struct tcp_sock *ts = &g_tcp_socks[i];
+            if (ts->in_use && ts->parent == parent &&
+                ts->state == TCP_STATE_ESTABLISHED && !ts->accepted)
+            {
+                ts->accepted = 1;
+                spin_unlock_irq(&s_tcp_lock, flags);
+                return i;
+            }
         }
+        spin_unlock_irq(&s_tcp_lock, flags);
     }
     return -1;
 }
@@ -547,8 +561,10 @@ void tcp_rx(struct netdev *dev, ip4_addr_t src, ip4_addr_t dst, struct mbuf *m)
                 child->remote_ip = src;
                 child->dev = dev;
                 child->parent = s;
-                child->snd_nxt = g_tcp_isn;
-                g_tcp_isn += 1000;
+                child->snd_nxt = __atomic_add_fetch(&g_tcp_isn, 1000,
+                                                     __ATOMIC_ACQ_REL) - 1000;
+                child->syn_deadline_ns =
+                    clock_mono_ns() + 30ULL * 1000 * 1000 * 1000;
                 /* The child starts in CLOSED, so drive the passive open
                    explicitly: enter SYN_RECEIVED and emit the SYN+ACK here
                    instead of falling into the state machine below (which
@@ -576,6 +592,8 @@ void tcp_rx(struct netdev *dev, ip4_addr_t src, ip4_addr_t dst, struct mbuf *m)
     case TCP_STATE_LISTEN:
         if (flags & TCP_SYN)
         {
+            ts->syn_deadline_ns =
+                clock_mono_ns() + 30ULL * 1000 * 1000 * 1000;
             ts->rcv_nxt = tcp_seq_add(seq, 1);
             tcp_enter_state(ts, TCP_STATE_SYN_RECEIVED);
             tcp_send_seg(ts, TCP_SYN | TCP_ACK, ts->snd_nxt, ts->rcv_nxt,
@@ -786,6 +804,7 @@ void tcp_rx(struct netdev *dev, ip4_addr_t src, ip4_addr_t dst, struct mbuf *m)
 void tcp_tick(uint32_t ticks_ms)
 {
     (void)ticks_ms;
+    static int syn_wait[TCP_SOCK_MAX];
     /* Retransmission check: scan all active connections. */
     for (int i = 0; i < TCP_SOCK_MAX; i++)
     {
@@ -797,7 +816,6 @@ void tcp_tick(uint32_t ticks_ms)
         if (ts->state == TCP_STATE_SYN_SENT)
         {
             /* Simple timeout: after ~2 seconds, give up. */
-            static int syn_wait[TCP_SOCK_MAX];
             syn_wait[i]++;
             if (syn_wait[i] > 20)
             {
@@ -812,8 +830,19 @@ void tcp_tick(uint32_t ticks_ms)
         }
         else
         {
-            static int syn_wait2[TCP_SOCK_MAX];
-            syn_wait2[i] = 0;
+            syn_wait[i] = 0;
+        }
+
+        /* Half-open expiry: SYN_RECEIVED children that never complete
+           the handshake are freed (previously immortal - 32 slots
+           exhausted by one flood, permanently). */
+        if (ts->state == TCP_STATE_SYN_RECEIVED &&
+            ts->syn_deadline_ns &&
+            clock_mono_ns() > ts->syn_deadline_ns)
+        {
+            ts->in_use = 0;
+            ts->state = TCP_STATE_CLOSED;
+            ts->parent = 0;
         }
 
         /* Retransmit unACKed segments. */
