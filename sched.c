@@ -375,7 +375,7 @@ static struct thread *rq_pick_locked(struct cpu *cpu, struct thread *start_after
         t = start_after->next;
     struct thread *begin = t;
     do {
-        if (t->state == THREAD_READY &&
+        if ((t->state == THREAD_READY || t->state == THREAD_SWITCHING) &&
             ((t->affinity >> cpu->id) & 1ULL))
         {
             if (!best || t->priority > best->priority ||
