@@ -1589,6 +1589,8 @@ static uint64_t sys_mkfifo(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, u
 static uint64_t sys_drv_rescan(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
+    if (!sec_check_cap(sched_current(), CAP_DRIVER))
+        return (uint64_t)-EPERM;
     driver_rescan();
     return 0;
 }
@@ -1602,6 +1604,8 @@ static uint64_t sys_mount(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, ui
         return (uint64_t)-EINVAL;
     int dev = (int)a3;
     vfs_ensure_proc();
+    if (!sec_check_cap(sched_current(), CAP_MOUNT))
+        return (uint64_t)-EPERM;
     if (fstype == FS_RAMFS)
         return (uint64_t)vfs_mount_ramfs(mp);
     if (fstype == FS_FAT32)
@@ -1635,6 +1639,8 @@ static uint64_t sys_umount(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, u
     if (copy_path(a1, mp, sizeof(mp)) == 0)
         return (uint64_t)-EINVAL;
     vfs_ensure_proc();
+    if (!sec_check_cap(sched_current(), CAP_UMOUNT))
+        return (uint64_t)-EPERM;
     return (uint64_t)vfs_umount(mp);
 }
 
@@ -3005,12 +3011,26 @@ static uint64_t sys_setfg(uint64_t a1, uint64_t a2, uint64_t a3,
                           uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
-    tty_set_fg((int)a1);
+    struct thread *t = sched_current();
+    /* Only the target itself, its parent shell, or a CAP_SIGNAL_OTHER
+       holder may redirect console Ctrl-C delivery. */
+    int target = (int)a1;
+    int allowed = 0;
+    if (t && target == t->pid)
+        allowed = 1;
+    else if (sec_check_cap(t, CAP_SIGNAL_OTHER))
+        allowed = 1;
+    else if (t)
     {
-        struct thread *t = sched_current();
-        if (t)
-            pty_setfg_from_shell(t->pid, (int)a1);
+        struct thread *tp = sched_find_by_pid(target);
+        if (tp && tp->parent_pid == t->pid)
+            allowed = 1;
     }
+    if (!allowed)
+        return (uint64_t)-EPERM;
+    tty_set_fg(target);
+    if (t)
+        pty_setfg_from_shell(t->pid, target);
     return 0;
 }
 
