@@ -784,71 +784,107 @@ struct vnode *vfs_lookup_ex(const char *path, const char *cwd, int follow)
     if (follow)
         return vfs_lookup(path, cwd);
     /* No-follow: resolve the parent (following intermediate
-       links), then return the final entry itself. Ramfs needs its
-       find_child path (parent pointers for ".."); other filesystems
-       go through their own lookup with the parent as the starting
-       directory, which returns a trailing symlink unfollowed. */
+       links), then return the final entry itself. Held under the
+       VFS mutex end-to-end (mount_find, parent resolution, the fs
+       lookup and the refcount bump): the old non-ramfs path dropped
+       and re-took the lock between those steps, so a concurrent
+       rename/umount could tear the inode or mount slot mid-lookup. */
     char abs[320];
     absolutize(path, cwd, abs);
+    vfs_lock();
     struct vfs_super *sb = mount_find(abs);
     if (!sb)
+    {
+        vfs_unlock();
         return 0;
+    }
     if (sb->fs_type != FS_RAMFS)
     {
         if (vstrcmp(abs, sb->mountpoint) == 0)
-            return vfs_lookup(path, cwd);   /* the mount root itself */
+        {
+            struct vnode *root = sb->root;
+            if (root)
+                root->refcount++;
+            vfs_unlock();
+            return root;
+        }
         char parent_path[320];
         char base[MAX_NAME + 1];
         vfs_split_abs(abs, parent_path, base);
         if (base[0] == 0 || vstrcmp(base, ".") == 0 ||
             vstrcmp(base, "..") == 0)
-            return vfs_lookup(parent_path, "/");
+        {
+            struct vnode *n = vfs_lookup_locked(parent_path, "/");
+            vfs_unlock();
+            return n;
+        }
         struct vnode *parent;
-        int parent_owned = 0;
         if (vstrcmp(parent_path, sb->mountpoint) == 0)
-            parent = sb->root;              /* do not release the root */
+        {
+            parent = sb->root;
+            if (parent)
+                parent->refcount++;
+        }
         else
         {
-            parent = vfs_lookup(parent_path, "/");
-            parent_owned = 1;
+            parent = vfs_lookup_locked(parent_path, "/");
         }
         if (!parent || parent->type != VFS_DIR)
         {
-            if (parent_owned) vfs_release(parent);
+            if (parent)
+                vfs_release_locked(parent);
+            vfs_unlock();
             return 0;
         }
         struct vnode *n = sb->ops->lookup(sb, parent, base);
-        if (parent_owned) vfs_release(parent);
-        if (n) n->refcount++;
+        vfs_release_locked(parent);
+        if (n)
+            n->refcount++;
+        vfs_unlock();
         return n;
     }
     const char *mp = sb->mountpoint;
-    size_t mpl = vstrlen(mp);
     if (vstrcmp(abs, mp) == 0)
-        return vfs_lookup(path, cwd);   /* the mount root itself */
+    {
+        struct vnode *root = sb->root;
+        if (root)
+            root->refcount++;
+        vfs_unlock();
+        return root;
+    }
     char parent_path[320];
     char base[MAX_NAME + 1];
     vfs_split_abs(abs, parent_path, base);
     if (base[0] == 0)
-        return vfs_lookup(path, cwd);
-    (void)mpl;
-    vfs_lock();
+    {
+        struct vnode *n = vfs_lookup_locked(path, cwd);
+        vfs_unlock();
+        return n;
+    }
     struct vnode *parent = vfs_lookup_locked(parent_path, "/");
     if (!parent || parent->type != VFS_DIR)
     {
-        if (parent) vfs_release_locked(parent);
+        if (parent)
+            vfs_release_locked(parent);
         vfs_unlock();
         return 0;
     }
     struct vnode *n;
     if (vstrcmp(base, ".") == 0)
+    {
         n = parent;
+        n->refcount++;
+    }
     else if (vstrcmp(base, "..") == 0)
+    {
         n = parent->parent ? parent->parent : parent;
+        n->refcount++;
+    }
     else
     {
         n = ramfs_find_child(parent, base);
-        if (n) n->refcount++;
+        if (n)
+            n->refcount++;
     }
     vfs_release_locked(parent);
     vfs_unlock();
