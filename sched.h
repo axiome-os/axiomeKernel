@@ -104,6 +104,7 @@ struct thread {
     uint64_t quota_used_ns;
     uint64_t quota_window_start_ns;
     uint64_t mem_limit_frames;
+    uint64_t brk;               /* program break (sys_brk; per-process) */
 
     /* Per-process security context (user rank system). */
     uid_t uid;          /* real uid */

@@ -47,9 +47,6 @@
    lives in struct cpu reached via the GS base (see cpu.h/syscall.S); no
    shared globals remain on the syscall path. */
 
-/* Per-process program break (brk). Initialized after an ELF image is
-   loaded; the exec paths set it to the top of the user stack. */
-static uint64_t g_brk = 0;
 void syscall_set_frame(uint64_t *f)
 {
     struct thread *t = sched_current();
@@ -1744,7 +1741,7 @@ static uint64_t sys_execve(uint64_t a1, uint64_t a2, uint64_t a3,
         return (uint64_t)-EIO;
     }
     kfree(buf);
-    g_brk = (stack_top + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
+    t->brk = (stack_top + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
 
     for (int i = 0; i < NSIG; i++)
     {
@@ -3066,12 +3063,22 @@ static uint64_t sys_brk(uint64_t a1, uint64_t a2, uint64_t a3,
                         uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
-    if (a1 == 0)
-        return g_brk;                     /* query the current break */
-    if (a1 < g_brk)
+    struct thread *t = sched_current();
+    if (!t)
         return (uint64_t)-EINVAL;
-    g_brk = a1;
-    return g_brk;
+    if (a1 == 0)
+        return t->brk;                    /* query the current break */
+    if (a1 < t->brk)
+        return (uint64_t)-EINVAL;
+    /* Bound growth below the user stack (and inside the user window):
+       the global g_brk this replaced was shared by all processes and
+       accepted any address incl. kernel VAs. */
+    if (a1 < USERSPACE_BASE || a1 >= 0x0000800000000000ULL)
+        return (uint64_t)-EINVAL;
+    if (t->ustack_base && a1 >= t->ustack_base)
+        return (uint64_t)-ENOMEM;
+    t->brk = a1;
+    return t->brk;
 }
 
 static uint64_t sys_getrandom(uint64_t a1, uint64_t a2, uint64_t a3,
