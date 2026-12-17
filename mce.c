@@ -12,20 +12,24 @@
 /* Machine Check Architecture handling.
  *
  * Enable path (per CPU, from apic_cpu_init): CPUID-gated probe of
- * MCE/MCA, CR4.MCE, all-ones bank control. On CPUs without MCA (the
+ * MCE/MCA, CR4.MCE, per-bank MCi_CTL enable bits only. On CPUs without MCA (the
  * QEMU default model) this is a silent no-op and #MC falls through to
  * the generic bugcheck -- still correct, just undiagnosed.
  *
- * #MC path: decode each valid bank from the MCA MSRs. Corrected errors
- * are counted and cleared. Uncorrectable errors poison the frame in
- * the PMM (never handed out again); a user owner is killed with SIGBUS
- * (via the exception-frame rewrite when it is the current thread),
- * a free frame is simply quarantined, and anything kernel-owned or
- * addressless returns MCE_BUGCHECK for the caller to bugcheck with the
- * original exception frame. */
+ * #MC path: decode each valid bank from the MCA MSRs. Corrected
+ * errors are counted and cleared. Uncorrectable errors poison the
+ * frame in the PMM (never handed out again) and are queued on this
+ * CPU's deferred ring; the thread-context drain unmaps the frame in
+ * every address space and SIGBUSes the owning user threads. A free
+ * frame is simply quarantined, and anything kernel-owned or
+ * addressless returns MCE_BUGCHECK for the caller to bugcheck with
+ * the original exception frame.
+ *
+ * The #MC context must not take locks or allocate (the interrupted
+ * context may hold them), so the handler only decodes banks,
+ * clears status, and atomically poisons frames. */
 
 #define MSR_MCG_CAP   0x179u
-#define MSR_MCG_CTL   0x177u
 #define MCI_CTL(i)    (0x400u + (i) * 4)
 #define MCI_STATUS(i) (0x401u + (i) * 4)
 #define MCI_ADDR(i)   (0x402u + (i) * 4)
@@ -40,6 +44,9 @@
 
 static int s_enabled;
 static unsigned s_banks;
+/* MCA error counters are updated from interrupt context (#MC handler)
+   on multiple CPUs, so they must be incremented atomically to avoid
+   lost counts. */
 static unsigned long s_corrected;
 static unsigned long s_poisoned;
 static unsigned long s_uncorrectable;
@@ -80,10 +87,12 @@ void mce_cpu_init(struct cpu *cpu)
         return;
 
     hal_cpu_write_cr(4, hal_cpu_read_cr(4) | (1ULL << 7)); /* CR4.MCE */
-    if (cap & (1ULL << 10)) /* CMCI supported */
-        wrmsr32(MSR_MCG_CTL, ~0ULL);
+    /* MSR_MCG_CTL (0x177) is deprecated (SDM) and is not touched.
+       Only the per-bank MCi_CTL enable bit is set: writing all
+       ones would activate reserved/undocumented bank features
+       (observed #GP on some Intel parts; AMD differs again). */
     for (unsigned i = 0; i < banks; i++)
-        wrmsr32(MCI_CTL(i), ~0ULL);
+        wrmsr32(MCI_CTL(i), MCI_EN);
 
     s_banks = banks;
     s_enabled = 1;
@@ -115,27 +124,36 @@ unsigned long mce_uncorrectable_count(void)
 /* Deferred MCE processing architecture:
  *
  * #MC context (interrupt gate, arbitrary interrupted state) must not
- * allocate, sleep, or take locks the interrupted context may hold.
- * So the handler only: decodes banks, clears status, atomically
- * poisons the frame in the PMM bitmap, records the phys in this
- * CPU's wait-free ring, and - when the interrupted thread itself is
- * the user owner (ring3 context, therefore holding no kernel locks) -
- * delivers SIGBUS synchronously via the exception-frame rewrite for
- * precise semantics. Everything else (reverse-mapping the frame in
- * every address space, unmapping + shootdown, killing other owners,
- * bugchecking kernel-owned frames) happens in thread context from
- * mce_process_pending(), called from sched_yield housekeeping on
- * the producing CPU. */
+ * allocate, sleep, or take locks the interrupted context may hold
+ * (the mmu walk takes s_mmu_lock, and the deferred pass also does
+ * TLB shootdowns). So the handler only: decodes banks, clears
+ * status, atomically poisons the frame in the PMM bitmap, and
+ * records the phys on this CPU's wait-free ring.
+ *
+ * Everything else (reverse-mapping the frame in every address
+ * space, unmapping + shootdown, killing the owning user threads
+ * with SIGBUS, bugchecking kernel-owned frames) happens in thread
+ * context from mce_process_pending(), which any CPU's housekeeping
+ * drains - so a producer CPU that never yields cannot strand
+ * poisoned frames in other address spaces. */
 
 #define MCE_WAS_FREE_BIT (1ULL << 63)
 
+/* Producer side of the SPSC deferred ring. The payload is stored
+   before the head publish; the release store of head orders the
+   payload store before it, and the consumer (acquire load of head)
+   therefore cannot observe the slot before the payload is visible.
+   The tail is only advanced by the consumer, with a release store
+   after it has read the payload. */
 static void mce_record_pending(struct cpu *cpu, uint64_t phys, int was_free)
 {
-    uint32_t head = cpu->mce_pend_head;
-    uint32_t tail = cpu->mce_pend_tail;
+    uint32_t head = __atomic_load_n(&cpu->mce_pend_head,
+                                    __ATOMIC_ACQUIRE);
+    uint32_t tail = __atomic_load_n(&cpu->mce_pend_tail,
+                                    __ATOMIC_ACQUIRE);
     if (head - tail >= 4)
     {
-        cpu->mce_dropped++;
+        __atomic_fetch_add(&cpu->mce_dropped, 1, __ATOMIC_RELAXED);
         return;
     }
     cpu->mce_pending[head & 3] = phys | (was_free ? MCE_WAS_FREE_BIT : 0);
@@ -144,8 +162,12 @@ static void mce_record_pending(struct cpu *cpu, uint64_t phys, int was_free)
 
 enum mce_result mce_handle(struct isr_frame *frame)
 {
-    enum mce_result result = MCE_RESUME;
     struct cpu *cpu = cpu_current();
+    (void)frame; /* ownership is resolved in the deferred thread pass */
+    /* Set when a bank cannot be handled here (unusable address or a
+       bad frame number): the remaining banks are still scanned and
+       cleared, then the caller bugchecks with the original frame. */
+    int bad = 0;
     for (unsigned i = 0; i < s_banks; i++) {
         uint64_t status = rdmsr32(MCI_STATUS(i));
         if (!(status & MCI_VAL))
@@ -154,45 +176,50 @@ enum mce_result mce_handle(struct isr_frame *frame)
         int fatal = (status & MCI_UC) || (status & MCI_PCC);
 
         if (!fatal) {
-            s_corrected++;
-            wrmsr32(MCI_STATUS(i), 0); /* clear VAL */
+            /* Corrected error: VAL is set and the bank is
+               correctable. Only the VAL bit is consumed; UC/PCC are
+               verified clear above, so nothing uncorrectable is
+               erased by this clear. */
+            __atomic_fetch_add(&s_corrected, 1, __ATOMIC_RELAXED);
+            wrmsr32(MCI_STATUS(i), status & ~MCI_VAL);
             continue;
         }
 
-        s_uncorrectable++;
+        __atomic_fetch_add(&s_uncorrectable, 1, __ATOMIC_RELAXED);
         uint64_t phys = addr & (((1ULL << 52) - 1) & ~0xFFFULL);
         int addr_valid = (status & MCI_ADDRV) && phys != 0;
-        wrmsr32(MCI_STATUS(i), 0); /* consumed; handling deferred below */
+        /* Consume VAL but preserve UC/PCC/ADDRV so the fatal state
+           is not silently cleared. */
+        wrmsr32(MCI_STATUS(i), status & ~MCI_VAL);
         if (!addr_valid)
-            return MCE_BUGCHECK;
+        {
+            /* Unusable address: no frame to poison. Keep
+               scanning the remaining banks. */
+            bad = 1;
+            continue;
+        }
 
         int was_free = pmm_mark_bad_frame_atomic(phys);
         if (was_free < 0)
-            return MCE_BUGCHECK;
-        s_poisoned++;
-
-        /* Synchronous precise path: the interrupted user thread owns
-           the frame. Ring3 context holds no kernel locks, so the
-           mmu walk + signal-frame rewrite are safe here (unchanged
-           from the original design). Other mappings of the same
-           frame (e.g. SHM) are cleaned up by the deferred pass. */
-        struct thread *cur = sched_current();
-        if (cur && frame && (frame->cs & 3) && cur->mmu &&
-            cur->mmu != mmu_kernel_root() &&
-            mmu_find_virt_for_phys(cur->mmu, phys))
         {
-            mce_record_pending(cpu, phys, was_free);
-            if (kernel_raise_fault_signal(cur, frame, SIGBUS))
-                return MCE_RESUME;
-            sched_exit(128 + SIGBUS); /* masked: die now (never returns) */
+            bad = 1;
+            continue;
         }
+        __atomic_fetch_add(&s_poisoned, 1, __ATOMIC_RELAXED);
 
+        /* Record the poisoned frame as deferred work. The thread
+           context drain (mce_process_pending) unmaps the frame in
+           every address space and SIGBUSes the owning user threads.
+           Doing the ownership walk here (mmu_find_virt_for_phys
+           takes s_mmu_lock) would violate the #MC context
+           constraint: no locks, no allocation. */
         mce_record_pending(cpu, phys, was_free);
         printk("MCE: uncorrectable bank%u phys=0x%lx deferred (free=%d)\n",
                i, (unsigned long)phys, was_free);
-        result = MCE_RESUME;
     }
-    return result;
+    if (bad)
+        return MCE_BUGCHECK;
+    return MCE_RESUME;
 }
 
 struct mce_unmap_search {
@@ -227,20 +254,39 @@ static void mce_unmap_cb(struct thread *t, void *arg)
     }
 }
 
-void mce_process_pending(void)
+/* Report (once) the drop counter accumulated for a CPU's ring. */
+static void mce_report_drops(struct cpu *cpu)
 {
-    struct cpu *cpu = cpu_current();
-    if (!cpu)
-        return;
+    uint32_t dropped = __atomic_load_n(&cpu->mce_dropped,
+                                       __ATOMIC_ACQUIRE);
+    if (dropped)
+    {
+        printk("MCE: %u deferred records dropped (ring full)\n",
+               dropped);
+        __atomic_store_n(&cpu->mce_dropped, 0, __ATOMIC_RELAXED);
+    }
+}
+
+/* Drain one CPU's deferred ring (thread context). */
+static void mce_drain_cpu(struct cpu *cpu)
+{
     for (;;)
     {
-        uint32_t tail = cpu->mce_pend_tail;
+        uint32_t tail = __atomic_load_n(&cpu->mce_pend_tail,
+                                        __ATOMIC_ACQUIRE);
         uint32_t head = __atomic_load_n(&cpu->mce_pend_head,
                                         __ATOMIC_ACQUIRE);
         if (tail == head)
-            return;
-        uint64_t raw = cpu->mce_pending[tail & 3];
-        cpu->mce_pend_tail = tail + 1;
+            break;
+        /* Acquire: the payload for this slot is visible only after
+           the producer's release publish of head. Advance the tail
+           (release) only after the payload has been read, so a
+           pre-empting producer never consumes a slot whose payload
+           has not been observed yet. */
+        uint64_t raw = __atomic_load_n(&cpu->mce_pending[tail & 3],
+                                       __ATOMIC_ACQUIRE);
+        __atomic_store_n(&cpu->mce_pend_tail, tail + 1,
+                         __ATOMIC_RELEASE);
         int was_free = (raw & MCE_WAS_FREE_BIT) != 0;
         uint64_t phys = raw & ~MCE_WAS_FREE_BIT;
 
@@ -259,12 +305,6 @@ void mce_process_pending(void)
                            "MCE uncorrectable in kernel-owned frame",
                            "mce", "deferred");
         }
-        if (cpu->mce_dropped)
-        {
-            printk("MCE: %u deferred records dropped (ring full)\n",
-                   cpu->mce_dropped);
-            cpu->mce_dropped = 0;
-        }
         for (int i = 0; i < s.npids; i++)
         {
             struct thread *t = sched_find_by_pid_held(s.pids[i]);
@@ -276,4 +316,15 @@ void mce_process_pending(void)
             sched_thread_put(t);
         }
     }
+    mce_report_drops(cpu);
+}
+
+/* Drain the deferred MCE work. Any CPU's housekeeping drains every
+   online CPU's ring, not just the one that produced the records, so
+   a producer CPU that never yields cannot strand poisoned frames
+   in other address spaces. */
+void mce_process_pending(void)
+{
+    for (uint32_t i = 0; i < cpu_count(); i++)
+        mce_drain_cpu(&g_cpus[i]);
 }

@@ -98,6 +98,7 @@ struct cpu {
     uint32_t package_id;
     int32_t numa_node;
     uint64_t tsc_hz;
+    uint64_t tsc_deadline_per_tick; /* TSC deadline for the APIC timer (0 = periodic) */
     struct thread *idle;
     struct mmu_root *loaded_root;   /* address space currently in CR3 */
     volatile uint64_t tlb_pending_addr;
@@ -109,10 +110,13 @@ struct cpu {
 
     /* MCE deferred work (per-CPU ring: #MC producer on this CPU,
        thread-context consumer on this CPU). Top bit of an entry marks
-       "frame was free when poisoned". */
+       "frame was free when poisoned". The ring is SPSC and accessed
+       with atomic acquire/release ops only: the producer stores the
+       payload then publishes head (release); the consumer reads the
+       payload (acquire) then advances tail (release). */
     uint64_t mce_pending[4];
-    volatile uint32_t mce_pend_head;
-    volatile uint32_t mce_pend_tail;
+    uint32_t mce_pend_head;
+    uint32_t mce_pend_tail;
     uint32_t mce_dropped;
 } __attribute__((aligned(64)));
 
