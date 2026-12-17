@@ -4,6 +4,7 @@
 /* Internal x86_64 page-table definitions. Only arch-specific code (mmu.c,
    hal/x86_mmio.cpp) may use these; portable code uses the MMU_* flags from
    arch_mmu.h. */
+#include <stdint.h>
 
 #define X86_PTE_PRESENT (1UL << 0)
 #define X86_PTE_WRITE   (1UL << 1)
@@ -58,5 +59,11 @@ int mmu_pat_wc_index(void);
 /* Non-zero when the CPU/firmware combination actually provides WC. When
    PAT itself is unsupported every WC request safely degrades to UC. */
 int mmu_pat_has_wc(void);
+/* Identity-map the 2 MiB chunk of `phys` in the PD table of its window
+   (0-1 GiB: pd_table, 1-2 GiB: pd_table1, 2-3 GiB: pd_table2,
+   3-4 GiB: pd_table3). phys >= 4 GiB needs no PD entry: the PDP 1 GiB
+   (PDPE) identity windows installed by mmu_arch_init() already cover
+   it. Used by the x86 MMIO shim. */
+int mmu_identity_map_chunk(uint64_t phys);
 
 #endif

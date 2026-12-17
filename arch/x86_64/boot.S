@@ -27,6 +27,9 @@ pdp_table:
 .global pd_table
 pd_table:
     .space 4096
+.global pd_table1
+pd_table1:
+    .space 4096
 .global pd_table2
 pd_table2:
     .space 4096
@@ -97,12 +100,19 @@ _start:
     mov [rdi + 1*8], rax
 
     /* pdp[0] = pd (identity), pdp[510] = pd (higher-half),
+       pdp[1] = pd_table1 (1-2 GiB window),
        pdp[2] = pd_table2 (0x80000000 window),
        pdp[3] = pd_table3 (0xC0000000 window). */
     mov rax, rcx
     or rax, 0x03
     mov [rsi], rax
     mov [rsi + 510*8], rax
+
+    lea rax, [rip + pd_table1]
+    movabs r9, KERNEL_VIRT_BASE
+    sub rax, r9
+    or rax, 0x03
+    mov [rsi + 1*8], rax
 
     lea rax, [rip + pd_table2]
     movabs r9, KERNEL_VIRT_BASE

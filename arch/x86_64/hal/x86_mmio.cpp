@@ -1,24 +1,25 @@
 #include "x86_hal.h"
+extern "C" {
 #include "../mmu.h"
-
-extern uint64_t pd_table3[512];
+}
 
 namespace hal {
 namespace x86_64 {
 namespace {
 
 /* MMIO mapping for x86_64: identity-map the 2 MiB huge page that contains
-   `phys` in the bootstrap PD (pd_table3), exactly like the legacy APIC /
-   IOAPIC drivers did. */
+   `phys`, in the PD table of its window (pd_table, pd_table1, pd_table2
+   or pd_table3 depending on where the address falls). The old code
+   always patched pd_table3, so MMIO outside the 3-4 GiB window corrupted
+   unrelated entries and left the rest unmapped. phys >= 4 GiB is covered
+   by the PDP 1 GiB (PDPE) identity windows installed by mmu_arch_init(). */
 class X86Mmio final : public IMmio
 {
 public:
     void *map_phys(uint64_t phys, size_t size) override
     {
         (void)size;
-        unsigned int pd_idx = (unsigned int)((phys >> 21) & 0x1FF);
-        pd_table3[pd_idx] = phys | X86_PTE_PRESENT | X86_PTE_WRITE |
-                            X86_PTE_HUGE | X86_PTE_PCD | X86_PTE_PWT;
+        mmu_identity_map_chunk(phys);
         cpu().tlb_flush();
         return (void *)(uintptr_t)phys;
     }

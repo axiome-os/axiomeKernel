@@ -15,8 +15,11 @@
 
 extern uint64_t mmap_max_addr;
 extern uint64_t pd_table[];
+extern uint64_t pd_table1[];
 extern uint64_t pd_table2[];
 extern uint64_t pd_table3[];
+extern uint64_t pdp_table[];
+extern void *acpi_rsdp_addr;
 
 struct mmu_root {
     uint64_t entry[512];
@@ -367,6 +370,33 @@ struct mmu_root *mmu_kernel_root(void)
     return kernel_root;
 }
 
+/* Highest physical address the kernel may touch: the top of every
+   usable memory region (Available, ACPI reclaimable, ACPI NVS) and the
+   ACPI RSDP. Sizes the above-4 GiB identity windows. */
+static uint64_t identity_top_addr(void)
+{
+    uint64_t top = 0;
+
+    if (acpi_rsdp_addr)
+    {
+        uint64_t r = (uint64_t)(uintptr_t)acpi_rsdp_addr;
+        if (r > top)
+            top = r;
+    }
+    for (int i = 0; i < kernel_mmap.count; i++)
+    {
+        uint32_t t = kernel_mmap.entries[i].type;
+        if (t == 1 || t == 3 || t == 4)
+        {
+            uint64_t e = kernel_mmap.entries[i].base +
+                          kernel_mmap.entries[i].length;
+            if (e > top)
+                top = e;
+        }
+    }
+    return top;
+}
+
 void mmu_arch_init(void)
 {
     /* Program PAT before any WC mapping is created. */
@@ -385,6 +415,21 @@ void mmu_arch_init(void)
             pd[idx] = addr | X86_PTE_PRESENT | X86_PTE_WRITE | X86_PTE_HUGE;
     }
     flush_tlb();
+
+    /* 1-2 GiB: the PDP slot for this window is wired in boot.S (pdp[1]
+       -> pd_table1), so identity-map the window the same way as the
+       0-1 GiB and 2-4 GiB windows. Firmware (ACPI tables, MMIO) often
+       places data here; without it any access through this range faults. */
+    pd = pd_table1;
+    for (int idx = 0; idx < 512; idx++)
+    {
+        if (pd[idx] & X86_PTE_PRESENT) continue;
+        uint64_t addr = 0x40000000ULL + idx * 0x200000ULL;
+        if (addr_in_reserved_region(addr))
+            pd[idx] = addr | X86_PTE_PRESENT | X86_PTE_HUGE;
+        else
+            pd[idx] = addr | X86_PTE_PRESENT | X86_PTE_WRITE | X86_PTE_HUGE;
+    }
 
     pd = pd_table2;
     for (int idx = 0; idx < 512; idx++)
@@ -419,6 +464,53 @@ void mmu_arch_init(void)
         kernel_root->entry[508] = pdp_page | X86_PTE_PRESENT | X86_PTE_WRITE;
         flush_tlb();
     }
+
+    /* Above 4 GiB: PDP slots >= 4 select 1 GiB identity windows (PDPE).
+       Only emit the ones that hold RAM or ACPI data, so CPUs without
+       1 GiB page support and RAM above the used range are unaffected. */
+    {
+        uint64_t top = identity_top_addr();
+        uint32_t a, b, c, d;
+        __asm__ volatile("cpuid"
+                         : "=a"(a), "=b"(b), "=c"(c), "=d"(d)
+                         : "a"(0x80000001u));
+        if (d & (1u << 26))
+        {
+            for (uint64_t g = 4; g < 512 && (g << 30) < top; g++)
+                pdp_table[g] = (g << 30) | X86_PTE_PRESENT |
+                               X86_PTE_WRITE | X86_PTE_HUGE;
+        }
+    }
+    flush_tlb();
+}
+
+/* Identity-map the 2 MiB chunk of `phys` in the PD table that owns its
+   window: 0-1 GiB -> pd_table, 1-2 GiB -> pd_table1, 2-3 GiB -> pd_table2,
+   3-4 GiB -> pd_table3. phys >= 4 GiB needs no PD entry: the PDP 1 GiB
+   (PDPE) identity windows installed by mmu_arch_init() already cover it.
+   Used by the x86 MMIO shim, whose legacy implementation only touched
+   pd_table3 (so it only worked for MMIO in the 3-4 GiB window). */
+int mmu_identity_map_chunk(uint64_t phys)
+{
+    if (phys >= 0x100000000ULL)
+        return 0;
+
+    uint64_t chunk = phys & ~((uint64_t)0x1FFFFF);
+    unsigned int idx = (unsigned int)((chunk >> 21) & 0x1FF);
+    uint64_t *tbl;
+
+    switch ((chunk >> 30) & 0x3u)
+    {
+    case 0: tbl = pd_table; break;
+    case 1: tbl = pd_table1; break;
+    case 2: tbl = pd_table2; break;
+    default: tbl = pd_table3; break;
+    }
+
+    /* The MMIO encoding: present, writable, 2 MiB huge, uncached. */
+    tbl[idx] = chunk | X86_PTE_PRESENT | X86_PTE_WRITE |
+                X86_PTE_HUGE | X86_PTE_PCD | X86_PTE_PWT;
+    return 1;
 }
 
 int mmu_map(struct mmu_root *root, uint64_t virt, uint64_t phys, uint32_t flags)
@@ -950,7 +1042,15 @@ void *mmu_map_framebuffer(uintptr_t phys, size_t size)
     mmu_pat_init();
     uintptr_t start = phys & ~(uintptr_t)0x1FFFFF;
     uintptr_t end = phys + size;
-    uintptr_t first_virt = 0;
+
+    /* VA of the first chunk. When the framebuffer already lives in the
+       2-4 GiB window covered by pd_table2/pd_table3, keep VA == phys;
+       otherwise park the framebuffer at the window base. */
+    uintptr_t va_first;
+    if (start >= 0x80000000ULL && start < 0x100000000ULL)
+        va_first = start;
+    else
+        va_first = 0x80000000ULL + ((start >> 21) & 0x1FF) * 0x200000ULL;
 
     /* Drop any stale cached lines from the previous WB/WT mapping before
        switching the memory type. */
@@ -958,18 +1058,29 @@ void *mmu_map_framebuffer(uintptr_t phys, size_t size)
 
     for (uintptr_t p = start; p < end; p += 0x200000)
     {
-        unsigned int idx = (p >> 21) & 0x1FF;
-        uint64_t entry = p | X86_PTE_PRESENT | X86_PTE_WRITE | X86_PTE_HUGE;
+        /* VA of this chunk: the chunks advance 2 MiB from the first
+           one. Indexing the PD tables by the VA (not by the physical
+           address) keeps a framebuffer that straddles a 1 GiB boundary
+           from wrapping the index. */
+        uintptr_t va_base = va_first + (p - start);
+        if (va_base >= 0x100000000ULL)
+            continue;
+        unsigned int idx = (unsigned int)((va_base >> 21) & 0x1FF);
+        uint64_t entry = (uint64_t)p | X86_PTE_PRESENT | X86_PTE_WRITE |
+                        X86_PTE_HUGE;
         if (pat_available)
             entry |= X86_PTE_PAT_LARGE; /* WC: PAT=1, PCD=0, PWT=0 */
         else
             entry |= X86_PTE_PWT | X86_PTE_PCD; /* no PAT: safe UC fallback */
-        pd_table2[idx] = entry;
-        if (p == start)
-            first_virt = 0x80000000ULL + idx * 0x200000ULL;
+        /* pd_table2 covers the 2-3 GiB window, pd_table3 the 3-4 GiB
+           window; route each chunk to the table that owns its VA. */
+        if (va_base < 0xC0000000ULL)
+            pd_table2[idx] = entry;
+        else
+            pd_table3[idx] = entry;
     }
 
     flush_tlb();
     smp_tlb_shootdown();
-    return (void *)(first_virt + (phys & 0x1FFFFF));
+    return (void *)(va_first + (phys & 0x1FFFFF));
 }
