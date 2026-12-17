@@ -2475,6 +2475,38 @@ static uint64_t sys_axdrv_mmio_unmap(uint64_t a1, uint64_t a2, uint64_t a3,
     return (uint64_t)axdrv_session_mmio_unmap(t->pid, a1, a2);
 }
 
+static uint64_t sys_axdrv_irq_subscribe(uint64_t a1, uint64_t a2,
+                                        uint64_t a3, uint64_t a4,
+                                        uint64_t a5, uint64_t a6)
+{
+    (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
+    struct thread *t = sched_current();
+    if (!t || !sec_check_cap(t, CAP_DRIVER) || !sec_check_cap(t, CAP_RESOURCE))
+        return (uint64_t)-EPERM;
+    return (uint64_t)axdrv_session_irq_subscribe(t->pid, a1);
+}
+
+static uint64_t sys_axdrv_irq_unsubscribe(uint64_t a1, uint64_t a2,
+                                          uint64_t a3, uint64_t a4,
+                                          uint64_t a5, uint64_t a6)
+{
+    (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
+    struct thread *t = sched_current();
+    if (!t || !sec_check_cap(t, CAP_DRIVER) || !sec_check_cap(t, CAP_RESOURCE))
+        return (uint64_t)-EPERM;
+    return (uint64_t)axdrv_session_irq_unsubscribe(t->pid, a1);
+}
+
+static uint64_t sys_axdrv_irq_ack(uint64_t a1, uint64_t a2, uint64_t a3,
+                                  uint64_t a4, uint64_t a5, uint64_t a6)
+{
+    (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
+    struct thread *t = sched_current();
+    if (!t || !sec_check_cap(t, CAP_DRIVER) || !sec_check_cap(t, CAP_RESOURCE))
+        return (uint64_t)-EPERM;
+    return (uint64_t)axdrv_session_irq_ack(t->pid, a1);
+}
+
 static uint64_t sys_chmod(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a3;(void)a4;(void)a5;
@@ -4248,6 +4280,9 @@ static syscall_fn syscall_table[] = {
     [SYS_AXDRV_EVENT_WAIT] = sys_axdrv_event_wait,
     [SYS_AXDRV_MMIO_MAP] = sys_axdrv_mmio_map,
     [SYS_AXDRV_MMIO_UNMAP] = sys_axdrv_mmio_unmap,
+    [SYS_AXDRV_IRQ_SUBSCRIBE] = sys_axdrv_irq_subscribe,
+    [SYS_AXDRV_IRQ_UNSUBSCRIBE] = sys_axdrv_irq_unsubscribe,
+    [SYS_AXDRV_IRQ_ACK] = sys_axdrv_irq_ack,
 };
 
 /* ABI guard (issue #33): the table must cover every number defined in the

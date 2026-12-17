@@ -184,6 +184,14 @@ void isr_init(void)
     extern void isr_ipi_resched(void), isr_ipi_tlb(void);
     extern void isr_ipi_call(void), isr_ipi_stop(void);
     extern void isr_apic_err(void);
+    extern void isr_pci_irq0(void), isr_pci_irq1(void);
+    extern void isr_pci_irq2(void), isr_pci_irq3(void);
+    extern void isr_pci_irq4(void), isr_pci_irq5(void);
+    extern void isr_pci_irq6(void), isr_pci_irq7(void);
+    extern void isr_pci_irq8(void), isr_pci_irq9(void);
+    extern void isr_pci_irq10(void), isr_pci_irq11(void);
+    extern void isr_pci_irq12(void), isr_pci_irq13(void);
+    extern void isr_pci_irq14(void), isr_pci_irq15(void);
 
     uintptr_t handlers[32] = {
         (uintptr_t)isr0,  (uintptr_t)isr1,  (uintptr_t)isr2,  (uintptr_t)isr3,
@@ -209,6 +217,18 @@ void isr_init(void)
     idt_set_gate(0x21, (uintptr_t)isr_kbd, 0x8E, 0);
     idt_set_gate(0x22, (uintptr_t)isr_mouse, 0x8E, 0);
     idt_set_gate(0x24, (uintptr_t)isr_serial, 0x8E, 0);
+    uintptr_t pci_irq_stubs[16] = {
+        (uintptr_t)isr_pci_irq0, (uintptr_t)isr_pci_irq1,
+        (uintptr_t)isr_pci_irq2, (uintptr_t)isr_pci_irq3,
+        (uintptr_t)isr_pci_irq4, (uintptr_t)isr_pci_irq5,
+        (uintptr_t)isr_pci_irq6, (uintptr_t)isr_pci_irq7,
+        (uintptr_t)isr_pci_irq8, (uintptr_t)isr_pci_irq9,
+        (uintptr_t)isr_pci_irq10, (uintptr_t)isr_pci_irq11,
+        (uintptr_t)isr_pci_irq12, (uintptr_t)isr_pci_irq13,
+        (uintptr_t)isr_pci_irq14, (uintptr_t)isr_pci_irq15
+    };
+    for (int irq = 0; irq < 16; irq++)
+        idt_set_gate((uint8_t)(0x50 + irq), pci_irq_stubs[irq], 0x8E, 0);
     idt_set_gate(IPI_VECTOR_RESCHEDULE, (uintptr_t)isr_ipi_resched, 0x8E, 0);
     idt_set_gate(IPI_VECTOR_TLB, (uintptr_t)isr_ipi_tlb, 0x8E, 0);
     idt_set_gate(IPI_VECTOR_CALL, (uintptr_t)isr_ipi_call, 0x8E, 0);

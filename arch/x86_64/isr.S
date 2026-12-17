@@ -18,6 +18,15 @@ isr\n:
     jmp isr_common
 .endm
 
+.macro ISR_VECTOR symbol, vector
+.align 8
+.global \symbol
+\symbol:
+    push 0
+    push \vector
+    jmp isr_common
+.endm
+
 isr_common:
     push r15
     push r14
@@ -94,6 +103,24 @@ ISR_NOERRCODE 28
 ISR_NOERRCODE 29
 ISR_ERRCODE   30
 ISR_NOERRCODE 31
+
+/* Brokered PCI legacy IRQ vectors (0x50-0x5F). */
+ISR_VECTOR isr_pci_irq0, 0x50
+ISR_VECTOR isr_pci_irq1, 0x51
+ISR_VECTOR isr_pci_irq2, 0x52
+ISR_VECTOR isr_pci_irq3, 0x53
+ISR_VECTOR isr_pci_irq4, 0x54
+ISR_VECTOR isr_pci_irq5, 0x55
+ISR_VECTOR isr_pci_irq6, 0x56
+ISR_VECTOR isr_pci_irq7, 0x57
+ISR_VECTOR isr_pci_irq8, 0x58
+ISR_VECTOR isr_pci_irq9, 0x59
+ISR_VECTOR isr_pci_irq10, 0x5A
+ISR_VECTOR isr_pci_irq11, 0x5B
+ISR_VECTOR isr_pci_irq12, 0x5C
+ISR_VECTOR isr_pci_irq13, 0x5D
+ISR_VECTOR isr_pci_irq14, 0x5E
+ISR_VECTOR isr_pci_irq15, 0x5F
 
 .global isr_timer
 isr_timer:
