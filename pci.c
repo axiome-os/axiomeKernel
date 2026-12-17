@@ -178,6 +178,20 @@ uint64_t pci_bar_addr(const struct pci_device *p, int idx)
     return (uint64_t)(raw & 0xFFFFFFF0);
 }
 
+int pci_bar_is_mmio(const struct pci_device *p, int idx)
+{
+    if (!p || idx < 0 || idx > 5)
+        return 0;
+    uint32_t raw = p->bar[idx];
+    if (!raw || (raw & 1))
+        return 0;
+    /* A 64-bit BAR's upper dword is not an independent BAR. */
+    if (idx > 0 && (p->bar[idx - 1] & 1) == 0 &&
+        ((p->bar[idx - 1] >> 1) & 3) == 2)
+        return 0;
+    return ((raw >> 1) & 3) != 3;
+}
+
 /* Probe the size of BAR `idx` by writing all-ones and reading back the
    size mask, then restoring the original BAR value. Returns the size in
    bytes, or 0 if the BAR is unimplemented. Call only while the device is
@@ -191,14 +205,31 @@ uint64_t pci_bar_size(const struct pci_device *p, int idx)
         return 0;
     int reg = 0x10 + idx * 4;
     uint32_t orig = pci_read32(p->bus, p->dev, p->func, reg);
-    pci_write32(p->bus, p->dev, p->func, reg, 0xFFFFFFFFu);
-    uint32_t mask = pci_read32(p->bus, p->dev, p->func, reg);
-    pci_write32(p->bus, p->dev, p->func, reg, orig);
     if (raw & 1) {
         /* I/O bar: 16-bit size field. */
+        pci_write32(p->bus, p->dev, p->func, reg, 0xFFFFFFFFu);
+        uint32_t mask = pci_read32(p->bus, p->dev, p->func, reg);
+        pci_write32(p->bus, p->dev, p->func, reg, orig);
         mask &= 0xFFFC;
         return (~mask + 1) & 0xFFFFu;
     }
-    mask &= 0xFFFFFFF0;
-    return (~mask + 1ULL);
+    int is_64 = ((raw >> 1) & 3) == 2 && idx < 5;
+    uint32_t hi_orig = is_64
+        ? pci_read32(p->bus, p->dev, p->func, reg + 4) : 0;
+    pci_write32(p->bus, p->dev, p->func, reg, 0xFFFFFFFFu);
+    if (is_64)
+        pci_write32(p->bus, p->dev, p->func, reg + 4, 0xFFFFFFFFu);
+    uint32_t lo_mask = pci_read32(p->bus, p->dev, p->func, reg);
+    uint32_t hi_mask = is_64
+        ? pci_read32(p->bus, p->dev, p->func, reg + 4) : 0;
+    if (is_64)
+        pci_write32(p->bus, p->dev, p->func, reg + 4, hi_orig);
+    pci_write32(p->bus, p->dev, p->func, reg, orig);
+    lo_mask &= 0xFFFFFFF0u;
+    if (is_64)
+    {
+        uint64_t mask = ((uint64_t)hi_mask << 32) | lo_mask;
+        return ~mask + 1ULL;
+    }
+    return (uint32_t)(~lo_mask + 1u);
 }

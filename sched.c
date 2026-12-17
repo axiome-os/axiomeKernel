@@ -923,6 +923,9 @@ int sched_set_current_image(struct mmu_root *mmu, void *rip, void *user_rsp,
     struct thread *t = sched_current();
     if (!t || !t->syscall_iret)
         return -1;
+    /* A userspace-driver session owns mappings in the outgoing address
+       space. Revoke them before that root can be freed during exec. */
+    axdrv_session_close_all(t->pid);
     struct mmu_root *old = t->mmu;
     t->mmu = mmu;
     t->user_rsp = (uint64_t)user_rsp;

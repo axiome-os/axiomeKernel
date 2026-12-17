@@ -2454,6 +2454,27 @@ static uint64_t sys_axdrv_event_wait(uint64_t a1, uint64_t a2, uint64_t a3,
         ? (uint64_t)-EFAULT : 0;
 }
 
+static uint64_t sys_axdrv_mmio_map(uint64_t a1, uint64_t a2, uint64_t a3,
+                                   uint64_t a4, uint64_t a5, uint64_t a6)
+{
+    (void)a6;
+    struct thread *t = sched_current();
+    if (!t || !sec_check_cap(t, CAP_DRIVER) || !sec_check_cap(t, CAP_RESOURCE))
+        return (uint64_t)-EPERM;
+    return (uint64_t)axdrv_session_mmio_map(t->pid, a1, (unsigned int)a2,
+                                             a3, a4, a5);
+}
+
+static uint64_t sys_axdrv_mmio_unmap(uint64_t a1, uint64_t a2, uint64_t a3,
+                                     uint64_t a4, uint64_t a5, uint64_t a6)
+{
+    (void)a3; (void)a4; (void)a5; (void)a6;
+    struct thread *t = sched_current();
+    if (!t || !sec_check_cap(t, CAP_DRIVER) || !sec_check_cap(t, CAP_RESOURCE))
+        return (uint64_t)-EPERM;
+    return (uint64_t)axdrv_session_mmio_unmap(t->pid, a1, a2);
+}
+
 static uint64_t sys_chmod(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a3;(void)a4;(void)a5;
@@ -4225,6 +4246,8 @@ static syscall_fn syscall_table[] = {
     [SYS_AXDRV_SESSION_OPEN] = sys_axdrv_session_open,
     [SYS_AXDRV_SESSION_CLOSE] = sys_axdrv_session_close,
     [SYS_AXDRV_EVENT_WAIT] = sys_axdrv_event_wait,
+    [SYS_AXDRV_MMIO_MAP] = sys_axdrv_mmio_map,
+    [SYS_AXDRV_MMIO_UNMAP] = sys_axdrv_mmio_unmap,
 };
 
 /* ABI guard (issue #33): the table must cover every number defined in the

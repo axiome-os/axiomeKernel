@@ -59,4 +59,8 @@ uint64_t pci_bar_addr(const struct pci_device *p, int idx);
    unimplemented. The device must be quiescent (bus master not enabled). */
 uint64_t pci_bar_size(const struct pci_device *p, int idx);
 
+/* True when BAR `idx` is a memory BAR (not port I/O or a 64-bit BAR's
+   continuation slot). */
+int pci_bar_is_mmio(const struct pci_device *p, int idx);
+
 #endif
