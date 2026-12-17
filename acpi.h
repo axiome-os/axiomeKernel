@@ -169,6 +169,16 @@ int  acpi_ioapic_count(void);
 int  acpi_ioapic_info(int idx, uint64_t *addr, uint32_t *gsi_base);
 int  acpi_iso_lookup(uint8_t irq, uint32_t *gsi, uint16_t *flags);
 
+/* Intel DMAR units reported by firmware. Discovery does not imply that
+   translation is enabled or that DMA is isolated. */
+struct acpi_dmar_unit {
+    uint64_t register_base;
+    uint16_t segment;
+    uint8_t include_all;
+};
+int acpi_dmar_unit_count(void);
+int acpi_dmar_unit_info(int idx, struct acpi_dmar_unit *out);
+
 /* System power control (called from sys_reboot / sys_poweroff). Best-effort
    on bare metal; reliable on QEMU. acpi_poweroff() falls back to a reset if
    ACPI S5 hardware is unavailable. */

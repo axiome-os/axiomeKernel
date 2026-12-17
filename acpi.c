@@ -67,6 +67,10 @@ struct madt_cpu_info {
 static struct madt_cpu_info g_madt_cpus[64];
 static int g_madt_cpu_count;
 
+#define ACPI_DMAR_MAX_UNITS 8
+static struct acpi_dmar_unit g_dmar_units[ACPI_DMAR_MAX_UNITS];
+static int g_dmar_unit_count;
+
 static uint8_t acpi_checksum(const void *table, uint32_t length)
 {
     uint8_t sum = 0;
@@ -180,6 +184,92 @@ static struct acpi_sdt_header *acpi_find_table(const char *signature)
     ctx.found = 0;
     acpi_for_each_table(acpi_find_table_cb, &ctx);
     return ctx.found;
+}
+
+struct dmar_subtable_header {
+    uint16_t type;
+    uint16_t length;
+} __attribute__((packed));
+
+struct dmar_drhd_prefix {
+    uint16_t type;
+    uint16_t length;
+    uint8_t flags;
+    uint8_t reserved;
+    uint16_t segment;
+    uint64_t register_base;
+} __attribute__((packed));
+
+/* Parse DRHD topology for diagnostics and future initialization. This does
+   not map registers or enable translation. */
+static void acpi_init_dmar(struct acpi_sdt_header *hdr)
+{
+    g_dmar_unit_count = 0;
+    if (!hdr)
+        return;
+    if (hdr->length < sizeof(*hdr) + 12 ||
+        hdr->length > ACPI_MAX_TABLE_LENGTH ||
+        acpi_checksum(hdr, hdr->length) != 0)
+    {
+        printk("ACPI: invalid DMAR table; IOMMU discovery ignored\n");
+        return;
+    }
+
+    uint8_t *p = (uint8_t *)hdr + sizeof(*hdr) + 12;
+    uint8_t *end = (uint8_t *)hdr + hdr->length;
+    while ((size_t)(end - p) >= sizeof(struct dmar_subtable_header))
+    {
+        struct dmar_subtable_header *sub =
+            (struct dmar_subtable_header *)p;
+        if (sub->length < sizeof(*sub) || (size_t)(end - p) < sub->length)
+        {
+            g_dmar_unit_count = 0;
+            printk("ACPI: malformed DMAR structure; IOMMU discovery ignored\n");
+            return;
+        }
+        if (sub->type == 0) /* DRHD */
+        {
+            if (sub->length < sizeof(struct dmar_drhd_prefix) ||
+                g_dmar_unit_count >= ACPI_DMAR_MAX_UNITS)
+            {
+                g_dmar_unit_count = 0;
+                printk("ACPI: invalid/excessive DMAR remapping units\n");
+                return;
+            }
+            struct dmar_drhd_prefix *drhd = (struct dmar_drhd_prefix *)p;
+            if (!drhd->register_base || (drhd->register_base & 0xFFF))
+            {
+                g_dmar_unit_count = 0;
+                printk("ACPI: invalid DMAR register base\n");
+                return;
+            }
+            struct acpi_dmar_unit *unit =
+                &g_dmar_units[g_dmar_unit_count++];
+            unit->register_base = drhd->register_base;
+            unit->segment = drhd->segment;
+            unit->include_all = drhd->flags & 1;
+        }
+        p += sub->length;
+    }
+    if (p != end)
+    {
+        g_dmar_unit_count = 0;
+        printk("ACPI: truncated DMAR structure header\n");
+        return;
+    }
+}
+
+int acpi_dmar_unit_count(void)
+{
+    return g_dmar_unit_count;
+}
+
+int acpi_dmar_unit_info(int idx, struct acpi_dmar_unit *out)
+{
+    if (!out || idx < 0 || idx >= g_dmar_unit_count)
+        return -1;
+    *out = g_dmar_units[idx];
+    return 0;
 }
 
 /* ---- \_S5_ lookup ----------------------------------------------------
@@ -803,6 +893,7 @@ void acpi_init(void *rsdp_addr)
        must not abort init: the FACP/DSDT parsing below is what power
        control needs, and it is independent of the MADT. */
     acpi_init_madt((struct acpi_sdt_header *)acpi_find_table("APIC"));
+    acpi_init_dmar(acpi_find_table("DMAR"));
     acpi_init_fadt();
 }
 

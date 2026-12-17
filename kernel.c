@@ -35,6 +35,7 @@
 #include "arp.h"
 #include "module.h"
 #include "acpi.h"
+#include "iommu.h"
 #include "mmap.h"
 #include "hal/cshim.h"
 #include "hal/hal_bootinfo.h"
@@ -95,6 +96,7 @@ void kmain(struct axboot_info *info)
        debug mode on this is a no-op so the framebuffer can be a log console. */
     splash_show();
     acpi_init(acpi_rsdp_addr);
+    iommu_init();
     splash_set_progress(300);
 
     /* Boot environment as seen through the HAL (filled by the boot glue,
