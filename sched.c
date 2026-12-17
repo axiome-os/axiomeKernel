@@ -1,4 +1,5 @@
 #include "sched.h"
+#include "../axdrivers/kernel/broker/broker.h"
 #include "arch_mmu.h"
 #include "clock.h"
 #include "printk.h"
@@ -1280,6 +1281,7 @@ void sched_exit(int status)
        on a dead owner (the mutex would stay locked forever). */
     mutex_release_all_held(self);
     xhci_mutex_release_all(self);
+    axdrv_session_close_all(self->pid);
     thread_close_fds(self);
     klog("Sched: '%s' (pid=%d) exiting status=%d\n", self->name, self->pid, status);
 

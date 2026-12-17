@@ -37,6 +37,7 @@
 #include "aluminium.h"
 #include "cpu.h"
 #include "arch_mmu.h"
+#include "../axdrivers/kernel/broker/broker.h"
 
 /* SEEK_* whence constants (must match userspace libc/syscall.h). */
 #define SEEK_SET 0
@@ -2412,6 +2413,30 @@ static uint64_t sys_module_unload(uint64_t a1, uint64_t a2, uint64_t a3, uint64_
     return (uint64_t)module_unload(name);
 }
 
+/* ---- axdrivers userspace session broker ---- */
+
+static uint64_t sys_axdrv_session_open(uint64_t a1, uint64_t a2, uint64_t a3,
+                                       uint64_t a4, uint64_t a5, uint64_t a6)
+{
+    (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
+    struct thread *t = sched_current();
+    if (!t || !sec_check_cap(t, CAP_DRIVER) || !sec_check_cap(t, CAP_RESOURCE))
+        return (uint64_t)-EPERM;
+    uint64_t handle = 0;
+    int rc = axdrv_session_open(t->pid, a1, &handle);
+    return rc < 0 ? (uint64_t)rc : handle;
+}
+
+static uint64_t sys_axdrv_session_close(uint64_t a1, uint64_t a2, uint64_t a3,
+                                        uint64_t a4, uint64_t a5, uint64_t a6)
+{
+    (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
+    struct thread *t = sched_current();
+    if (!t)
+        return (uint64_t)-EPERM;
+    return (uint64_t)axdrv_session_close(t->pid, a1);
+}
+
 static uint64_t sys_chmod(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a3;(void)a4;(void)a5;
@@ -4180,6 +4205,8 @@ static syscall_fn syscall_table[] = {
     [SYS_SETMEMLIMIT]       = sys_setmemlimit,
     [SYS_SHM_STAT]          = sys_shm_stat,
     [SYS_SHM_DETACH]        = sys_shm_detach,
+    [SYS_AXDRV_SESSION_OPEN] = sys_axdrv_session_open,
+    [SYS_AXDRV_SESSION_CLOSE] = sys_axdrv_session_close,
 };
 
 /* ABI guard (issue #33): the table must cover every number defined in the

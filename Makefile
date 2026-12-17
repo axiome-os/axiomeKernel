@@ -47,6 +47,9 @@ C_SRCS += $(AXDRV_CORE_SRCS)
 # axdrivers resource manager (records, MMIO/IRQ/DMA acquire/release).
 AXDRV_RESOURCE_SRCS := $(wildcard ../axdrivers/kernel/resource/*.c)
 C_SRCS += $(AXDRV_RESOURCE_SRCS)
+# axdrivers userspace resource broker (session ownership/lifetime).
+AXDRV_BROKER_SRCS := $(wildcard ../axdrivers/kernel/broker/*.c)
+C_SRCS += $(AXDRV_BROKER_SRCS)
 # Built-in storage drivers: their sources live under modules/ but they link
 # into kernel.elf (not .kxt) and register via driver_init(). The define
 # switches their packaging tail from MODULE_INIT to *_driver_init().

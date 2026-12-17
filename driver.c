@@ -312,6 +312,8 @@ int driver_probe_pci(struct pci_device *pdev)
     struct axdrv_device *ad = axdrv_device_for_pci(pdev);
     if (!ad)
         return 0;
+    if (__sync_val_compare_and_swap(&ad->userspace_owner_pid, 0, -1) != 0)
+        return 1;
     ad->driver = drv;
 
     /* Run the probe: through the driver's new ops->probe adapter when
@@ -329,7 +331,11 @@ int driver_probe_pci(struct pci_device *pdev)
             result = legacy->probe(pdev);
     }
     if (result < 0)
+    {
+        ad->driver = 0;
+        (void)__sync_bool_compare_and_swap(&ad->userspace_owner_pid, -1, 0);
         return 0;
+    }
 
     struct driver *legacy = driver_legacy_for_axdrv(drv);
     if (legacy)
