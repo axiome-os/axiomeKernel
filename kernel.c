@@ -214,6 +214,11 @@ void kmain(struct axboot_info *info)
        keeps booting even if an AP fails to come online. */
     smp_init();
 
+    /* x2APIC mode is switched only after the SMP INIT/SIPI sequence
+       (see apic_switch_x2apic): in x2APIC mode the MMIO ICR
+       registers are reserved. */
+    apic_switch_x2apic();
+
     vfs_init();
 
     procfs_init();

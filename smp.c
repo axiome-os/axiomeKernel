@@ -310,6 +310,10 @@ void smp_ap_entry(struct cpu *cpu)
     syscall_cpu_init();
     mmu_pat_init(); /* IA32_PAT is a per-CPU MSR */
     apic_cpu_init(cpu);
+    /* x2APIC mode (IA32_APIC_BASE_MSR bit 10) is switched after the
+       SMP INIT/SIPI sequence: in x2APIC mode the MMIO ICR registers
+       are reserved, so ICR traffic has to use the x2APIC ICR MSRs. */
+    apic_switch_x2apic();
 
     /* Scheduler hook: creates this CPU's idle thread, marks the CPU
        online, and switches to the idle thread (never returns). */

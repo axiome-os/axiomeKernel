@@ -14,6 +14,10 @@ void apic_init(void);
 /* Per-CPU LAPIC + timer initialization. Call on the BSP (via apic_init)
    and on every AP from its entry path. */
 void apic_cpu_init(struct cpu *cpu);
+/* Switch this CPU's LAPIC into x2APIC mode (IA32_APIC_BASE_MSR
+   bit 10). Call after the SMP INIT/SIPI sequence: in x2APIC mode
+   the MMIO ICR registers are reserved. */
+void apic_switch_x2apic(void);
 void apic_timer_start(uint32_t count);
 void apic_eoi(void);
 uint32_t apic_get_id(void);
