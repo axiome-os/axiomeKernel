@@ -12,9 +12,10 @@
 /* Machine Check Architecture handling.
  *
  * Enable path (per CPU, from apic_cpu_init): CPUID-gated probe of
- * MCE/MCA, CR4.MCE, per-bank MCi_CTL enable bits only. On CPUs without MCA (the
- * QEMU default model) this is a silent no-op and #MC falls through to
- * the generic bugcheck -- still correct, just undiagnosed.
+ * MCE/MCA, CR4.MCE, per-bank MCi_CTL enable bits only. On CPUs
+ * without MCA (the QEMU default model) this is a silent no-op
+ * and #MC falls through to the generic bugcheck -- still correct,
+ * just undiagnosed.
  *
  * #MC path: decode each valid bank from the MCA MSRs. Corrected
  * errors are counted and cleared. Uncorrectable errors poison the
