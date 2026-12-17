@@ -148,6 +148,9 @@ static void smp_prepare_trampoline(struct cpu *cpu)
     gdtr->limit = 16 * 8 - 1;
     gdtr->base = (uint64_t)(uintptr_t)cpu->gdt;
 
+    /* The per-AP IDTR points at the shared idt_table: every gate
+       installed by isr_init is visible to every AP, including
+       vector 0xFE (the APIC error vector). */
     idtr->limit = 256 * 16 - 1;
     idtr->base = (uint64_t)(uintptr_t)idt_table;
 

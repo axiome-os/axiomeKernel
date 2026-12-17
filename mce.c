@@ -194,7 +194,10 @@ enum mce_result mce_handle(struct isr_frame *frame)
         wrmsr32(MCI_STATUS(i), status & ~MCI_VAL);
         if (!addr_valid)
         {
-            /* Unusable address: no frame to poison. Keep
+            /* Unusable address: no frame to poison (addr_valid is
+               false when the ADDRV bit is clear or when the masked
+               address is 0 -- physical address 0 is never a frame,
+               since frames have nonzero addresses). Keep
                scanning the remaining banks. */
             bad = 1;
             continue;

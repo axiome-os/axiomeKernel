@@ -223,6 +223,9 @@ void isr_init(void)
     hal_irq_register(IPI_VECTOR_TLB, smp_ipi_tlb_handler, 0);
     hal_irq_register(IPI_VECTOR_CALL, smp_ipi_call_handler, 0);
     hal_irq_register(IPI_VECTOR_STOP, smp_ipi_stop_handler, 0);
+    /* Vector 0xFE (APIC error): the IDT is shared -- each AP's IDTR
+       base points at the same idt_table (see smp.c), so this gate
+       is visible on every AP, not just the BSP. */
     idt_set_gate(0xFE, (uintptr_t)isr_apic_err, 0x8E, 0);
     hal_irq_register(0xFE, apic_error_wrapper, 0);
 }
