@@ -2437,6 +2437,23 @@ static uint64_t sys_axdrv_session_close(uint64_t a1, uint64_t a2, uint64_t a3,
     return (uint64_t)axdrv_session_close(t->pid, a1);
 }
 
+static uint64_t sys_axdrv_event_wait(uint64_t a1, uint64_t a2, uint64_t a3,
+                                     uint64_t a4, uint64_t a5, uint64_t a6)
+{
+    (void)a3; (void)a4; (void)a5; (void)a6;
+    struct thread *t = sched_current();
+    if (!t || !sec_check_cap(t, CAP_DRIVER) || !sec_check_cap(t, CAP_RESOURCE))
+        return (uint64_t)-EPERM;
+    if (!a2 || !user_range_ok(a2, sizeof(struct axdrv_event), 1))
+        return (uint64_t)-EFAULT;
+    struct axdrv_event event;
+    int rc = axdrv_session_event_wait(t->pid, a1, &event);
+    if (rc < 0)
+        return (uint64_t)rc;
+    return copy_to_user((void *)a2, &event, sizeof(event)) < 0
+        ? (uint64_t)-EFAULT : 0;
+}
+
 static uint64_t sys_chmod(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a3;(void)a4;(void)a5;
@@ -4207,6 +4224,7 @@ static syscall_fn syscall_table[] = {
     [SYS_SHM_DETACH]        = sys_shm_detach,
     [SYS_AXDRV_SESSION_OPEN] = sys_axdrv_session_open,
     [SYS_AXDRV_SESSION_CLOSE] = sys_axdrv_session_close,
+    [SYS_AXDRV_EVENT_WAIT] = sys_axdrv_event_wait,
 };
 
 /* ABI guard (issue #33): the table must cover every number defined in the
