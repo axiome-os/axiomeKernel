@@ -122,6 +122,11 @@ int apic_use_x2apic(void)
     return x2apic_active();
 }
 
+/* Program the calling CPU's timer from g_timer_reload / TSC-deadline
+   availability. Defined below; forward-declared in case the
+   post-IRQ calibration needs to reprogram to periodic mode. */
+static void apic_program_timer(struct cpu *cpu);
+
 /* APIC id resolution order: the x2APIC ID MSR (0x802) when this CPU is
    in x2APIC mode; otherwise the mapped LAPIC ID register; only before
    the LAPIC is mapped does the CPUID leaf-1 EBX fallback apply. */
@@ -158,11 +163,19 @@ void apic_timer_tick(void)
 {
     struct cpu *c = cpu_current();
 
-    /* TSC-deadline mode: rearm before EOI so a long handler cannot skip
-       a period (the deadline comparison is >=, stuck-at-past would fire
-       immediately on EOI if we rearmed late). */
+    /* TSC-deadline mode: re-arm from the previous deadline and never in
+       the past. A long handler makes next <= now, which would leave the
+       deadline in the past and fire the interrupt again immediately
+       (interrupt storm); clamp to now + per_tick instead. */
     if (c->tsc_deadline_per_tick)
-        wrmsr(IA32_TSC_DEADLINE_MSR, rdtsc() + c->tsc_deadline_per_tick);
+    {
+        uint64_t now = rdtsc();
+        uint64_t next = c->next_deadline + c->tsc_deadline_per_tick;
+        if (next <= now + 10000)
+            next = now + c->tsc_deadline_per_tick;
+        c->next_deadline = next;
+        wrmsr(IA32_TSC_DEADLINE_MSR, next);
+    }
 
     apic_eoi();
     if (c->id == 0)
@@ -218,6 +231,22 @@ void apic_calibrate_post_irq(void)
         ticks = 1;
 
     uint64_t real_ns = (uint64_t)CAL_WINDOWS * CAL_WIN_MS * 1000000ULL;
+    if (ticks < 200 || ticks > 2000)
+    {
+        /* Wrong tick count: the timer was on but its period was wrong
+           (e.g. a bogus tsc_hz probe put TSC-deadline periods in the
+           past). Print an error and fall back to the periodic timer. */
+        printk("APIC: post-irq calibrate: ERROR tick count %lu not in "
+               "200..2000 (expected ~400 in 400 ms)\n",
+               (unsigned long)ticks);
+        struct cpu *c = cpu_current();
+        c->tsc_deadline_per_tick = 0;
+        c->next_deadline = 0;
+        c->features &= ~CPU_FEAT_TSC_DEADLINE;
+        apic_program_timer(c);
+        /* Nominal periodic period: one tick per ms. */
+        ticks = real_ns / 1000000ULL;
+    }
     ns_per_tick_scaled = (real_ns << 20) / ticks;
 
     printk("APIC: post-irq calibrate: %lu ISR ticks in %lu ms => %lu ns/tick (scaled %lu)\n",
@@ -287,23 +316,35 @@ static void apic_program_timer(struct cpu *cpu)
 {
     uint32_t reload = g_timer_reload ? g_timer_reload
                                      : (uint32_t)ticks_per_ms;
+    uint64_t per_tick = 0;
     int use_deadline = (cpu->features & CPU_FEAT_TSC_DEADLINE) &&
                        cpu->tsc_hz != 0;
+
+    if (use_deadline)
+    {
+        per_tick = cpu->tsc_hz / 1000;
+        /* A bogus tsc_hz makes per_tick < 1000, i.e. a period shorter
+           than one handler: the TSC-deadline re-arm in apic_timer_tick
+           would then leave the deadline in the past and storm.
+           Fall back to the periodic timer instead of clamping. */
+        if (per_tick < 1000)
+            use_deadline = 0;
+    }
 
     apic_write(APIC_OFFSET_TIMER_DIV, APIC_TIMER_DIV16);
     if (use_deadline)
     {
-        uint64_t per_tick = cpu->tsc_hz / 1000;
-        if (per_tick < 1000)
-            per_tick = 1000;
+        uint64_t now = rdtsc();
         cpu->tsc_deadline_per_tick = per_tick;
+        cpu->next_deadline = now + per_tick;
         apic_write(APIC_OFFSET_LVT_TIMER,
                    APIC_VECTOR_TIMER | APIC_LVT_TSC_DEADLINE);
-        wrmsr(IA32_TSC_DEADLINE_MSR, rdtsc() + per_tick);
+        wrmsr(IA32_TSC_DEADLINE_MSR, cpu->next_deadline);
     }
     else
     {
         cpu->tsc_deadline_per_tick = 0;
+        cpu->next_deadline = 0;
         apic_write(APIC_OFFSET_LVT_TIMER,
                    APIC_VECTOR_TIMER | APIC_LVT_PERIODIC);
         apic_write(APIC_OFFSET_TIMER_INIT, reload);
@@ -378,6 +419,63 @@ void apic_switch_x2apic(void)
     wrmsr(IA32_APIC_BASE_MSR, apic_msr);
 }
 
+/* One PIT ch.2 one-shot of `count` PIT ticks; returns TSC cycles elapsed
+   over the window, or 0 if the OUT never arrived (bounded). The port
+   sequence matches apic_calibrate() exactly (gate-off mask 0xFE,
+   spin wait) so the one-shot reliably fires. */
+static uint64_t pit_window_tsc_cycles(uint16_t count)
+{
+    uint64_t t0 = rdtsc();
+    uint8_t ctl = inb(PIT_CTL);
+    outb(PIT_CTL, (uint8_t)(ctl & 0xFE));       /* gate off */
+    outb(PIT_CMD, 0xB0);                         /* ch2, lo/hi, mode 0 */
+    outb(PIT_CH2_DATA, (uint8_t)(count & 0xFF));
+    outb(PIT_CH2_DATA, (uint8_t)(count >> 8));
+    outb(PIT_CTL, (uint8_t)((ctl & 0xFC) | 0x01)); /* gate high: counting starts */
+    uint32_t pit_guard = 0;
+    while ((inb(PIT_CTL) & 0x20) == 0 && ++pit_guard < 5000000u)
+        ;
+    if (pit_guard >= 5000000u)
+    {
+        outb(PIT_CTL, ctl);
+        return 0;
+    }
+    uint64_t t1 = rdtsc();
+    outb(PIT_CTL, ctl);
+    return t1 - t0;
+}
+
+/* Calibrate the TSC frequency against a PIT channel-2 one-shot window
+   (~25 ms) when the CPUID probe (cpu_tsc_hz_probe in cpu.c) found
+   nothing. This is robust on every machine: TSC = crystal * EBX / EAX
+   is easy to get backwards or not at all (ECX=0 on many Intel parts).
+   Stores the result in the BSP CPU slot (authoritative, overrides any
+   CPUID estimate); the other slots inherit it via cpu_discover(). Must
+   run before apic_cpu_init() (which programs TSC-deadline mode from
+   cpu->tsc_hz) and before smp_init(). */
+static void apic_calibrate_tsc(void)
+{
+    /* ~30 ms window (same count as apic_calibrate(); the 16-bit count
+       must stay <= 65535, ~54.9 ms max). */
+    const uint16_t count = (uint16_t)((PIT_HZ * 30) / 1000);
+    uint64_t cycles = pit_window_tsc_cycles(count);
+    if (cycles == 0)
+        return;
+
+    /* cycles / (count / PIT_HZ) = cycles * PIT_HZ / count. */
+    uint64_t hz = cycles * PIT_HZ / count;
+    if (hz < 100000ULL || hz > 10000000000ULL)
+    {
+        printk("APIC: TSC calibration gave implausible %lu Hz, keeping CPUID value\n",
+               (unsigned long)hz);
+        return;
+    }
+
+    struct cpu *b = &g_cpus[0];
+    b->tsc_hz = hz;
+    printk("APIC: TSC calibrated to %lu Hz\n", (unsigned long)hz);
+}
+
 void apic_init(void)
 {
     struct cpu *cinit;
@@ -405,6 +503,12 @@ void apic_init(void)
     __asm__ volatile("outb %0, %1" : : "a"((uint8_t)0xFF), "d"((uint16_t)0x21));
 
     apic_calibrate();
+
+    /* TSC frequency: CPUID leaves 0x15/0x16, else a PIT-window
+       calibration. Must be done before apic_cpu_init(), which programs
+       TSC-deadline mode from cpu->tsc_hz. */
+    apic_calibrate_tsc();
+
     apic_cpu_init(cpu_current());
 
     cinit = cpu_current();

@@ -45,9 +45,13 @@ static uint32_t cpu_max_leaf(void)
     return eax;
 }
 
-/* TSC frequency from CPUID leaves 0x15/0x16 (Intel SDM). AMD parts report
-   leaf 0x15 EBX=0; fall back to a nominal rate - only AP startup delays
-   (INIT/SIPI settling) consume this before clock.c calibrates the TSC. */
+/* TSC frequency from CPUID leaves 0x15/0x16 (Intel SDM). Intel defines
+   leaf 0x15 as TSC = crystal(ECX) * EBX / EAX; parts that report EBX=0
+   for leaf 0x15 (AMD) or ECX=0 (no crystal info) yield nothing here.
+   Such a part is calibrated against the PIT later (apic_calibrate_tsc).
+   Returning 0 means "unknown: calibrate" - never guess a nominal rate,
+   a wrong tsc_hz turns the TSC-deadline APIC timer into an interrupt
+   storm (the deadline falls in the past before the handler returns). */
 static uint64_t cpu_tsc_hz_probe(void)
 {
     uint32_t eax, ebx, ecx, edx;
@@ -57,15 +61,15 @@ static uint64_t cpu_tsc_hz_probe(void)
     {
         cpu_cpuid(0x15, 0, &eax, &ebx, &ecx, &edx);
         if (eax && ebx && ecx)
-            return (uint64_t)ecx * eax / ebx;
+            return (uint64_t)ecx * ebx / eax;
     }
     if (max >= 0x16)
     {
         cpu_cpuid(0x16, 0, &eax, &ebx, &ecx, &edx);
-        if (eax)
-            return (uint64_t)eax * 1000000ULL;
+        if (eax & 0xFFFFu)
+            return (uint64_t)(eax & 0xFFFFu) * 1000000ULL;
     }
-    return 2000000000ULL;
+    return 0;
 }
 
 static void cpu_fill_features(struct cpu *cpu)

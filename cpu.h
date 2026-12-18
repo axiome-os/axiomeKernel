@@ -99,6 +99,7 @@ struct cpu {
     int32_t numa_node;
     uint64_t tsc_hz;
     uint64_t tsc_deadline_per_tick; /* TSC deadline for the APIC timer (0 = periodic) */
+    uint64_t next_deadline;        /* last TSC deadline programmed (TSC-deadline mode) */
     struct thread *idle;
     struct mmu_root *loaded_root;   /* address space currently in CR3 */
     volatile uint64_t tlb_pending_addr;
