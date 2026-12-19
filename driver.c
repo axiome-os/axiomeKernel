@@ -482,28 +482,32 @@ static long ideblk_write(struct device *d, uint64_t off, const void *buf, size_t
 static int ata_probe(struct pci_device *pdev)
 {
     (void)pdev;
-    if (device_find("ide0"))
-        return 0;
-    struct block_dev *bd = ide_get_dev(0, 0);
-    if (!bd || !bd->present)
+    /* Register one /dev/ideN node per present IDE drive so userspace
+     * can address any of them (e.g. the install target). */
+    static struct block_dev devs[4];
+    int n = ide_probe(devs, 4);
+    for (int i = 0; i < n; i++)
     {
-        /* ide_probe may not have been called yet; trigger it. */
-        static int tried;
-        if (!tried) { ide_probe(0, 0); tried = 1; }
-        bd = ide_get_dev(0, 0);
+        char nm[8];
+        nm[0] = 'i'; nm[1] = 'd'; nm[2] = 'e';
+        nm[3] = (char)('0' + i);
+        nm[4] = 0;
+        if (device_find(nm))
+            continue;
+        struct device *d = (struct device *)kmalloc(sizeof(struct device));
+        if (!d)
+            continue;
+        memset(d, 0, sizeof(*d));
+        dname(d->name, nm);
+        d->major = 3; d->minor = i; d->type = DEV_BLOCK;
+        d->drv = 0; d->priv = &devs[i];
+        d->ops.read = ideblk_read;
+        d->ops.write = ideblk_write;
+        device_register(d);
+        printk("DRV: %s -> /dev/%s (%lu sectors)\n",
+               nm, nm, (unsigned long)devs[i].total_sectors);
     }
-    if (!bd || !bd->present)
-        return 0;
-    struct device *d = (struct device *)kmalloc(sizeof(struct device));
-    memset(d, 0, sizeof(*d));
-    dname(d->name, "ide0");
-    d->major = 3; d->minor = 0; d->type = DEV_BLOCK;
-    d->drv = 0; d->priv = bd;
-    d->ops.read = ideblk_read;
-    d->ops.write = ideblk_write;
-    device_register(d);
-    printk("DRV: ide0 -> /dev/ide0 (%lu sectors)\n", (unsigned long)bd->total_sectors);
-    return 0;
+    return n > 0 ? 0 : -1;
 }
 
 /* ---- fb0 device (framebuffer) ---- */
