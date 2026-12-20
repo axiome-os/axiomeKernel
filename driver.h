@@ -29,6 +29,8 @@ struct device {
     void *priv;
     struct dev_ops ops;
     struct device *next;
+    /* Capacity of block devices in 512-byte sectors (0 if unknown). */
+    uint64_t total_sectors;
 };
 
 struct driver {

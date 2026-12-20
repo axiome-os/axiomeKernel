@@ -830,6 +830,7 @@ static int nvme_probe(struct pci_device *pdev)
             strcpy(d->name, "nvme0n1");
             d->major = 0x4E; d->minor = 0x01;   /* 'N' */
             d->type = DEV_BLOCK;
+            d->total_sectors = (s->nsze * s->block_size + 511) / 512;
             d->priv = s;
             d->ops.read = nvme_dev_read;
             d->ops.write = nvme_dev_write;

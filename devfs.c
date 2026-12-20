@@ -50,6 +50,10 @@ static struct vnode *dev_new(int kind, struct device *dev, const char *name)
     struct dev_node *dn = (struct dev_node *)n->priv;
     dn->kind = kind;
     dn->dev = dev;
+    /* Block device nodes report their capacity (in bytes) as the
+     * vnode size, so stat()/lseek(SEEK_END) see the device length. */
+    if (dev && dev->type == DEV_BLOCK && dev->total_sectors > 0)
+        n->size = (size_t)(dev->total_sectors * 512);
     return n;
 }
 

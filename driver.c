@@ -500,6 +500,7 @@ static int ata_probe(struct pci_device *pdev)
         memset(d, 0, sizeof(*d));
         dname(d->name, nm);
         d->major = 3; d->minor = i; d->type = DEV_BLOCK;
+        d->total_sectors = devs[i].total_sectors;
         d->drv = 0; d->priv = &devs[i];
         d->ops.read = ideblk_read;
         d->ops.write = ideblk_write;

@@ -2068,6 +2068,7 @@ static int configure_msc(struct xhci_device *dev)
             strcpy(d->name, "usb0");
             d->major = 0x55; d->minor = 0;
             d->type = DEV_BLOCK;
+            d->total_sectors = dev->blk.total_sectors;
             d->priv = dev;
             d->ops.read = xhci_dev_read;
             d->ops.write = xhci_dev_write;
@@ -2088,6 +2089,7 @@ static int configure_msc(struct xhci_device *dev)
                 strcpy(d->name, name);
                 d->major = 0x55; d->minor = (uint32_t)i;
                 d->type = DEV_BLOCK;
+                d->total_sectors = dev->blk.total_sectors;
                 d->priv = dev;
                 d->ops.read = xhci_dev_read;
                 d->ops.write = xhci_dev_write;

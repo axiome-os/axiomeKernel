@@ -721,6 +721,7 @@ static int sata_port_init(struct sata_softc *s, uint32_t n)
             strcpy(d->name, devname);
             d->major = 0x53; d->minor = (uint32_t)n;   /* 'S' */
             d->type = DEV_BLOCK;
+            d->total_sectors = p->sectors;
             d->priv = p;
             d->ops.read = sata_dev_read;
             d->ops.write = sata_dev_write;

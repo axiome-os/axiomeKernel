@@ -1220,7 +1220,7 @@ static uint64_t sys_close(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, ui
 
 static uint64_t sys_mkdir(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
-    (void)a2; (void)a3; (void)a4; (void)a5;
+    (void)a3; (void)a4; (void)a5;
     char path[1024];
     if (copy_path(a1, path, sizeof(path)) == 0)
         return (uint64_t)-EFAULT;
