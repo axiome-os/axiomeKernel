@@ -55,15 +55,23 @@ static int wait_ready(uint16_t base, uint16_t ctrl)
 {
     ata_delay_400ns(ctrl);
     uint8_t s;
-    /* Count-sized for port reads: on real hardware each inb here can take
-       ~microseconds via the LPC/ISA bridge, so tens of millions of
-       iterations is minutes of apparent freeze when no drive answers. */
-    uint64_t timeout = 1000000;
-    do {
+    /* Deadline-bounded (with a generous iteration backstop): a pure
+       count budget burns through a million fast emulated port reads
+       while the device is merely slow to finish (observed status=BSY
+       at exhaustion on QEMU PIIX3, failing reads whose data then
+       arrives normally) - same failure mode as FLUSH below. 3 s of
+       emulated time is far beyond any real command here; the cap
+       only guards a broken clock. */
+    uint64_t deadline = clock_mono_ns() + 3000000000ULL;
+    uint64_t cap = 20000000;
+    for (;;) {
         s = inb(base + REG_STATUS);
-        if (timeout-- == 0) return -1;
-    } while (s & ST_BSY);
-    return (s & ST_ERR) ? -1 : 0;
+        if (!(s & ST_BSY))
+            return (s & ST_ERR) ? -1 : 0;
+        if (cap-- == 0 || clock_mono_ns() >= deadline)
+            return -1;
+        __asm__ volatile("pause" ::: "memory");
+    }
 }
 
 /* Time-bounded ready wait for long commands (FLUSH CACHE): the
@@ -90,13 +98,21 @@ static int wait_ready_timed(uint16_t base, uint16_t ctrl, uint64_t timeout_ns)
 static int wait_drq(uint16_t base, uint16_t ctrl)
 {
     uint8_t s;
-    uint64_t timeout = 1000000;
-    do {
+    /* Deadline-bounded like wait_ready: between sectors the device
+       reloads its buffer asynchronously (QEMU aio), and a count
+       budget of fast emulated reads expires long before a merely
+       slow reload asserts DRQ. */
+    uint64_t deadline = clock_mono_ns() + 3000000000ULL;
+    uint64_t cap = 20000000;
+    for (;;) {
         s = inb(base + REG_STATUS);
         if (s & ST_ERR) return -1;
-        if (timeout-- == 0) return -1;
-    } while ((s & ST_BSY) || !(s & ST_DRQ));
-    return 0;
+        if ((s & ST_BSY) == 0 && (s & ST_DRQ) != 0)
+            return 0;
+        if (cap-- == 0 || clock_mono_ns() >= deadline)
+            return -1;
+        __asm__ volatile("pause" ::: "memory");
+    }
 }
 
 static int blk_read_unlocked(struct block_dev *bd, uint64_t lba, uint32_t count, void *buf)
@@ -499,6 +515,7 @@ static int blk_write_unlocked(struct block_dev *bd, uint64_t lba, uint32_t count
 
             uint8_t dh = 0xE0 | (bd->drive << 4) | ((lba >> 24) & 0x0F);
             outb(base + REG_DRIVE, dh);
+            ata_delay_400ns(ctrl); /* settle after drive select */
             outb(base + REG_SECCNT, (uint8_t)chunk);
             outb(base + REG_LBALO, (uint8_t)(lba & 0xFF));
             outb(base + REG_LBAMID, (uint8_t)((lba >> 8) & 0xFF));
@@ -509,11 +526,14 @@ static int blk_write_unlocked(struct block_dev *bd, uint64_t lba, uint32_t count
             for (uint32_t i = 0; i < chunk; i++)
             {
                 uint8_t s;
-                uint64_t write_timeout = 30000000;
+                uint64_t write_deadline = clock_mono_ns() + 3000000000ULL;
+                uint64_t write_cap = 20000000;
                 do {
                     s = inb(base + REG_STATUS);
                     if (s & ST_ERR) { ok = 0; break; }
-                    if (write_timeout-- == 0) { ok = 0; break; }
+                    if (write_cap-- == 0 ||
+                        clock_mono_ns() >= write_deadline) { ok = 0; break; }
+                    __asm__ volatile("pause" ::: "memory");
                 } while ((s & ST_BSY) || !(s & ST_DRQ));
                 if (!ok)
                     break;
