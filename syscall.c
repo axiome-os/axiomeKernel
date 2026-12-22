@@ -2,6 +2,7 @@
 #include "clock.h"
 #include "printk.h"
 #include "sched.h"
+#include "futex.h"
 #include "tss.h"
 #include "elf.h"
 #include "vmm.h"
@@ -2650,12 +2651,19 @@ struct ipc_msg {
 struct ipc_chan {
     int id;
     int used;
+    int sync;                   /* synchronous (rendezvous) mode */
+    struct thread *sync_sender; /* sender blocked on handoff (§8) */
+    struct thread *sync_receiver; /* consumer the sender donates to */
     struct ipc_msg msgs[IPC_MSG_MAX];
     int count;
     int head;
     struct thread *wait_head;   /* FIFO of blocked receivers (wait_next) */
     struct thread *wait_tail;
 };
+
+/* SYS_IPC_CREATE flags: synchronous channels donate the blocked
+ * sender's scheduling context to the receiving thread (§8). */
+#define IPC_SYNC 0x1
 
 static struct ipc_chan g_ipc[IPC_CHANS];
 static int g_ipc_next_id;
@@ -2665,10 +2673,11 @@ static spinlock_t g_ipc_lock = SPINLOCK_INIT;
 
 static uint64_t sys_ipc_create(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
-    (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
+    (void)a2; (void)a3; (void)a4; (void)a5;
     struct thread *t = sched_current();
     if (!t)
         return (uint64_t)-EPERM;
+    int sync_mode = (a1 & IPC_SYNC) ? 1 : 0;
     unsigned long flags = spin_lock_irq(&g_ipc_lock);
     int c = -1;
     for (int i = 0; i < IPC_CHANS; i++)
@@ -2680,6 +2689,9 @@ static uint64_t sys_ipc_create(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a
     }
     g_ipc[c].used = 1;
     g_ipc[c].id = ++g_ipc_next_id;
+    g_ipc[c].sync = sync_mode;
+    g_ipc[c].sync_sender = 0;
+    g_ipc[c].sync_receiver = 0;
     g_ipc[c].count = 0;
     g_ipc[c].head = 0;
     g_ipc[c].wait_head = 0;
@@ -2718,6 +2730,57 @@ static uint64_t sys_ipc_send(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
     uint8_t tmp[IPC_MSG_LEN];
     if (n && copy_from_user(tmp, ubuf, n) < 0)
         return (uint64_t)-EFAULT;
+
+    if (ch->sync)
+    {
+        /* Rendezvous channel (§8): one outstanding message; the sender
+         * waits until the receiver consumes it, donating its context to
+         * that receiver so a low-QoS sender cannot delay high-QoS work. */
+        for (;;)
+        {
+            unsigned long fl = spin_lock_irq(&g_ipc_lock);
+            if (ch->count > 0)
+            {
+                /* Previous message not consumed yet. */
+                sched_prepare_block();
+                spin_unlock_irq(&g_ipc_lock, fl);
+                sched_suspend_preblocked();
+                continue;
+            }
+            struct ipc_msg *m = &ch->msgs[ch->head];
+            __builtin_memcpy(m->data, tmp, n);
+            m->len = n;
+            ch->count = 1;
+            struct thread *waiter = ch->wait_head;
+            if (waiter)
+            {
+                ch->wait_head = waiter->wait_next;
+                if (!ch->wait_head)
+                    ch->wait_tail = 0;
+                waiter->wait_next = 0;
+                ch->sync_receiver = waiter;
+            }
+            ch->sync_sender = t;
+            spin_unlock_irq(&g_ipc_lock, fl);
+            if (waiter)
+                sched_wake(waiter);
+
+            fl = spin_lock_irq(&g_ipc_lock);
+            while (ch->count > 0)
+            {
+                struct thread *owner = ch->sync_receiver;
+                sched_prepare_block();
+                spin_unlock_irq(&g_ipc_lock, fl);
+                if (owner && owner != t)
+                    sched_donate_block(t, owner);
+                sched_suspend_preblocked();
+                fl = spin_lock_irq(&g_ipc_lock);
+            }
+            ch->sync_sender = 0;
+            spin_unlock_irq(&g_ipc_lock, fl);
+            return (uint64_t)n;
+        }
+    }
 
     unsigned long flags = spin_lock_irq(&g_ipc_lock);
     if (ch->count >= IPC_MSG_MAX)
@@ -2769,7 +2832,12 @@ static uint64_t sys_ipc_recv(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
             __builtin_memcpy(tmp, m->data, n);
             ch->head = (ch->head + 1) % IPC_MSG_MAX;
             ch->count--;
+            struct thread *sender = ch->sync ? ch->sync_sender : 0;
+            if (ch->sync_receiver == t)
+                ch->sync_receiver = 0;
             spin_unlock_irq(&g_ipc_lock, flags);
+            if (sender)
+                sched_wake(sender);
             long r = copy_to_user(ubuf, tmp, n);
             if (r < 0)
                 return (uint64_t)r;
@@ -4094,6 +4162,26 @@ static uint64_t sys_set_foreground(uint64_t a1, uint64_t a2, uint64_t a3,
     return (uint64_t)(int64_t)rc;
 }
 
+/* Owner-aware userspace lock (§8): FUTEX_LOCK/FUTEX_UNLOCK over a
+ * 4-byte word holding the owner pid. Contended waiters donate their
+ * scheduling context to the owner (kernel/futex.c). */
+static uint64_t sys_futex(uint64_t a1, uint64_t a2, uint64_t a3,
+                          uint64_t a4, uint64_t a5, uint64_t a6)
+{
+    (void)a3; (void)a4; (void)a5; (void)a6;
+    uint32_t *uaddr = (uint32_t *)(uintptr_t)a2;
+    if (!uaddr || !user_range_ok(a2, sizeof(uint32_t), 1))
+        return (uint64_t)-EFAULT;
+    int rc;
+    if (a1 == FUTEX_LOCK)
+        rc = futex_lock(uaddr);
+    else if (a1 == FUTEX_UNLOCK)
+        rc = futex_unlock(uaddr);
+    else
+        return (uint64_t)-EINVAL;
+    return (uint64_t)(int64_t)rc;
+}
+
 static uint64_t sys_setmemlimit(uint64_t a1, uint64_t a2, uint64_t a3,
                                 uint64_t a4, uint64_t a5, uint64_t a6)
 {
@@ -4226,6 +4314,7 @@ static syscall_fn syscall_table[] = {
     [SYS_SETQOS]            = sys_setqos,
     [SYS_SET_DEADLINE]      = sys_set_deadline,
     [SYS_SET_FOREGROUND]    = sys_set_foreground,
+    [SYS_FUTEX]             = sys_futex,
 };
 
 /* ABI guard (issue #33): the table must cover every number defined in the

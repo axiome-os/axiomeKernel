@@ -15,6 +15,7 @@
 #include "spinlock.h"
 #include "lockdebug.h"
 #include "mutex.h"
+#include "futex.h"
 extern void mce_process_pending(void);
 extern void xhci_mutex_release_all(struct thread *me);
 extern void sock_ref_entry(int entry);
@@ -476,6 +477,34 @@ static struct thread *fair_eff_thread(struct thread *t)
     return e;
 }
 
+/* Final owner of a donation chain (§8): follow donate_to while the
+ * lender is blocked on its owner; the first thread that is not a
+ * blocked lender ends the chain (it may be runnable or asleep). */
+static struct thread *donation_resolve(struct thread *t)
+{
+    struct thread *x = t;
+    for (int depth = 0; x && x->donate_to && depth < 32; depth++)
+    {
+        struct thread *o = x->donate_to;
+        if (!o || o == x)
+            break;
+        x = o;
+        if (x->state != THREAD_BLOCKED)
+            break;
+    }
+    return x;
+}
+
+/* End the donation that made `t` queued (owner unreachable). Caller
+ * holds t's rq lock. */
+static void donation_end_locked(struct thread *t)
+{
+    struct thread *owner = t->donate_to;
+    t->donate_to = 0;
+    if (owner && owner->donate_from == t)
+        owner->donate_from = 0;
+}
+
 /* Decaying utilization (§10): halved per 64 ms off-CPU. */
 static void util_decay(struct thread *t, uint64_t now)
 {
@@ -925,21 +954,58 @@ static struct thread *rq_pick_locked(struct cpu *cpu,
             dexcl[nd++] = dn;
             continue;
         }
+        if (t->donate_to)
+        {
+            struct thread *o = donation_resolve(t);
+            if (o && o != t && o != cpu->current &&
+                o->cpu_id == (int)cpu->id &&
+                (o->state == THREAD_READY || o->state == THREAD_SWITCHING) &&
+                ((o->affinity >> cpu->id) & 1ULL))
+                return o;
+            donation_end_locked(t);
+            fair_detach_locked(cpu, t);
+            continue;
+        }
+        if (t->state == THREAD_BLOCKED)
+        {
+            fair_detach_locked(cpu, t);
+            continue;
+        }
         return t;
     }
 
-    /* Fair class: hierarchical tree pick (§6.3). */
-    struct fair_ent *tent = fair_pick_hierarchy(st, 0, 0);
-    if (tent)
+    /* Fair class: hierarchical tree pick (§6.3), then the §11.2
+     * donation walk: a queued donor's context is resolved to its final
+     * owner; the owner runs (charged to the donor) when it can run
+     * here, otherwise the donor is set aside and the pick repeats. */
+    struct rb_node *fexcl[FAIR_MAX_EXCL];
+    int nf = 0;
+    for (;;)
     {
+        struct fair_ent *tent = fair_pick_hierarchy(st, fexcl, nf);
+        if (!tent)
+            break;
         struct thread *t = (struct thread *)tent->aux;
-        struct thread *eff = fair_eff_thread(t);
-        if (eff->sched_cls == SCHED_CLASS_FAIR)
+        if (!t->donate_to)
+        {
+            /* Stale queued donor (donation ended): drop it and pick
+             * again instead of running a blocked thread. */
+            if (t->state == THREAD_BLOCKED)
+            {
+                fair_detach_locked(cpu, t);
+                continue;
+            }
             return t;
-        /* Donated owner whose donor is deadline-class: fall through
-         * to the scan candidates below via the deadline tree in
-         * Phase 2; for now treat as fair pick. */
-        return t;
+        }
+        struct thread *o = donation_resolve(t);
+        if (o && o != t && o != cpu->current && o->cpu_id == (int)cpu->id &&
+            (o->state == THREAD_READY || o->state == THREAD_SWITCHING) &&
+            ((o->affinity >> cpu->id) & 1ULL))
+            return o;
+        /* Owner cannot run now: end this donation and drop the donor
+         * back to a plain blocked thread, then pick again. */
+        donation_end_locked(t);
+        fair_detach_locked(cpu, t);
     }
 
     /* Idle class: first runnable idle-class thread in rotation. */
@@ -2117,6 +2183,7 @@ void sched_exit(int status)
        on a dead owner (the mutex would stay locked forever). */
     mutex_release_all_held(self);
     xhci_mutex_release_all(self);
+    futex_thread_exit(self);
     thread_close_fds(self);
     klog("Sched: '%s' (pid=%d) exiting status=%d\n", self->name, self->pid, status);
 
@@ -2186,7 +2253,9 @@ void sched_exit(int status)
 static void blocked_clear(struct thread *t);
 
 /* A thread that stopped waiting stops donating (§8): clear its
- * donate_to link and the owner's matching donate_from. */
+ * donate_to link and the owner's matching donate_from. A woken OWNER
+ * also ends the donations it was receiving, dropping queued donors
+ * back to plain blocked threads (detached under their own rq lock). */
 static void sched_donation_on_wake(struct thread *t)
 {
     if (!t)
@@ -2197,6 +2266,17 @@ static void sched_donation_on_wake(struct thread *t)
         t->donate_to = 0;
         if (o->donate_from == t)
             o->donate_from = 0;
+    }
+    /* Donors still queued for t are cleaned in the pick under their own
+       rq lock once their donation no longer resolves (no cross-rq lock
+       taking here: callers hold t's rq lock). */
+    struct thread *d = t->donate_from;
+    t->donate_from = 0;
+    while (d)
+    {
+        struct thread *nd = d->donate_from;
+        d->donate_to = 0;
+        d = nd;
     }
 }
 
@@ -3028,6 +3108,20 @@ void sched_donate_block(struct thread *waiter, struct thread *owner)
              owner->cpu_id == waiter->cpu_id)
     {
         g_cpus[waiter->cpu_id].need_reschedule = 1;
+    }
+
+    /* Keep the donor on its runqueue while the owner can run (§8,
+     * §11.2: blocked donors stay queued and are picked in their normal
+     * turn; the pick resolves their context to the owner). The donor
+     * stays BLOCKED, so it is never picked as itself; on wake or when
+     * the chain ends, normal handling re-places or detaches it. */
+    if (waiter->cpu_id >= 0 && (uint32_t)waiter->cpu_id < cpu_count())
+    {
+        struct cpu *wcpu = &g_cpus[waiter->cpu_id];
+        unsigned long fl = spin_lock_irq(&wcpu->rq.lock);
+        if (waiter->state == THREAD_BLOCKED && !waiter->fair.in_tree)
+            fair_place_locked(wcpu, waiter);
+        spin_unlock_irq(&wcpu->rq.lock, fl);
     }
 }
 
