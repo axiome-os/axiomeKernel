@@ -33,6 +33,10 @@ void apic_send_sipi(uint32_t apic_id, uint8_t vector);
 void apic_error_handler(void);
 
 void apic_timer_tick(void);
+/* Arm a one-shot TSC-deadline wake ns from now (never later than the
+ * next periodic tick). No-op unless the CPU is in TSC-deadline mode;
+ * runs on the CPU it programs. */
+void apic_timer_wake_at_ns(uint64_t ns);
 uint64_t apic_get_ticks(void);
 uint64_t apic_get_ticks_per_ms(void);
 uint64_t apic_ticks_to_ns(uint64_t ticks);

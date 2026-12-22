@@ -1,6 +1,7 @@
 #include "sched.h"
 #include "arch_mmu.h"
 #include "clock.h"
+#include "apic.h"
 #include "printk.h"
 #include "slab.h"
 #include "pmm.h"
@@ -2540,6 +2541,7 @@ void sched_tick(void)
      * any interval this trylock skipped. */
     if (cur && cur != cpu->idle)
         fair_charge_locked(cpu, cur, now);
+    uint64_t next_wake = 0;
     struct thread *head = cpu->rq.head;
     if (head)
     {
@@ -2570,12 +2572,27 @@ void sched_tick(void)
                 if (cur && fair_wakeup_preempts_locked(cpu, t))
                     cpu->need_reschedule = 1;
             }
+            else if (t->state == THREAD_BLOCKED && t->sleep_deadline_ns &&
+                     (next_wake == 0 || t->sleep_deadline_ns < next_wake))
+            {
+                next_wake = t->sleep_deadline_ns;
+            }
             t = t->next;
         } while (t != head);
     }
     if (cur && cur->fair.vruntime > FAIR_REBASE_THRESHOLD)
         fair_rebase_cpu_locked(cpu);
     spin_unlock(&cpu->rq.lock);
+
+    /* High-resolution wakeup (§11.3): arm the TSC-deadline one-shot for
+       the earliest remaining sleeper instead of waiting for the 1 ms
+       tick. No-op in periodic-timer mode. */
+    if (next_wake)
+    {
+        uint64_t now2 = clock_mono_ns();
+        if (next_wake > now2)
+            apic_timer_wake_at_ns(next_wake - now2);
+    }
 
     /* §9.3 cadence: 4 ms within the cache domain, 32 ms across
      * domains (plus core-type re-placement on the slow cadence). */
@@ -2608,6 +2625,9 @@ void sched_sleep_ns(uint64_t ns)
         cur->sleep_deadline_ns = 0;
         return;
     }
+    /* Arm the one-shot before switching away: with no other work this
+       CPU wakes exactly at the deadline instead of the next tick. */
+    apic_timer_wake_at_ns(ns);
     sched_suspend_preblocked();
     cur->sleep_deadline_ns = 0;
 }

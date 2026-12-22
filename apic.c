@@ -2,6 +2,7 @@
 #include "printk.h"
 #include "hal/cshim.h"
 #include "mce.h"
+#include "tsc_timer.h"
 
 #define IA32_APIC_BASE_MSR 0x1B
 #define IA32_TSC_DEADLINE_MSR 0x6E0
@@ -163,17 +164,15 @@ void apic_timer_tick(void)
 {
     struct cpu *c = cpu_current();
 
-    /* TSC-deadline mode: re-arm from the previous deadline and never in
-       the past. A long handler makes next <= now, which would leave the
-       deadline in the past and fire the interrupt again immediately
-       (interrupt storm); clamp to now + per_tick instead. */
+    /* TSC-deadline mode: one-shot re-arm every interrupt (see
+       kernel/tsc_timer.h for the phase-preserving state machine). */
     if (c->tsc_deadline_per_tick)
     {
-        uint64_t now = rdtsc();
-        uint64_t next = c->next_deadline + c->tsc_deadline_per_tick;
-        if (next <= now + 10000)
-            next = now + c->tsc_deadline_per_tick;
-        c->next_deadline = next;
+        struct tsc_timer t = { c->tsc_deadline_per_tick, c->next_deadline,
+                               c->oneshot_deadline };
+        uint64_t next = tsc_timer_tick(&t, rdtsc());
+        c->next_deadline = t.next_deadline;
+        c->oneshot_deadline = t.oneshot_deadline;
         wrmsr(IA32_TSC_DEADLINE_MSR, next);
     }
 
@@ -181,6 +180,28 @@ void apic_timer_tick(void)
     if (c->id == 0)
         timer_ticks++;
     c->ticks++;
+}
+
+/* Arm this CPU's TSC-deadline timer at ns nanoseconds from now, but
+ * never later than the periodic tick already scheduled (one-shot, §11.3:
+ * a high-resolution timer fires for the end of a slice or budget).
+ * No-op in periodic mode: the 1 ms tick is then the resolution. Must
+ * run on the CPU it programs (the deadline MSR is per-CPU). */
+void apic_timer_wake_at_ns(uint64_t ns)
+{
+    struct cpu *c = cpu_current();
+    if (!c->tsc_deadline_per_tick || !c->tsc_hz)
+        return;
+    struct tsc_timer t = { c->tsc_deadline_per_tick, c->next_deadline,
+                           c->oneshot_deadline };
+    uint64_t now = rdtsc();
+    uint64_t want = now + tsc_cycles_from_ns(ns, c->tsc_hz);
+    uint64_t out = 0;
+    if (tsc_timer_arm(&t, now, want, &out))
+    {
+        c->oneshot_deadline = t.oneshot_deadline;
+        wrmsr(IA32_TSC_DEADLINE_MSR, out);
+    }
 }
 
 /* Measure the real tick->ns conversion factor against the PIT once IRQs are
