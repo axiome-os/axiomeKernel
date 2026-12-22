@@ -1497,10 +1497,19 @@ static struct thread *sched_try_steal(struct cpu *cpu)
 /* Periodic balancing (§9.3): every 4 ms within the cache domain
  * (same package), every 32 ms across domains. A recently run thread
  * is not moved unless the imbalance is significant (handled inside
- * sched_steal_move). Move-only; the timer wrapper picks it up. */
+ * sched_steal_move). Move-only; the timer wrapper picks it up.
+ *
+ * The 4 ms in-domain pass only runs when this CPU is about to idle
+ * (§9.3: "A CPU that is about to idle steals work from the nearest
+ * busy CPU"): scanning all runqueues under the global sched lock every
+ * 4 ms on every loaded CPU measured ~300 scans/s (vs 18/s before) -
+ * pure lock traffic in IRQ context. The 32 ms cross-domain pass keeps
+ * its long-term correction role. */
 static void sched_balance(struct cpu *cpu, int global)
 {
     if (cpu_count() <= 1)
+        return;
+    if (!global && rq_runnable_count(cpu) > 0)
         return;
     if (sched_steal_move(cpu, 0, global ? 2 : 1, !global, 0))
         cpu->need_reschedule = 1;
@@ -2318,6 +2327,16 @@ static void sched_yield_impl(int from_irq)
         }
     }
     fair_charge_locked(cpu, old, clock_mono_ns());
+    /* Voluntary yield: send the thread behind its equals (§6.4 lag
+     * semantics; otherwise a yield-heavy loop pins the lowest
+     * vruntime and starves everyone else). */
+    if (!from_irq && old != cpu->idle && old->sched_cls == SCHED_CLASS_FAIR)
+    {
+        struct fair_group_ent *g = fair_group_ent_get(
+            &s_fair[cpu->id], old->group_id, old->qos, 0);
+        if (g)
+            fair_ent_yield_penalty(&g->threads, &old->fair);
+    }
     old->state = THREAD_READY;
     struct thread *next = rq_pick_locked(cpu, old);
     if (next)

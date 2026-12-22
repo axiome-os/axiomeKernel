@@ -653,6 +653,25 @@ static inline void fair_ent_touch(struct fair_ent *e)
         rb_pull_up(&e->node);
 }
 
+/* Voluntary-yield penalty: a thread that yields often would otherwise
+ * keep the lowest vruntime and be re-picked at once (the old strict
+ * rotation sent it to the back). Align it to the queue average V and
+ * renew its request, so yield loops get their fair share, not more. */
+static inline void fair_ent_yield_penalty(struct rb_root *r,
+                                          struct fair_ent *e)
+{
+    if (!e->in_tree)
+        return;
+    uint64_t v = rb_avg(r);
+    if (e->vruntime >= v)
+        return;
+    rb_erase(r, &e->node);
+    e->vruntime = v;
+    fair_ent_request_begin(e);
+    fair_ent_sync(e);
+    rb_insert(r, &e->node);
+}
+
 /* Signed lag difference without casting huge vruntimes to int64. */
 static inline int64_t fair_lag_diff(uint64_t v_avg, uint64_t vruntime)
 {
