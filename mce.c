@@ -38,7 +38,12 @@
 
 #define MCI_VAL   (1ULL << 0)
 #define MCI_UC    (1ULL << 2)
-#define MCI_EN    (1ULL << 3)
+/* IA32_MCi_CTL is a per-error-class enable mask (Intel SDM Vol 3B
+ * 15.3.2: each EEj bit enables reporting of the matching MCA error
+ * code; AMD APM Vol 2 MCi_CTL.McaEn is bit 0). Bit 0 is the base
+ * #MC enable both vendors document; KVM rejects writes to bits the
+ * guest CPU model does not implement, so only that bit is set. */
+#define MCI_EN    (1ULL << 0)
 #define MCI_MISCVALID (1ULL << 5)
 #define MCI_ADDRV (1ULL << 6)
 #define MCI_PCC   (1ULL << 7)
@@ -66,16 +71,26 @@ static void wrmsr32(uint32_t msr, uint64_t val)
     __asm__ volatile("wrmsr" : : "a"(lo), "d"(hi), "c"(msr) : "memory");
 }
 
+static void cpu_cpuid1(uint32_t *eax, uint32_t *ebx, uint32_t *ecx,
+                       uint32_t *edx)
+{
+    __asm__ volatile("cpuid"
+                     : "=a"(*eax), "=b"(*ebx), "=c"(*ecx), "=d"(*edx)
+                     : "a"(1u));
+}
+
 static int cpu_has_mca(void)
 {
     uint32_t eax, ebx, ecx, edx;
-    __asm__ volatile("cpuid"
-                     : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
-                     : "a"(1u));
-    (void)eax;
-    (void)ebx;
-    (void)ecx;
+    cpu_cpuid1(&eax, &ebx, &ecx, &edx);
     return (edx & (1u << 7)) && (edx & (1u << 8)); /* MCE + MCA */
+}
+
+static int cpu_has_hypervisor(void)
+{
+    uint32_t eax, ebx, ecx, edx;
+    cpu_cpuid1(&eax, &ebx, &ecx, &edx);
+    return (ecx & (1u << 31)) != 0;
 }
 
 void mce_cpu_init(struct cpu *cpu)
@@ -88,10 +103,24 @@ void mce_cpu_init(struct cpu *cpu)
         return;
 
     hal_cpu_write_cr(4, hal_cpu_read_cr(4) | (1ULL << 7)); /* CR4.MCE */
+    /* In a virtual machine the MCA bank configuration belongs to the
+       hypervisor: MCi_CTL writes can fault (KVM on AMD raises #GP for
+       them - observed as a boot bugcheck) and injected #MCs carry the
+       hypervisor's status. Keep delivery enabled (CR4.MCE) and record
+       the bank count; the #MC decoder still reads MCi_STATUS. */
+    if (cpu_has_hypervisor())
+    {
+        s_banks = banks;
+        s_enabled = 1;
+        if (cpu && cpu->id == 0)
+            printk("MCE: virtualized, banks=%u (bank masks owned by the "
+                   "hypervisor)\n", banks);
+        return;
+    }
     /* MSR_MCG_CTL (0x177) is deprecated (SDM) and is not touched.
-       Only the per-bank MCi_CTL enable bit is set: writing all
-       ones would activate reserved/undocumented bank features
-       (observed #GP on some Intel parts; AMD differs again). */
+       Only the base MCi_CTL enable bit is set: writing all ones would
+       activate reserved/undocumented bank features (observed #GP on
+       some Intel parts; AMD differs again). */
     for (unsigned i = 0; i < banks; i++)
         wrmsr32(MCI_CTL(i), MCI_EN);
 
