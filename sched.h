@@ -6,6 +6,7 @@
 #include "signal.h"
 #include "security.h"
 #include "tls.h"
+#include "sched_policy.h"
 
 /* Opaque address-space handle (defined by the arch MMU). */
 struct mmu_root;
@@ -33,17 +34,36 @@ struct thread {
     volatile int refcount;      /* lifetime refs (find/foreach holders) */
     int exit_status;
     int state;
-    int priority;
-    int quantum;
+    int priority; /* legacy mirror of class/QoS (see sched_set_priority) */
+    int quantum;  /* timer ticks left in the current slice/budget */
     /* IF state to use when this saved context is resumed. IRQ-preempted
        contexts stay disabled until their interrupt epilogue executes iretq. */
     int switch_if;
-    /* SMP placement (see sched.c): runqueue this thread is linked into,
-       affinity mask over logical CPU ids, and fair-scheduling vruntime. */
+    /* SMP placement (see sched.c): runqueue this thread is linked into
+       and affinity mask over logical CPU ids. */
     int cpu_id;
     uint64_t affinity;
-    uint64_t vruntime;
-    uint64_t last_tick;  /* cpu->ticks at last switch-in (vruntime charging) */
+    uint64_t last_tick;  /* cpu->ticks at last switch-in (charge floor) */
+    /* Hybrid scheduler state (osdev_wiki/synthesis_scheduler.md):
+       fair is the thread-level EEVDF entity (weight 1 within its group);
+       dl is the deadline reservation when sched_cls is DEADLINE. */
+    struct fair_ent fair;
+    struct dl_ent dl;
+    uint8_t sched_cls;   /* enum sched_class */
+    uint8_t qos;         /* enum qos: bucket when FAIR */
+    uint8_t qos_max;     /* highest permitted QoS urgency (§7.3) */
+    uint8_t qos_tagged;  /* QoS was requested, not guessed (§7.1) */
+    int group_id;        /* application group (§6.1); == pid here */
+    int prev_cpu_id;     /* last CPU this thread ran on (§9.2) */
+    uint64_t last_charge_ns; /* last vruntime/budget charge stamp */
+    uint64_t switch_in_ns;   /* mono stamp at last switch-in */
+    uint64_t last_ran_ns;    /* mono stamp at last switch-in (§9.3) */
+    uint64_t run_burst_ns;   /* runtime since last block (§7.1) */
+    uint64_t burst_avg_ns;   /* decaying run-before-sleep average */
+    uint32_t util_permille;  /* decaying utilization of its core (§10) */
+    uint64_t cpu_time_ns;    /* physical runtime charged so far */
+    struct thread *donate_to;   /* owner this thread blocks on (§8) */
+    struct thread *donate_from; /* strongest blocked donor lending context */
     struct thread *wait_next; /* sleeping-mutex waiter queue link */
     struct mutex *held_head;  /* kernel mutexes held (exit release) */
     struct xhci_mutex *xhci_held; /* xhci mutexes held (exit release) */
@@ -184,17 +204,50 @@ void sched_ap_start(struct cpu *cpu);
 void sched_reschedule_check(void);
 int sched_set_affinity(struct thread *t, uint64_t mask);
 uint64_t sched_get_affinity(struct thread *t);
+/* Legacy fixed-priority compat (no caller in tree): <=0 selects the
+ * Idle class, 1 Fair/Default, >=2 Fair/Interactive clamped to the
+ * thread's permitted QoS. Prefer sched_set_qos(). */
 int sched_set_priority(struct thread *t, int priority);
+int sched_get_priority(struct thread *t);
+
+/* Hybrid scheduler APIs (synthesis_scheduler.md §5-§8). Errors are
+ * negative errnos; QoS requests above a thread's permitted maximum
+ * (qos_max) fail with -EPERM (§7.3 limits on self-promotion). */
+int sched_set_qos(struct thread *t, int qos);
+int sched_get_qos(struct thread *t);
+/* Privileged (session/service manager side): raise/lower the highest
+ * QoS urgency a thread may request. The syscall layer checks caps. */
+int sched_set_qos_max(struct thread *t, int qos_max);
+/* Deadline reservation (§5): partitioned admission with the density
+ * test sum(Q_i/D_i)/c <= 0.80 and a per-application limit. Runtime,
+ * deadline and period are nanoseconds with Q <= D <= T. */
+int sched_set_deadline(struct thread *t, uint64_t runtime_ns,
+                       uint64_t deadline_ns, uint64_t period_ns);
+int sched_clear_deadline(struct thread *t);
+/* Foreground application (§7.2): the window server's focused group
+ * gets doubled weight within its QoS bucket. pid <= 0 clears. */
+int sched_set_foreground(int pid);
+int sched_get_foreground(void);
+/* Work donation (§8): a thread blocking on a kernel mutex donates its
+ * scheduling context to the owner (transitive, charged to the donor).
+ * Called by mutex_lock/mutex_unlock (and the xhci mutex) around the
+ * wait queue; sched_donate_unlock retargets remaining waiters to the
+ * next owner. */
+void sched_donate_block(struct thread *waiter, struct thread *owner);
+void sched_donate_unlock(struct thread *owner, struct thread *new_owner,
+                         struct thread *rest_head);
 int sched_runnable_on(uint32_t cpu_id);
 /* Diagnostic counters (work-steal attempts/successes) for /proc/smp. */
 void sched_steal_stats(uint64_t *attempts, uint64_t *moved);
+/* QoS bucket virtual runtime on a CPU, for /proc/smp fairness
+ * accounting: bucket runtime = delta_vr * bucket_weight / 1024. */
+int sched_bucket_vruntime(uint32_t cpu_id, int qos, uint64_t *out);
 /* Lazy FPU: ensure the current thread's FPU state is loaded in the
    hardware registers (used by the #NM handler and signal delivery),
    save live state to an area, restore live state from an area. */
 void sched_fpu_ensure(void);
 void sched_fpu_save_to(void *area);
 void sched_fpu_restore_from(const void *area);
-int sched_get_priority(struct thread *t);
 
 struct thread *sched_child_zombie(int parent_pid, int pid_filter);
 int sched_has_child(int parent_pid);
@@ -219,6 +272,11 @@ struct thread_snapshot {
     int parent_pid;
     int cpu_id;
     int state;
+    int sched_class;
+    int qos;
+    int group_id;
+    uint32_t util_permille;
+    uint64_t cpu_time_ns;
     char name[16];
     char blocked_on[24];
     uint64_t blocked_since_ns;

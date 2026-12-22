@@ -114,7 +114,13 @@ static size_t proc_render(struct proc_node *pn, char *buf, size_t cap)
         if (pos + 1 < cap) buf[pos++] = proc_state_char(sn.state);
         pmem(buf, &pos, " (");
         if (pos + 1 < cap) buf[pos++] = proc_state_char(sn.state);
-        pmem(buf, &pos, ")\nName:\t");
+        pmem(buf, &pos, ")\nClass:\t");
+        pnum(buf, &pos, (long)sn.sched_class);
+        pmem(buf, &pos, "\nQos:\t");
+        pnum(buf, &pos, (long)sn.qos);
+        pmem(buf, &pos, "\nCpuTimeNs:\t");
+        pnum(buf, &pos, (long)sn.cpu_time_ns);
+        pmem(buf, &pos, "\nName:\t");
         for (int i = 0; sn.name[i] && pos + 1 < cap; i++)
             buf[pos++] = sn.name[i];
         pmem(buf, &pos, "\nVmRSSKiB:\t");
@@ -234,6 +240,23 @@ static size_t proc_render(struct proc_node *pn, char *buf, size_t cap)
             pmem(buf, &pos, " fb_flushes=");
             pnum(buf, &pos, (long)fb_flush_count());
             pmem(buf, &pos, "\n");
+        }
+        {
+            /* QoS bucket virtual runtimes (cpu0): bucket runtime over
+             * an interval = delta_vr * bucket_weight / 1024 ns. */
+            static const char *bname[4] = { "Interactive", "Default",
+                                            "Utility", "Background" };
+            for (int q = 0; q < 4; q++)
+            {
+                uint64_t vr = 0;
+                if (sched_bucket_vruntime(0, q, &vr) != 0)
+                    continue;
+                pmem(buf, &pos, "Bucket");
+                pmem(buf, &pos, bname[q]);
+                pmem(buf, &pos, "Vr=");
+                pnum(buf, &pos, (long)vr);
+                pmem(buf, &pos, "\n");
+            }
         }
     }
     else if (pn->kind == PROC_WATCHDOG)

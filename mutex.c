@@ -43,6 +43,7 @@ void mutex_lock(mutex_t *m)
     for (;;)
     {
         unsigned long flags = spin_lock_irq(&m->lock);
+        struct thread *owner_snap = m->owner;
         if (!m->owner)
         {
             m->owner = me;
@@ -79,6 +80,14 @@ void mutex_lock(mutex_t *m)
         if (me == (struct thread *)(uintptr_t)1)
             continue; /* unreachable pre-scheduler; never block */
 
+        /* Donation (§8): lend this thread's scheduling context to the
+         * owner while queued. Done after dropping m->lock (migration
+         * takes rq locks; order mutex -> rq is preserved either way,
+         * but the critical section stays short). A racing unlock may
+         * have woken us already; suspend_preblocked then observes
+         * READY and no-ops, and the wake cleared the donation. */
+        if (me->blocked_lock == m)
+            sched_donate_block(me, owner_snap);
         sched_suspend_preblocked();
 
         /* Woken (by unlock or by a signal): if still linked in the
@@ -132,7 +141,11 @@ void mutex_unlock(mutex_t *m)
             m->wait_tail = 0;
         next->wait_next = 0;
     }
+    struct thread *rest = m->wait_head;
     spin_unlock_irq(&m->lock, flags);
+    /* Donation retarget (§8): remaining waiters lend their context to
+     * the next owner; the old owner's donation ends here. */
+    sched_donate_unlock(me, next, rest);
     if (next)
         sched_wake(next);
 }

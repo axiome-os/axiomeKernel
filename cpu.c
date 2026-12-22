@@ -162,6 +162,7 @@ void cpu_init_early(const char *cmdline)
     memset(bsp, 0, sizeof(*bsp));
     bsp->self = bsp;
     bsp->id = 0;
+    bsp->capacity = 1024;
     bsp->state = CPU_ONLINE;
     bsp->numa_node = -1;
     bsp->kstack_top = (uint64_t)&bootstrap_stack_top;
@@ -270,6 +271,7 @@ int cpu_discover(void)
                 cpu->self = cpu;
                 cpu->id = count;
                 cpu->apic_id = id;
+                cpu->capacity = 1024;
                 cpu->numa_node = -1;
                 cpu->features = g_cpus[0].features;
                 cpu->tsc_hz = g_cpus[0].tsc_hz;

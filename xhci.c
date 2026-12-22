@@ -143,6 +143,7 @@ static void xhci_mutex_lock(struct xhci_mutex *m)
     struct thread *me = xhci_mutex_me();
     for (;;) {
         unsigned long flags = spin_lock_irq(&m->guard);
+        struct thread *owner_snap = m->owner;
         if (!m->owner) {
             m->owner = me;
             m->depth = 1;
@@ -179,6 +180,9 @@ static void xhci_mutex_lock(struct xhci_mutex *m)
         }
         sched_prepare_block();
         spin_unlock_irq(&m->guard, flags);
+        /* Donation (§8): lend scheduling context to the owner. */
+        if (me->blocked_lock == m)
+            sched_donate_block(me, owner_snap);
         sched_suspend_preblocked();
         /* Woken (unlock or signal): unlink if still queued. */
         flags = spin_lock_irq(&m->guard);
@@ -207,9 +211,14 @@ static void xhci_mutex_lock(struct xhci_mutex *m)
 static void xhci_mutex_unlock(struct xhci_mutex *m)
 {
     struct thread *next = 0;
+    struct thread *rest = 0;
+    struct thread *old_owner = 0;
+    int released = 0;
     unsigned long flags = spin_lock_irq(&m->guard);
     if (m->owner == xhci_mutex_me() && m->depth > 0 && --m->depth == 0)
     {
+        released = 1;
+        old_owner = m->owner;
         struct thread *me = xhci_mutex_me();
         if (me != XHCI_BOOT_OWNER)
         {
@@ -229,8 +238,11 @@ static void xhci_mutex_unlock(struct xhci_mutex *m)
                 m->wait_tail = 0;
             next->wait_next = 0;
         }
+        rest = m->wait_head;
     }
     spin_unlock_irq(&m->guard, flags);
+    if (released)
+        sched_donate_unlock(old_owner, next, rest);
     if (next)
         sched_wake(next);
 }

@@ -55,7 +55,25 @@ void sched_steal_stats(uint64_t *attempts, uint64_t *moved)
 static struct thread main_thread;
 static struct thread *s_zombie_head;
 static int s_next_pid = 1;
-static uint64_t s_min_vruntime[AX_MAX_CPUS];
+/* Per-CPU hybrid-scheduler state (§11.1 cpu_rq): bucket/group fair
+ * entities, the candidate buffer used by fair_pick, and the minimum
+ * vruntime mirror. Guarded by each CPU's rq lock. Static storage keeps
+ * this out of interrupt stacks. */
+static struct fair_cpu_state s_fair[AX_MAX_CPUS];
+/* Foreground application group (§7.2): set by the window server via
+ * sched_set_foreground(); its group weight doubles within its bucket. */
+static volatile int s_foreground_group;
+
+int sched_bucket_vruntime(uint32_t cpu_id, int qos, uint64_t *out)
+{
+    if (!out || qos < 0 || qos >= QOS_NR || cpu_id >= cpu_count())
+        return -1;
+    struct cpu *cpu = &g_cpus[cpu_id];
+    unsigned long flags = spin_lock_irq(&cpu->rq.lock);
+    *out = s_fair[cpu_id].bucket[qos].vruntime;
+    spin_unlock_irq(&cpu->rq.lock, flags);
+    return 0;
+}
 
 /* The userspace init process. If it ever exits (killed or naturally), the
    scheduler respawns it on the next yield. */
@@ -352,39 +370,505 @@ int sched_runnable_on(uint32_t cpu_id)
     return rq_runnable_count(cpu);
 }
 
-/* Pick: highest priority class first; within the class, lowest
-   vruntime; rotation order (scan from just after the outgoing thread)
-   breaks vruntime ties. Priority 0 is reserved for idle-class work
-   (the per-CPU idle thread is unlisted and remains the fallback).
-   vruntime is charged by tick delta at switch-out with a minimum
-   charge of 1 per slice (see sched_switch_tail) - busy-yielding
-   threads therefore always accrue vruntime and cannot pin it at 0
-   and starve everyone else, which a plain min-vruntime pick with
-   quantum-remainder accounting did during bring-up. */
-static struct thread *rq_pick_locked(struct cpu *cpu, struct thread *start_after)
+/* ---- hybrid scheduler helpers (synthesis_scheduler.md) ----
+   All *_locked helpers require the CPU's rq lock. Pick/charge/place
+   operate on the thread's own context; a thread running on behalf of
+   a blocked donor (§8 donation) resolves to the donor's context via
+   fair_eff_thread() for picking and charging, so owner runtime is
+   charged to the donor exactly as §8 requires. */
+
+static uint32_t cpu_capacity_of(struct cpu *cpu)
 {
+    return cpu->capacity ? cpu->capacity : 1024;
+}
+
+static int thread_runnable_state(int state)
+{
+    return state == THREAD_READY || state == THREAD_RUNNING ||
+           state == THREAD_SWITCHING;
+}
+
+static uint32_t group_weight_of(struct thread *t)
+{
+    return (s_foreground_group == t->group_id) ? 2 : 1;
+}
+
+static void thread_priority_sync(struct thread *t)
+{
+    if (t->sched_cls == SCHED_CLASS_IDLE)
+        t->priority = 0;
+    else if (t->sched_cls == SCHED_CLASS_DEADLINE)
+        t->priority = 2;
+    else
+        t->priority = (t->qos == QOS_INTERACTIVE) ? 2 : 1;
+}
+
+/* Fresh-thread scheduling defaults: group == own pid (one thread per
+ * process in this kernel), slice from the QoS table, no donation. */
+static void thread_sched_defaults(struct thread *t, int cls, int qos,
+                                  int qos_max)
+{
+    t->dl.runtime = 0;
+    t->dl.deadline = 0;
+    t->dl.period = 0;
+    t->dl.budget = 0;
+    t->dl.abs_deadline = 0;
+    t->dl.period_start = 0;
+    t->sched_cls = (uint8_t)cls;
+    t->qos = (uint8_t)qos;
+    t->qos_max = (uint8_t)qos_max;
+    t->qos_tagged = 0;
+    t->group_id = t->pid;
+    t->prev_cpu_id = -1;
+    t->donate_to = 0;
+    t->donate_from = 0;
+    t->run_burst_ns = 0;
+    t->burst_avg_ns = 0;
+    t->util_permille = 0;
+    fair_ent_init(&t->fair, 1, sched_qos_slice_ns(qos));
+    thread_priority_sync(t);
+}
+
+/* Resolve the effective scheduling context of a runnable thread: a
+ * thread with an active donor runs on the donor's context, following
+ * the chain transitively with a bounded walk (§8). A donor that is no
+ * longer BLOCKED (woken) stops the chain. */
+static struct thread *fair_eff_thread(struct thread *t)
+{
+    struct thread *e = t;
+    int depth = 0;
+    while (e && e->donate_from && depth < 16)
+    {
+        struct thread *d = e->donate_from;
+        if (!d || d == e || d->state != THREAD_BLOCKED)
+            break;
+        e = d;
+        depth++;
+    }
+    return e;
+}
+
+/* Decaying utilization (§10): halved per 64 ms off-CPU. */
+static void util_decay(struct thread *t, uint64_t now)
+{
+    if (!t->util_permille || !t->last_ran_ns)
+        return;
+    uint64_t el = now > t->last_ran_ns ? now - t->last_ran_ns : 0;
+    uint64_t steps = el / 64000000ULL;
+    if (steps >= 10)
+        t->util_permille = 0;
+    else if (steps)
+        t->util_permille >>= steps;
+}
+
+/* Save lag/credit as a thread leaves its CPU's runnable set (§6.4):
+ * thread lag vs its group siblings, group lag vs its QoS bucket (when
+ * the last runnable group member leaves), bucket lag vs the fair root
+ * (when the last runnable bucket member leaves). Also folds the burst
+ * just ended into the decaying run-before-sleep average (§7.1). */
+static void fair_detach_locked(struct cpu *cpu, struct thread *t)
+{
+    if (!t)
+        return;
+    if (t->run_burst_ns)
+    {
+        if (!t->burst_avg_ns)
+            t->burst_avg_ns = t->run_burst_ns;
+        else
+            t->burst_avg_ns = t->burst_avg_ns * 3 / 4 + t->run_burst_ns / 4;
+        t->run_burst_ns = 0;
+    }
+    if (t->sched_cls != SCHED_CLASS_FAIR || !cpu->rq.head)
+        return;
+    if (t->qos >= QOS_NR)
+        t->qos = QOS_DEFAULT;
+    struct fair_cpu_state *st = &s_fair[cpu->id];
+
+    uint64_t sib_sum = 0;
+    int sib_cnt = 0;
     struct thread *head = cpu->rq.head;
-    struct thread *best = 0;
+    struct thread *x = head;
+    do {
+        if (x != t && x->sched_cls == SCHED_CLASS_FAIR &&
+            x->group_id == t->group_id && x->qos == t->qos &&
+            thread_runnable_state(x->state))
+        {
+            sib_sum += x->fair.vruntime;
+            sib_cnt++;
+        }
+        x = x->next;
+    } while (x != head);
+    t->fair.vlag = sib_cnt ? fair_lag_diff(sib_sum / (uint64_t)sib_cnt,
+                                           t->fair.vruntime)
+                           : 0;
+    if (sib_cnt > 0)
+        return; /* group stays active through its siblings */
+
+    int slot = fair_group_ent_get(st, t->group_id, t->qos, 0);
+    if (slot < 0)
+        return;
+    struct fair_ent *gent = &st->groups[slot].ent;
+
+    /* Other active groups in this bucket, for the group lag save. */
+    int seen[FAIR_MAX_CANDS];
+    int nseen = 0;
+    x = head;
+    do {
+        if (x != t && x->sched_cls == SCHED_CLASS_FAIR &&
+            x->qos == t->qos && x->group_id != t->group_id &&
+            thread_runnable_state(x->state) && nseen < FAIR_MAX_CANDS)
+        {
+            int s2 = fair_group_ent_get(st, x->group_id, x->qos, 0);
+            int dup = 0;
+            for (int i = 0; i < nseen; i++)
+            {
+                if (seen[i] == s2)
+                    dup = 1;
+            }
+            if (s2 >= 0 && !dup)
+                seen[nseen++] = s2;
+        }
+        x = x->next;
+    } while (x != head);
+
+    if (nseen > 0)
+    {
+        uint64_t vals[FAIR_MAX_CANDS];
+        uint32_t wgts[FAIR_MAX_CANDS];
+        for (int i = 0; i < nseen; i++)
+        {
+            vals[i] = st->groups[seen[i]].ent.vruntime;
+            wgts[i] = st->groups[seen[i]].ent.weight;
+        }
+        gent->vlag = fair_lag_diff(fair_weighted_avg(vals, wgts, nseen),
+                                   gent->vruntime);
+        return; /* bucket stays active through the other groups */
+    }
+    gent->vlag = 0;
+
+    /* Bucket goes inactive: save its lag vs the other active buckets. */
+    struct fair_ent *bucket = &st->bucket[t->qos];
+    uint64_t vals[QOS_NR];
+    uint32_t wgts[QOS_NR];
+    int nb = 0;
+    for (int q = 0; q < QOS_NR; q++)
+    {
+        if (q == t->qos)
+            continue;
+        int present = 0;
+        x = head;
+        do {
+            if (x->sched_cls == SCHED_CLASS_FAIR && x->qos == q &&
+                thread_runnable_state(x->state))
+                present = 1;
+            x = x->next;
+        } while (x != head && !present);
+        if (present)
+        {
+            vals[nb] = st->bucket[q].vruntime;
+            wgts[nb] = sched_qos_weight(q);
+            nb++;
+        }
+    }
+    bucket->vlag = nb ? fair_lag_diff(fair_weighted_avg(vals, wgts, nb),
+                                      bucket->vruntime)
+                      : 0;
+}
+
+/* Place a thread entering a CPU's runnable set (§6.4, §9.4): each
+ * level re-enters relative to its current average with stored lag
+ * scaled by (W + w) / W and credit clamped to one slice; migration
+ * carries the lag saved by fair_detach_locked() on the source queue.
+ * Deadline threads apply the CBS wakeup rules (§5.2) instead. */
+static void fair_place_locked(struct cpu *cpu, struct thread *t)
+{
+    uint64_t now = clock_mono_ns();
+    t->fair.slice_ns = (uint32_t)sched_eff_slice_ns(t->qos, t->burst_avg_ns,
+                                                    t->qos_tagged);
+    t->fair.weight = 1;
+    t->last_charge_ns = now;
+    if (t->sched_cls == SCHED_CLASS_DEADLINE)
+    {
+        sched_dl_on_wakeup(&t->dl, now);
+        return;
+    }
+    if (t->sched_cls != SCHED_CLASS_FAIR)
+    {
+        t->fair.vlag = 0;
+        return;
+    }
+    if (t->qos >= QOS_NR)
+        t->qos = QOS_DEFAULT;
+    struct fair_cpu_state *st = &s_fair[cpu->id];
+    struct thread *head = cpu->rq.head;
+
+    /* Bucket level: re-enter only when no other runnable member. */
+    struct fair_ent *bucket = &st->bucket[t->qos];
+    bucket->weight = sched_qos_weight(t->qos);
+    int bucket_active = 0;
+    uint64_t sib_sum = 0;
+    int sib_cnt = 0;
+    if (head)
+    {
+        struct thread *x = head;
+        do {
+            if (x != t && x->sched_cls == SCHED_CLASS_FAIR &&
+                x->qos == t->qos && thread_runnable_state(x->state))
+            {
+                bucket_active = 1;
+                if (x->group_id == t->group_id)
+                {
+                    sib_sum += x->fair.vruntime;
+                    sib_cnt++;
+                }
+            }
+            x = x->next;
+        } while (x != head);
+    }
+    if (!bucket_active)
+    {
+        uint64_t vals[QOS_NR];
+        uint32_t wgts[QOS_NR];
+        uint64_t wsum = 0;
+        int nb = 0;
+        for (int q = 0; q < QOS_NR; q++)
+        {
+            if (q == t->qos || !head)
+                continue;
+            int present = 0;
+            struct thread *x = head;
+            do {
+                if (x != t && x->sched_cls == SCHED_CLASS_FAIR &&
+                    x->qos == q && thread_runnable_state(x->state))
+                    present = 1;
+                x = x->next;
+            } while (x != head && !present);
+            if (present)
+            {
+                vals[nb] = st->bucket[q].vruntime;
+                wgts[nb] = sched_qos_weight(q);
+                wsum += wgts[nb];
+                nb++;
+            }
+        }
+        if (nb > 0)
+            bucket->vruntime = fair_lag_place(
+                fair_weighted_avg(vals, wgts, nb), bucket->vlag, wsum,
+                bucket->weight, t->fair.slice_ns, bucket->weight);
+        bucket->slice_ns = t->fair.slice_ns;
+        fair_ent_request_begin(bucket);
+    }
+    else if (t->fair.slice_ns &&
+             (bucket->slice_ns == 0 || t->fair.slice_ns < bucket->slice_ns))
+        bucket->slice_ns = t->fair.slice_ns;
+
+    /* Group level: re-enter only when no runnable sibling. */
+    int existed = fair_group_ent_get(st, t->group_id, t->qos, 0) >= 0;
+    int slot = fair_group_ent_get(st, t->group_id, t->qos, 1);
+    struct fair_ent *gent = &st->groups[slot].ent;
+    gent->weight = group_weight_of(t);
+    if (sib_cnt == 0)
+    {
+        int seen[FAIR_MAX_CANDS];
+        int nseen = 0;
+        if (head)
+        {
+            struct thread *x = head;
+            do {
+                if (x != t && x->sched_cls == SCHED_CLASS_FAIR &&
+                    x->qos == t->qos && x->group_id != t->group_id &&
+                    thread_runnable_state(x->state) && nseen < FAIR_MAX_CANDS)
+                {
+                    int s2 = fair_group_ent_get(st, x->group_id, x->qos, 0);
+                    int dup = 0;
+                    for (int i = 0; i < nseen; i++)
+                    {
+                        if (seen[i] == s2)
+                            dup = 1;
+                    }
+                    if (s2 >= 0 && !dup)
+                        seen[nseen++] = s2;
+                }
+                x = x->next;
+            } while (x != head);
+        }
+        if (nseen > 0)
+        {
+            uint64_t vals[FAIR_MAX_CANDS];
+            uint32_t wgts[FAIR_MAX_CANDS];
+            uint64_t wsum = 0;
+            for (int i = 0; i < nseen; i++)
+            {
+                vals[i] = st->groups[seen[i]].ent.vruntime;
+                wgts[i] = st->groups[seen[i]].ent.weight;
+                wsum += wgts[i];
+            }
+            gent->vruntime = fair_lag_place(
+                fair_weighted_avg(vals, wgts, nseen), gent->vlag, wsum,
+                gent->weight, t->fair.slice_ns, gent->weight);
+        }
+        else if (!existed)
+        {
+            /* Sole group in its bucket: align rates with the bucket. */
+            gent->vruntime = bucket->vruntime * bucket->weight / gent->weight;
+        }
+        gent->slice_ns = t->fair.slice_ns;
+        fair_ent_request_begin(gent);
+    }
+    else if (t->fair.slice_ns &&
+             (gent->slice_ns == 0 || t->fair.slice_ns < gent->slice_ns))
+        gent->slice_ns = t->fair.slice_ns;
+
+    /* Thread level within the group. */
+    if (sib_cnt > 0)
+        t->fair.vruntime = fair_lag_place(sib_sum / (uint64_t)sib_cnt,
+                                          t->fair.vlag, (uint64_t)sib_cnt, 1,
+                                          t->fair.slice_ns, 1);
+    else
+        t->fair.vruntime = gent->vruntime * gent->weight;
+    fair_ent_request_begin(&t->fair);
+}
+
+/* Charge a running thread for the interval since its last stamp,
+ * resolving donation first: a donated-to owner charges its donor's
+ * thread, group and bucket entities (or the donor's CBS budget) at
+ * their weights (§8). Also accumulates the burst and utilization
+ * estimates. Idempotent within one instant via last_charge_ns. */
+static void fair_charge_locked(struct cpu *cpu, struct thread *t,
+                               uint64_t now)
+{
+    if (!t || !cpu || t == cpu->idle)
+        return;
+    if (!t->last_charge_ns)
+    {
+        t->last_charge_ns = now;
+        t->last_tick = cpu->ticks;
+        return;
+    }
+    uint64_t delta = now > t->last_charge_ns ? now - t->last_charge_ns : 0;
+    t->last_charge_ns = now;
+    t->last_tick = cpu->ticks;
+    if (!delta)
+        return;
+
+    t->cpu_time_ns += delta;
+    t->util_permille += (1024 - t->util_permille) / 64;
+    if (t->util_permille > 1024)
+        t->util_permille = 1024;
+
+    struct thread *eff = fair_eff_thread(t);
+    eff->run_burst_ns += delta;
+    if (eff->sched_cls == SCHED_CLASS_DEADLINE)
+    {
+        sched_dl_charge(&eff->dl, delta, cpu_capacity_of(cpu));
+        if (eff->dl.budget == 0)
+            t->quantum = 0; /* throttled: timer path switches away */
+        return;
+    }
+    if (eff->sched_cls != SCHED_CLASS_FAIR)
+        return;
+    if (eff->qos >= QOS_NR)
+        eff->qos = QOS_DEFAULT;
+
+    struct fair_cpu_state *st = &s_fair[cpu->id];
+    eff->fair.slice_ns = (uint32_t)sched_eff_slice_ns(
+        eff->qos, eff->burst_avg_ns, eff->qos_tagged);
+    eff->fair.weight = 1;
+    fair_ent_charge(&eff->fair, delta);
+
+    int slot = fair_group_ent_get(st, eff->group_id, eff->qos, 1);
+    struct fair_ent *gent = &st->groups[slot].ent;
+    gent->weight = group_weight_of(eff);
+    if (gent->slice_ns == 0)
+        gent->slice_ns = eff->fair.slice_ns;
+    fair_ent_charge(gent, delta);
+
+    struct fair_ent *bucket = &st->bucket[eff->qos];
+    bucket->weight = sched_qos_weight(eff->qos);
+    if (bucket->slice_ns == 0)
+        bucket->slice_ns = eff->fair.slice_ns;
+    fair_ent_charge(bucket, delta);
+}
+
+/* Build the per-CPU candidate array for fair_pick() in rotation order
+ * starting after start_after (the idle thread is unlisted: start at
+ * the head in that case). Deadline periods are refreshed so a
+ * replenished budget becomes pickable this round. */
+static int fair_build_cands_locked(struct cpu *cpu,
+                                   struct thread *start_after)
+{
+    struct fair_cpu_state *st = &s_fair[cpu->id];
+    struct thread *head = cpu->rq.head;
     if (!head)
         return 0;
-    /* start_after may be the idle thread, which is not on the list
-       (its next is NULL) - start at head in that case. */
     struct thread *t = head;
     if (start_after && start_after != cpu->idle &&
         start_after->cpu_id == (int)cpu->id)
         t = start_after->next;
     struct thread *begin = t;
+    uint64_t now = clock_mono_ns();
+    int n = 0;
     do {
         if ((t->state == THREAD_READY || t->state == THREAD_SWITCHING) &&
-            ((t->affinity >> cpu->id) & 1ULL))
+            ((t->affinity >> cpu->id) & 1ULL) && n < FAIR_MAX_CANDS)
         {
-            if (!best || t->priority > best->priority ||
-                (t->priority == best->priority && t->vruntime < best->vruntime))
-                best = t;
+            struct thread *eff = fair_eff_thread(t);
+            if (eff->sched_cls == SCHED_CLASS_DEADLINE)
+                sched_dl_refresh_period(&eff->dl, now);
+            eff->fair.slice_ns = (uint32_t)sched_eff_slice_ns(
+                eff->qos, eff->burst_avg_ns, eff->qos_tagged);
+            eff->fair.weight = 1;
+            struct sched_cand *c = &st->cands[n++];
+            c->id = t->pid;
+            c->cls = eff->sched_cls;
+            c->qos = eff->qos;
+            c->group_id = eff->group_id;
+            c->group_weight = group_weight_of(eff);
+            c->ent = &eff->fair;
+            c->abs_deadline = eff->dl.abs_deadline;
+            c->budget = eff->dl.budget;
+            c->aux = t;
         }
         t = t->next;
     } while (t != begin);
-    return best;
+    return n;
+}
+
+/* Pick (§4 order): deadline EDF, then hierarchical fair EEVDF, then
+ * the Idle class; 0 leaves the per-CPU idle thread as fallback. */
+static struct thread *rq_pick_locked(struct cpu *cpu,
+                                     struct thread *start_after)
+{
+    struct fair_cpu_state *st = &s_fair[cpu->id];
+    int n = fair_build_cands_locked(cpu, start_after);
+    int idx = fair_pick(st, st->cands, n);
+    if (idx >= 0)
+        return (struct thread *)st->cands[idx].aux;
+    return 0;
+}
+
+/* Would waker preempt this CPU's current thread (§6.4)? True when the
+ * waker is the full hierarchical pick, after the current thread has
+ * had its 0.5 ms minimum run (the idle thread is exempt). */
+static int fair_wakeup_preempts_locked(struct cpu *cpu, struct thread *waker)
+{
+    struct thread *cur = cpu->current;
+    if (!waker || !cur || cur == waker)
+        return 0;
+    struct thread *effw = fair_eff_thread(waker);
+    if (effw->sched_cls == SCHED_CLASS_IDLE)
+        return 0;
+    uint64_t now = clock_mono_ns();
+    if (cur != cpu->idle && cur->switch_in_ns &&
+        now - cur->switch_in_ns < SCHED_MIN_RUN_NS)
+        return 0;
+    fair_charge_locked(cpu, cur, now);
+    struct fair_cpu_state *st = &s_fair[cpu->id];
+    int n = fair_build_cands_locked(cpu, cur);
+    if (!n)
+        return 0;
+    int idx = fair_pick(st, st->cands, n);
+    return idx >= 0 && st->cands[idx].aux == (void *)waker;
 }
 
 static int thread_is_any_idle(struct thread *t)
@@ -406,27 +890,119 @@ static void sched_notify_cpu(struct cpu *target)
         smp_send_reschedule(target->id);
 }
 
-/* Choose a runqueue for a fresh/woken thread: among affine online CPUs,
-   the one with the fewest READY threads (wakeup placement). Caller holds
-   s_sched_lock; per-CPU counts are read under each rq lock in order. */
-static uint32_t sched_choose_cpu(uint64_t affinity)
+
+/* Core-type preference (§10): high-utilization work prefers a
+ * performance core (moves up past 80%); Background prefers efficiency
+ * cores; Interactive at low utilization may go anywhere soonest. The
+ * 80/60 gap in sched_util_* prevents bouncing between core types. */
+static int core_pref_for(struct thread *t)
 {
-    uint64_t mask = affinity & cpu_online_mask();
+    if (!t || t->sched_cls != SCHED_CLASS_FAIR)
+        return CORE_PREF_ANY;
+    uint32_t cur = 1024, mn = ~0u, mx = 0;
+    uint32_t n = cpu_count();
+    for (uint32_t i = 0; i < n; i++)
+    {
+        uint32_t c = cpu_capacity_of(&g_cpus[i]);
+        if (c < mn)
+            mn = c;
+        if (c > mx)
+            mx = c;
+    }
+    if (mn >= mx)
+        return CORE_PREF_ANY; /* homogeneous: preference is a no-op */
+    if (t->cpu_id >= 0 && (uint32_t)t->cpu_id < n)
+        cur = cpu_capacity_of(&g_cpus[t->cpu_id]);
+    util_decay(t, clock_mono_ns());
+    if (sched_util_wants_perf(t->util_permille))
+        return CORE_PREF_PERF;
+    if (t->qos == QOS_BACKGROUND)
+        return CORE_PREF_EFF;
+    if (t->qos == QOS_DEFAULT || t->qos == QOS_UTILITY)
+    {
+        if (sched_util_fits_eff(t->util_permille, cur, mn))
+            return CORE_PREF_EFF;
+    }
+    return CORE_PREF_ANY;
+}
+
+static int core_pref_ok(struct thread *t, uint32_t cpu_id)
+{
+    int pref = core_pref_for(t);
+    if (pref == CORE_PREF_ANY)
+        return 1;
+    uint32_t cap = cpu_capacity_of(&g_cpus[cpu_id]);
+    uint32_t want = 0, mn = ~0u;
+    uint32_t n = cpu_count();
+    for (uint32_t i = 0; i < n; i++)
+    {
+        uint32_t c = cpu_capacity_of(&g_cpus[i]);
+        if (c > want)
+            want = c;
+        if (c < mn)
+            mn = c;
+    }
+    if (pref == CORE_PREF_PERF)
+        return cap >= want;
+    return cap <= mn;
+}
+
+/* Wakeup placement (§9.2) in preference order: previous CPU when
+ * idle, then an idle CPU sharing a cache domain (same package, then
+ * same core), then the least loaded affine CPU satisfying the
+ * core-type preference. */
+static uint32_t sched_choose_cpu_for(struct thread *t)
+{
+    uint64_t mask = t->affinity & cpu_online_mask();
     if (!mask)
         mask = cpu_online_mask();
     if (!mask)
         return 0;
-
+    uint32_t n = cpu_count();
+    int prev = t->prev_cpu_id;
+    if (prev >= 0 && (uint32_t)prev < n && cpu_is_online((uint32_t)prev) &&
+        (mask & (1ULL << prev)) && rq_runnable_count(&g_cpus[prev]) == 0 &&
+        core_pref_ok(t, (uint32_t)prev))
+        return (uint32_t)prev;
+    if (prev >= 0 && (uint32_t)prev < n)
+    {
+        for (int pass = 0; pass < 2; pass++)
+        {
+            for (uint32_t i = 0; i < n; i++)
+            {
+                if (!cpu_is_online(i) || !(mask & (1ULL << i)))
+                    continue;
+                int same = pass == 0
+                               ? g_cpus[i].phys_core_id ==
+                                     g_cpus[prev].phys_core_id
+                               : g_cpus[i].package_id ==
+                                     g_cpus[prev].package_id;
+                if (!same)
+                    continue;
+                if (rq_runnable_count(&g_cpus[i]) == 0 &&
+                    core_pref_ok(t, i))
+                    return i;
+            }
+        }
+    }
+    /* Least loaded, preferring the core-type class when one exists. */
     uint32_t best = 0;
     int best_count = -1;
-    uint32_t n = cpu_count();
+    int have_pref = 0;
     for (uint32_t i = 0; i < n; i++)
     {
         if (!cpu_is_online(i) || !(mask & (1ULL << i)))
             continue;
-        unsigned long lf = spin_lock_irq(&g_cpus[i].rq.lock);
-        int c = rq_runnable_count_locked(&g_cpus[i]);
-        spin_unlock_irq(&g_cpus[i].rq.lock, lf);
+        if (core_pref_ok(t, i))
+            have_pref = 1;
+    }
+    for (uint32_t i = 0; i < n; i++)
+    {
+        if (!cpu_is_online(i) || !(mask & (1ULL << i)))
+            continue;
+        if (have_pref && !core_pref_ok(t, i))
+            continue;
+        int c = rq_runnable_count(&g_cpus[i]);
         if (best_count < 0 || c < best_count)
         {
             best_count = c;
@@ -440,13 +1016,13 @@ static uint32_t sched_choose_cpu(uint64_t affinity)
 static void sched_enqueue(struct thread *t)
 {
     unsigned long flags = spin_lock_irq(&s_sched_lock);
-    uint32_t cpu_id = sched_choose_cpu(t->affinity);
+    uint32_t cpu_id = sched_choose_cpu_for(t);
     struct cpu *cpu = &g_cpus[cpu_id];
 
     t->cpu_id = (int)cpu_id;
-    t->vruntime = __atomic_load_n(&s_min_vruntime[cpu_id], __ATOMIC_ACQUIRE);
     spin_lock(&cpu->rq.lock);
     rq_insert_locked(cpu, t);
+    fair_place_locked(cpu, t);
     spin_unlock(&cpu->rq.lock);
     int was_idle = cpu->current == cpu->idle;
     spin_unlock_irq(&s_sched_lock, flags);
@@ -457,12 +1033,18 @@ static void sched_enqueue(struct thread *t)
 
 /* Move a READY/BLOCKED thread to a specific CPU (best-effort: a
    thread that became RUNNING in the meantime is left alone). Caller
-   holds no locks. The thread's vruntime is clamped to the target's
-   min_vruntime so a migrant cannot monopolize on arrival. */
-static int sched_migrate_to(struct thread *t, uint32_t to)
+   holds no locks. The thread carries its lag (§9.4): detach saves it
+   on the source queue, place re-enters it relative to the target
+   queue's averages. Deadline reservations are partitioned (§5.3) and
+   never migrate through this path; sched_set_deadline uses the
+   _internal form for its initial placement only. */
+static int sched_migrate_to_internal(struct thread *t, uint32_t to,
+                                     int allow_deadline)
 {
     if (!t || t->cpu_id < 0 || (uint32_t)t->cpu_id >= cpu_count())
         return -1;
+    if (!allow_deadline && t->sched_cls == SCHED_CLASS_DEADLINE)
+        return t->cpu_id;
     if (to >= cpu_count())
         return -1;
 
@@ -499,13 +1081,13 @@ static int sched_migrate_to(struct thread *t, uint32_t to)
         if ((t->state == THREAD_READY || t->state == THREAD_BLOCKED) &&
             from->current != t)
         {
+            if (t->state == THREAD_READY)
+                fair_detach_locked(from, t);
             rq_remove_locked(from, t);
             t->cpu_id = (int)to;
-            uint64_t min_vruntime = __atomic_load_n(&s_min_vruntime[to],
-                                                     __ATOMIC_ACQUIRE);
-            if (t->vruntime < min_vruntime)
-                t->vruntime = min_vruntime;
             rq_insert_locked(&g_cpus[to], t);
+            if (t->state == THREAD_READY)
+                fair_place_locked(&g_cpus[to], t);
             g_cpus[to].migrations++;
         }
         spin_unlock_irq(&hi->rq.lock, hi_flags);
@@ -515,6 +1097,11 @@ static int sched_migrate_to(struct thread *t, uint32_t to)
     }
 }
 
+static int sched_migrate_to(struct thread *t, uint32_t to)
+{
+    return sched_migrate_to_internal(t, to, 0);
+}
+
 /* Move a READY/BLOCKED thread to the least-loaded affine CPU. Returns
    the new cpu id, or -1 when the thread is RUNNING (deferred: takes
    effect when the thread next blocks or is stolen after a yield). */
@@ -522,7 +1109,7 @@ static int sched_migrate(struct thread *t)
 {
     if (!t)
         return -1;
-    return sched_migrate_to(t, sched_choose_cpu(t->affinity));
+    return sched_migrate_to(t, sched_choose_cpu_for(t));
 }
 
 /* Work stealing core. Finds the busiest other runqueue (preferring a
@@ -545,12 +1132,34 @@ static int sched_migrate(struct thread *t)
 static uint64_t s_last_steal_tick[AX_MAX_CPUS];
 #define STEAL_BACKOFF_TICKS 32
 
-static struct thread *sched_steal_move(struct cpu *cpu, int mark_running,
-                                        int min_advantage)
+/* Stealable = own-context Fair/Idle READY thread affine here. Deadline
+ * reservations are partitioned (§5.3) and donated owners stay on their
+ * donor's CPU (§8); neither is ever stolen. */
+static int stealable_thread(struct thread *t, uint32_t cpu_id,
+                            uint64_t now, int recently_ok)
 {
-    if (cpu->ticks - s_last_steal_tick[cpu->id] < STEAL_BACKOFF_TICKS)
+    if (t->state != THREAD_READY)
         return 0;
-    s_last_steal_tick[cpu->id] = cpu->ticks;
+    if (!((t->affinity >> cpu_id) & 1ULL))
+        return 0;
+    if (t->sched_cls == SCHED_CLASS_DEADLINE)
+        return 0;
+    if (fair_eff_thread(t) != t)
+        return 0;
+    if (!recently_ok && t->last_ran_ns &&
+        now - t->last_ran_ns < 4000000ULL)
+        return 0; /* recently run: only significant imbalance moves it */
+    return 1;
+}
+
+static struct thread *sched_steal_move(struct cpu *cpu, int mark_running,
+                                        int min_advantage, int domain_only, int respect_backoff)
+{
+    if (respect_backoff &&
+        cpu->ticks - s_last_steal_tick[cpu->id] < STEAL_BACKOFF_TICKS)
+        return 0;
+    if (respect_backoff)
+        s_last_steal_tick[cpu->id] = cpu->ticks;
     __atomic_fetch_add(&s_steal_attempts, 1, __ATOMIC_RELAXED);
     uint32_t n = cpu_count();
     struct cpu *victim = 0;
@@ -564,6 +1173,8 @@ static struct thread *sched_steal_move(struct cpu *cpu, int mark_running,
     for (uint32_t i = 0; i < n; i++)
     {
         if (i == cpu->id || !cpu_is_online(i))
+            continue;
+        if (domain_only && g_cpus[i].package_id != cpu->package_id)
             continue;
         unsigned long lf = spin_lock_irq(&g_cpus[i].rq.lock);
         int c = rq_runnable_count_locked(&g_cpus[i]);
@@ -580,7 +1191,7 @@ static struct thread *sched_steal_move(struct cpu *cpu, int mark_running,
         }
     }
     /* Prefer a non-sibling victim when it is comparably loaded. */
-    if (victim_ns && victim_ns_count >= 2)
+    if (!domain_only && victim_ns && victim_ns_count >= 2)
         victim = victim_ns;
     if (!victim || victim_count < local_count + min_advantage)
     {
@@ -593,29 +1204,40 @@ static struct thread *sched_steal_move(struct cpu *cpu, int mark_running,
     unsigned long lo_flags = spin_lock_irq(&lo->rq.lock);
     unsigned long hi_flags = spin_lock_irq(&hi->rq.lock);
 
-    struct thread *cand = 0;
-    struct thread *head = victim->rq.head;
-    if (head)
+    uint64_t now = clock_mono_ns();
+    int significant = victim_count >= local_count + 3;
+    /* Best victim thread by the victim's own pick first, then a
+     * fallback scan skipping partitioned/donated/recent threads. */
+    struct thread *cand = rq_pick_locked(victim, 0);
+    if (cand && !stealable_thread(cand, cpu->id, now,
+                                  mark_running || significant))
+        cand = 0;
+    if (!cand)
     {
-        struct thread *t = head;
-        do {
-            if (t->state == THREAD_READY &&
-                ((t->affinity >> cpu->id) & 1ULL) &&
-                (!cand || t->priority > cand->priority ||
-                 (t->priority == cand->priority && t->vruntime < cand->vruntime)))
-                cand = t;
-            t = t->next;
-        } while (t != head);
+        struct thread *head = victim->rq.head;
+        if (head)
+        {
+            struct thread *t = head;
+            do {
+                if (stealable_thread(t, cpu->id, now,
+                                     mark_running || significant) &&
+                    (!cand || t->sched_cls < cand->sched_cls ||
+                     (t->sched_cls == cand->sched_cls &&
+                      (t->qos < cand->qos ||
+                       (t->qos == cand->qos &&
+                        t->fair.vruntime < cand->fair.vruntime)))))
+                    cand = t;
+                t = t->next;
+            } while (t != head);
+        }
     }
     if (cand)
     {
+        fair_detach_locked(victim, cand);
         rq_remove_locked(victim, cand);
         cand->cpu_id = (int)cpu->id;
-        uint64_t min_vruntime = __atomic_load_n(&s_min_vruntime[cpu->id],
-                                                 __ATOMIC_ACQUIRE);
-        if (cand->vruntime < min_vruntime)
-            cand->vruntime = min_vruntime;
         rq_insert_locked(cpu, cand);
+        fair_place_locked(cpu, cand);
         cpu->migrations++;
         __atomic_fetch_add(&s_steal_moved, 1, __ATOMIC_RELAXED);
         if (mark_running)
@@ -635,38 +1257,61 @@ static struct thread *sched_steal_move(struct cpu *cpu, int mark_running,
 /* Switch-tail steal: installs the victim as current atomically. */
 static struct thread *sched_try_steal(struct cpu *cpu)
 {
-    return sched_steal_move(cpu, 1, 0);
+    return sched_steal_move(cpu, 1, 0, 0, 1);
 }
 
-/* Periodic balancing (timer tick, every 256 ticks): if this CPU is
-   under-loaded vs. the busiest, pull one READY thread over (move-only;
-   the timer wrapper's yield check picks it up). */
-static void sched_balance(struct cpu *cpu)
+/* Periodic balancing (§9.3): every 4 ms within the cache domain
+ * (same package), every 32 ms across domains. A recently run thread
+ * is not moved unless the imbalance is significant (handled inside
+ * sched_steal_move). Move-only; the timer wrapper picks it up. */
+static void sched_balance(struct cpu *cpu, int global)
 {
     if (cpu_count() <= 1)
         return;
-    if (sched_steal_move(cpu, 0, 2))
+    if (sched_steal_move(cpu, 0, global ? 2 : 1, !global, 0))
         cpu->need_reschedule = 1;
 }
 
-/* Charge a thread for the slice it just ran: tick delta since its
-   switch-in stamp, minimum 1 so voluntary yielders cannot free-ride
-   at zero cost (that zero-charge loophole is what starved the main
-   thread under min-vruntime picking). Also restamps last_tick.
-   Self-pick returns in yield/suspend must charge through here too -
-   leaving a stale stamp makes the next switch-out charge one giant
-   delta and buries the thread's vruntime for thousands of slices. */
+/* Core-type re-placement (§10): move one local READY thread whose
+ * preference (utilization hysteresis) excludes this CPU. */
+static void sched_core_balance(struct cpu *cpu)
+{
+    struct thread *cand = 0;
+    unsigned long flags = spin_lock_irq(&cpu->rq.lock);
+    struct thread *head = cpu->rq.head;
+    if (head)
+    {
+        struct thread *t = head;
+        do {
+            if (t->state == THREAD_READY &&
+                t->sched_cls == SCHED_CLASS_FAIR &&
+                core_pref_for(t) != CORE_PREF_ANY &&
+                !core_pref_ok(t, cpu->id))
+            {
+                cand = t;
+                break;
+            }
+            t = t->next;
+        } while (t != head);
+    }
+    spin_unlock_irq(&cpu->rq.lock, flags);
+    if (cand)
+        sched_migrate(cand);
+}
+
+/* Charge a thread for the runtime since its last stamp (ns delta at
+ * switch-out, tick, and switch tails). Busy yielders cannot free-ride:
+ * every charged nanosecond advances slice_used, and when the slice is
+ * consumed the virtual deadline renews, so a zero-cost yield loop can
+ * no longer pin vruntime at 0 and starve everyone else. Takes the rq
+ * lock itself; *_locked callers use fair_charge_locked directly. */
 static void sched_charge(struct cpu *cpu, struct thread *t)
 {
-    if (!t)
+    if (!t || !cpu)
         return;
-    if (t != cpu->idle)
-    {
-        uint64_t delta = (t->last_tick && cpu->ticks > t->last_tick)
-                         ? cpu->ticks - t->last_tick : 1;
-        t->vruntime += delta;
-    }
-    t->last_tick = cpu->ticks;
+    unsigned long flags = spin_lock_irq(&cpu->rq.lock);
+    fair_charge_locked(cpu, t, clock_mono_ns());
+    spin_unlock_irq(&cpu->rq.lock, flags);
 }
 
 /* ---- Lazy FPU ----
@@ -723,6 +1368,23 @@ void sched_fpu_restore_from(const void *area)
     fpu_set_ts(0);
 }
 
+/* Ticks (1 tick = 1 ms) granted at switch-in: the effective context's
+ * slice (§6.2) or remaining CBS budget (§5.2), minimum one tick. */
+static int sched_run_quantum(struct thread *t)
+{
+    struct thread *eff = fair_eff_thread(t);
+    uint64_t run_ns;
+    if (eff->sched_cls == SCHED_CLASS_DEADLINE)
+        run_ns = eff->dl.budget;
+    else if (eff->sched_cls == SCHED_CLASS_FAIR)
+        run_ns = sched_eff_slice_ns(eff->qos, eff->burst_avg_ns,
+                                     eff->qos_tagged);
+    else
+        run_ns = THREAD_QUANTUM * SCHED_NS_PER_MS;
+    uint64_t ticks = (run_ns + SCHED_NS_PER_MS - 1) / SCHED_NS_PER_MS;
+    return ticks ? (int)ticks : 1;
+}
+
 /* Common switch tail: local IRQs are off, next is already installed as
    cpu->current and marked RUNNING under its runqueue lock. Never
    returns to `old`. */
@@ -734,9 +1396,13 @@ static void sched_switch_tail(struct cpu *cpu, struct thread *old,
     next->last_tick = cpu->ticks;
     if (next != cpu->idle)
     {
-        next->quantum = THREAD_QUANTUM;
-        __atomic_store_n(&s_min_vruntime[cpu->id], next->vruntime,
-                         __ATOMIC_RELEASE);
+        next->quantum = sched_run_quantum(next);
+        uint64_t now = clock_mono_ns();
+        next->switch_in_ns = now;
+        next->last_charge_ns = now;
+        next->last_ran_ns = now;
+        next->prev_cpu_id = (int)cpu->id;
+        s_fair[cpu->id].min_vruntime = next->fair.vruntime;
     }
     cpu->context_switches++;
     vmm_switch(next->mmu);
@@ -800,7 +1466,6 @@ struct thread *sched_spawn(void (*func)(void*), void *arg, const char *name)
     t->rsp = (uint64_t)rsp;
     t->state = THREAD_READY;
     t->switch_if = 1;
-    t->priority = 1;
     t->quantum = THREAD_QUANTUM;
     t->affinity = ~0ULL;
     t->func = func;
@@ -811,6 +1476,8 @@ struct thread *sched_spawn(void (*func)(void*), void *arg, const char *name)
     t->ustack_base = 0;
     t->ustack_top = 0;
     t->pid = sched_new_pid();
+    /* Kernel threads: Fair/Default, Utility QoS ceiling (§7.3 services). */
+    thread_sched_defaults(t, SCHED_CLASS_FAIR, QOS_DEFAULT, QOS_UTILITY);
     t->parent_pid = 0;
     t->exit_status = 0;
     int i;
@@ -879,7 +1546,6 @@ struct thread *sched_spawn_user_in(struct mmu_root *mmu, void *rip, void *user_r
 
     t->state = THREAD_READY;
     t->switch_if = 0; /* user_iret_stub restores IF from the user frame */
-    t->priority = 1;
     t->quantum = THREAD_QUANTUM;
     t->affinity = parent ? parent->affinity : ~0ULL;
     t->func = 0;
@@ -888,6 +1554,10 @@ struct thread *sched_spawn_user_in(struct mmu_root *mmu, void *rip, void *user_r
     t->kstack_top = (uint64_t)stack + THREAD_STACK_SIZE;
     t->mmu = mmu;
     t->pid = sched_new_pid();
+    /* User threads inherit the parent's QoS ceiling (§7.3: the session
+     * side sets it; a fresh parent defaults to Default-or-lower). */
+    thread_sched_defaults(t, SCHED_CLASS_FAIR, QOS_DEFAULT,
+                          parent ? parent->qos_max : QOS_DEFAULT);
     t->parent_pid = parent ? parent->pid : 0;
     t->exit_status = 0;
     int i;
@@ -908,6 +1578,13 @@ struct thread *sched_spawn_user_in(struct mmu_root *mmu, void *rip, void *user_r
         t->caps_eff = parent->caps_eff;
         t->caps_prm = parent->caps_prm;
         t->caps_inh = parent->caps_inh;
+    }
+    if (close_cloexec)
+    {
+        /* Fresh image spawn (spawnve/init), not a fork: the new
+         * application gets the §7.3 ceiling for its role - Utility
+         * for SYSTEM services, Default for user applications. */
+        t->qos_max = t->role == ROLE_SYSTEM ? QOS_UTILITY : QOS_DEFAULT;
     }
 
     sched_enqueue(t);
@@ -932,6 +1609,32 @@ int sched_set_current_image(struct mmu_root *mmu, void *rip, void *user_rsp,
     for (i = 0; name[i] && i < 15; i++)
         t->name[i] = name[i];
     t->name[i] = 0;
+    /* Exec starts a new application (§7.1, §7.3): untagged Default QoS
+     * and a fresh ceiling - Utility for SYSTEM services, Default for
+     * user applications - and any reservation of the old image dies
+     * with it. The detach/place dance re-bases lag like a QoS change. */
+    if (t->cpu_id >= 0 && (uint32_t)t->cpu_id < cpu_count())
+    {
+        struct cpu *cpu = &g_cpus[t->cpu_id];
+        unsigned long fl = spin_lock_irq(&cpu->rq.lock);
+        int runnable = thread_runnable_state(t->state);
+        if (runnable)
+            fair_detach_locked(cpu, t);
+        t->sched_cls = SCHED_CLASS_FAIR;
+        t->qos = QOS_DEFAULT;
+        t->qos_tagged = 0;
+        t->qos_max = t->role == ROLE_SYSTEM ? QOS_UTILITY : QOS_DEFAULT;
+        t->dl.runtime = 0;
+        t->dl.deadline = 0;
+        t->dl.period = 0;
+        t->dl.budget = 0;
+        t->dl.abs_deadline = 0;
+        t->dl.period_start = 0;
+        if (runnable)
+            fair_place_locked(cpu, t);
+        spin_unlock_irq(&cpu->rq.lock, fl);
+        thread_priority_sync(t);
+    }
     vmm_switch(mmu);
     if (old && old != mmu && old != vmm_kernel_root())
         vmm_free_root(old);
@@ -1103,6 +1806,11 @@ int sched_snapshot_thread(int pid, struct thread_snapshot *out)
     out->parent_pid = t->parent_pid;
     out->cpu_id = t->cpu_id;
     out->state = t->state;
+    out->sched_class = t->sched_cls;
+    out->qos = t->qos;
+    out->group_id = t->group_id;
+    out->util_permille = t->util_permille;
+    out->cpu_time_ns = t->cpu_time_ns;
     /* RSS counted here, under s_sched_lock: the thread is still
        registered, so its mmu root cannot be freed concurrently
        (reap unlinks under this lock before freeing). */
@@ -1205,6 +1913,7 @@ static void sched_yield_impl(int from_irq)
 
     hal_cpu_irq_disable();
     spin_lock(&cpu->rq.lock);
+    fair_charge_locked(cpu, old, clock_mono_ns());
     old->state = THREAD_READY;
     struct thread *next = rq_pick_locked(cpu, old);
     if (next)
@@ -1238,7 +1947,7 @@ static void sched_yield_impl(int from_irq)
     if (!next || next == old)
     {
         old->state = THREAD_RUNNING;
-        old->quantum = THREAD_QUANTUM;
+        old->quantum = sched_run_quantum(old);
         sched_charge(cpu, old);
         /* From IRQ: IF was off on entry (interrupt gate) and the ISR
            epilogue restores flags; enabling here would open a nested-
@@ -1276,6 +1985,9 @@ void sched_exit(int status)
        still current+in-rq, linking a RUNNING "zombie" (observed in
        testing: refcount guard tripped on the dhcp thread). */
     self->exit_status = status;
+    /* Final charge before releasing mutexes: runtime spent running
+     * on a donor's context is charged to that donor (§8). */
+    sched_charge(cpu, self);
     /* Release held kernel mutexes: waiters must not sleep forever
        on a dead owner (the mutex would stay locked forever). */
     mutex_release_all_held(self);
@@ -1347,6 +2059,21 @@ void sched_exit(int status)
 
 static void blocked_clear(struct thread *t);
 
+/* A thread that stopped waiting stops donating (§8): clear its
+ * donate_to link and the owner's matching donate_from. */
+static void sched_donation_on_wake(struct thread *t)
+{
+    if (!t)
+        return;
+    struct thread *o = t->donate_to;
+    if (o)
+    {
+        t->donate_to = 0;
+        if (o->donate_from == t)
+            o->donate_from = 0;
+    }
+}
+
 void sched_tick(void)
 {
     struct cpu *cpu = cpu_current();
@@ -1391,11 +2118,19 @@ void sched_tick(void)
        wakeups by 1 ms. */
     if (!spin_trylock(&cpu->rq.lock))
         return;
+    /* Incremental charge (§11.3): slice/budget consumption is booked
+     * every tick so CBS throttling and slice expiry land on time even
+     * for a continuously running thread; switch-out charging tops up
+     * any interval this trylock skipped. */
+    if (cur && cur != cpu->idle)
+        fair_charge_locked(cpu, cur, now);
     struct thread *head = cpu->rq.head;
     if (head)
     {
         struct thread *t = head;
         do {
+            if (t->sched_cls == SCHED_CLASS_DEADLINE)
+                sched_dl_refresh_period(&t->dl, now);
             if (t->state == THREAD_BLOCKED &&
                 t->sleep_deadline_ns != 0 &&
                 now >= t->sleep_deadline_ns)
@@ -1403,14 +2138,23 @@ void sched_tick(void)
                 t->sleep_deadline_ns = 0;
                 blocked_clear(t);
                 t->state = THREAD_READY;
+                fair_place_locked(cpu, t);
+                sched_donation_on_wake(t);
             }
             t = t->next;
         } while (t != head);
     }
     spin_unlock(&cpu->rq.lock);
 
-    if ((cpu->ticks & 0xFF) == 0)
-        sched_balance(cpu);
+    /* §9.3 cadence: 4 ms within the cache domain, 32 ms across
+     * domains (plus core-type re-placement on the slow cadence). */
+    if ((cpu->ticks & 3) == 0)
+        sched_balance(cpu, 0);
+    if ((cpu->ticks & 31) == 0)
+    {
+        sched_balance(cpu, 1);
+        sched_core_balance(cpu);
+    }
 }
 
 /* Block the calling thread for at least ns nanoseconds.
@@ -1624,6 +2368,11 @@ void sched_prepare_block(void)
         return;
     blocked_stamp(t, "kernel-wait");
     unsigned long flags = spin_lock_irq(&cpu->rq.lock);
+    if (t->state != THREAD_BLOCKED)
+    {
+        fair_charge_locked(cpu, t, clock_mono_ns());
+        fair_detach_locked(cpu, t);
+    }
     t->state = THREAD_BLOCKED;
     spin_unlock_irq(&cpu->rq.lock, flags);
 }
@@ -1670,7 +2419,11 @@ static void sched_suspend_impl(int preblocked, int from_irq)
         return;
     }
     if (old->state != THREAD_BLOCKED)
+    {
         blocked_stamp(old, "kernel-suspend");
+        fair_charge_locked(cpu, old, clock_mono_ns());
+        fair_detach_locked(cpu, old);
+    }
     old->state = THREAD_BLOCKED;
     struct thread *next = rq_pick_locked(cpu, old);
     if (next)
@@ -1705,6 +2458,11 @@ static void sched_suspend_impl(int preblocked, int from_irq)
             clock_mono_ns() >= old->sleep_deadline_ns)
             old->sleep_deadline_ns = 0;
         blocked_clear(old);
+        {
+            unsigned long fl = spin_lock_irq(&cpu->rq.lock);
+            fair_place_locked(cpu, old);
+            spin_unlock_irq(&cpu->rq.lock, fl);
+        }
         old->state = THREAD_RUNNING;
         sched_charge(cpu, old);
         hal_cpu_irq_enable();
@@ -1739,28 +2497,27 @@ void sched_wake(struct thread *t)
     /* sched_prepare_block() marks the current thread BLOCKED before
        sched_suspend_preblocked() switches away. If a wake arrives in that
        interval, make it runnable on its current CPU and let the suspend
-       path observe READY and return. Migration is safe only after it is no
-       longer current on the source CPU. */
+       path observe READY and return. The thread never slept, so no
+       fair placement applies (detach saved lags that go unused).
+       Migration is safe only after it is no longer current here. */
     unsigned long flags = spin_lock_irq(&cpu->rq.lock);
     if (t->state == THREAD_BLOCKED && cpu->current == t)
     {
         blocked_clear(t);
         t->state = THREAD_READY;
-        uint64_t min_vruntime = __atomic_load_n(&s_min_vruntime[cpu->id],
-                                                 __ATOMIC_ACQUIRE);
-        if (t->vruntime < min_vruntime)
-            t->vruntime = min_vruntime;
         spin_unlock_irq(&cpu->rq.lock, flags);
+        sched_donation_on_wake(t);
         sched_notify_cpu(cpu);
         return;
     }
     spin_unlock_irq(&cpu->rq.lock, flags);
 
-    /* Wakeup placement: if affinity excludes the current CPU, move
-       unconditionally; otherwise move only to a strictly less-loaded
-       CPU (blocked threads are stable: stealing only moves READY
-       threads, and migrate rechecks state under both rq locks). */
-    if (t->state == THREAD_BLOCKED)
+    /* Wakeup placement (§9.2): previous CPU if idle, idle cache-sharer,
+       else least loaded affine CPU. Deadline threads are partitioned
+       (§5.3) and stay put; blocked threads are stable here because
+       stealing only moves READY threads. */
+    if (t->state == THREAD_BLOCKED &&
+        t->sched_cls != SCHED_CLASS_DEADLINE)
     {
         if (!((t->affinity >> cpu->id) & 1ULL))
         {
@@ -1768,29 +2525,33 @@ void sched_wake(struct thread *t)
         }
         else
         {
-            uint32_t to = sched_choose_cpu(t->affinity);
-            if (to != (uint32_t)t->cpu_id &&
-                rq_runnable_count(&g_cpus[to]) < rq_runnable_count(cpu))
+            uint32_t to = sched_choose_cpu_for(t);
+            if (to != (uint32_t)t->cpu_id)
                 sched_migrate_to(t, to);
         }
         cpu = &g_cpus[t->cpu_id];
     }
 
+    int preempt = 0;
     flags = spin_lock_irq(&cpu->rq.lock);
     if (t->state == THREAD_BLOCKED)
     {
         blocked_clear(t);
         t->state = THREAD_READY;
-        /* Sleeper placement: never re-enter below the CPU's current
-           min_vruntime, or a long sleeper would monopolize on wake. */
-        uint64_t min_vruntime = __atomic_load_n(&s_min_vruntime[cpu->id],
-                                                 __ATOMIC_ACQUIRE);
-        if (t->vruntime < min_vruntime)
-            t->vruntime = min_vruntime;
+        /* Sleeper re-entry (§6.4): stored lag scaled and credit
+         * clamped, or the CBS wakeup rules for deadline threads. */
+        fair_place_locked(cpu, t);
+        sched_donation_on_wake(t);
+        preempt = fair_wakeup_preempts_locked(cpu, t);
+        if (preempt)
+            cpu->need_reschedule = 1;
     }
     spin_unlock_irq(&cpu->rq.lock, flags);
 
-    sched_notify_cpu(cpu);
+    /* An idle target always needs the IPI; a preempting wakeup needs
+     * it on other CPUs (same-CPU wakeups see need_reschedule). */
+    if (cpu->current == cpu->idle || preempt)
+        sched_notify_cpu(cpu);
 }
 
 int sched_set_affinity(struct thread *t, uint64_t mask)
@@ -1800,6 +2561,11 @@ int sched_set_affinity(struct thread *t, uint64_t mask)
     unsigned long flags = spin_lock_irq(&s_sched_lock);
     t->affinity = mask;
     spin_unlock_irq(&s_sched_lock, flags);
+    /* A partitioned reservation cannot follow an affinity change that
+     * excludes its CPU (§5.3): revoke it back to Fair first. */
+    if (t->sched_cls == SCHED_CLASS_DEADLINE && t->cpu_id >= 0 &&
+        !((mask >> t->cpu_id) & 1ULL))
+        sched_clear_deadline(t);
     /* Migrate now when the thread is not running; a RUNNING thread
        keeps its CPU until it next blocks/yields, then placement and
        stealing honor the new mask. */
@@ -1813,19 +2579,307 @@ uint64_t sched_get_affinity(struct thread *t)
     return t ? t->affinity : 0;
 }
 
+/* Apply a class/QoS change with the detach/place dance when the
+ * thread is runnable, so its lag is re-based at the new level rather
+ * than carried stale across buckets (§6.4). A BLOCKED thread simply
+ * takes the new context at its next placement. */
+static int fair_apply_class_qos(struct thread *t, int cls, int qos,
+                                int tagged)
+{
+    if (!t)
+        return -EINVAL;
+    if (t->cpu_id < 0 || (uint32_t)t->cpu_id >= cpu_count())
+    {
+        t->sched_cls = (uint8_t)cls;
+        t->qos = (uint8_t)qos;
+        if (tagged)
+            t->qos_tagged = 1;
+        t->fair.slice_ns = (uint32_t)sched_eff_slice_ns(
+            qos, t->burst_avg_ns, t->qos_tagged);
+        thread_priority_sync(t);
+        return 0;
+    }
+    struct cpu *cpu = &g_cpus[t->cpu_id];
+    unsigned long flags = spin_lock_irq(&cpu->rq.lock);
+    int runnable = thread_runnable_state(t->state);
+    if (runnable)
+        fair_detach_locked(cpu, t);
+    t->sched_cls = (uint8_t)cls;
+    t->qos = (uint8_t)qos;
+    if (tagged)
+        t->qos_tagged = 1;
+    if (runnable)
+        fair_place_locked(cpu, t);
+    spin_unlock_irq(&cpu->rq.lock, flags);
+    thread_priority_sync(t);
+    return 0;
+}
+
 int sched_set_priority(struct thread *t, int priority)
 {
     if (!t)
         return -1;
-    unsigned long flags = spin_lock_irq(&s_sched_lock);
-    t->priority = priority;
-    spin_unlock_irq(&s_sched_lock, flags);
-    return 0;
+    if (priority <= 0)
+        return fair_apply_class_qos(t, SCHED_CLASS_IDLE, t->qos, 0);
+    int qos = priority >= 2 ? QOS_INTERACTIVE : QOS_DEFAULT;
+    if (qos < t->qos_max)
+        qos = t->qos_max; /* legacy callers are clamped like QoS asks */
+    return fair_apply_class_qos(t, SCHED_CLASS_FAIR, qos, 1);
 }
 
 int sched_get_priority(struct thread *t)
 {
     return t ? t->priority : 0;
+}
+
+int sched_set_qos(struct thread *t, int qos)
+{
+    if (!t || qos < 0 || qos >= QOS_NR)
+        return -EINVAL;
+    if (qos < t->qos_max)
+        return -EPERM; /* above the permitted urgency ceiling (§7.3) */
+    return fair_apply_class_qos(t, t->sched_cls, qos, 1);
+}
+
+int sched_get_qos(struct thread *t)
+{
+    return t ? t->qos : QOS_DEFAULT;
+}
+
+int sched_set_qos_max(struct thread *t, int qos_max)
+{
+    if (!t || qos_max < 0 || qos_max >= QOS_NR)
+        return -EINVAL;
+    t->qos_max = (uint8_t)qos_max;
+    if (t->qos < qos_max)
+        return fair_apply_class_qos(t, t->sched_cls, qos_max,
+                                    t->qos_tagged);
+    return 0;
+}
+
+/* Sum of Q/D density (ppm) of deadline reservations on one CPU. */
+static uint64_t dl_density_on_cpu(uint32_t cpu_id, struct thread *excl)
+{
+    struct cpu *cpu = &g_cpus[cpu_id];
+    uint64_t ppm = 0;
+    unsigned long flags = spin_lock_irq(&cpu->rq.lock);
+    struct thread *head = cpu->rq.head;
+    if (head)
+    {
+        struct thread *x = head;
+        do {
+            if (x != excl && x->sched_cls == SCHED_CLASS_DEADLINE &&
+                x->dl.period)
+                ppm += sched_dl_density_ppm(x->dl.runtime, x->dl.deadline);
+            x = x->next;
+        } while (x != head);
+    }
+    spin_unlock_irq(&cpu->rq.lock, flags);
+    return ppm;
+}
+
+int sched_set_deadline(struct thread *t, uint64_t runtime_ns,
+                       uint64_t deadline_ns, uint64_t period_ns)
+{
+    if (!t)
+        return -EINVAL;
+    if (!sched_dl_params_valid(runtime_ns, deadline_ns, period_ns))
+        return -EINVAL;
+    if (sched_is_protected(t))
+        return -EPERM;
+    uint64_t new_ppm = sched_dl_density_ppm(runtime_ns, deadline_ns);
+    uint64_t now = clock_mono_ns();
+    struct cpu *me = cpu_current();
+    int self_running = (t == sched_current());
+    int chosen = -1;
+    uint64_t best_headroom = 0;
+    int best_load = 0;
+
+    unsigned long flags = spin_lock_irq(&s_sched_lock);
+    /* Per-application bandwidth limit (§7.3). */
+    uint64_t app_ppm = 0;
+    uint32_t n = cpu_count();
+    for (uint32_t i = 0; i < n; i++)
+    {
+        struct cpu *cpu = &g_cpus[i];
+        unsigned long lf = spin_lock_irq(&cpu->rq.lock);
+        struct thread *head = cpu->rq.head;
+        if (head)
+        {
+            struct thread *x = head;
+            do {
+                if (x != t && x->group_id == t->group_id &&
+                    x->sched_cls == SCHED_CLASS_DEADLINE && x->dl.period)
+                    app_ppm += sched_dl_density_ppm(x->dl.runtime,
+                                                    x->dl.deadline);
+                x = x->next;
+            } while (x != head);
+        }
+        spin_unlock_irq(&cpu->rq.lock, lf);
+    }
+    if (app_ppm + new_ppm > SCHED_DL_APP_MAX_PPM)
+    {
+        spin_unlock_irq(&s_sched_lock, flags);
+        return -EPERM;
+    }
+    /* Partitioned admission (§5.1, §5.3): affine CPU with the most
+     * density headroom under the 0.80/capacity test. A thread setting
+     * its own reservation while running is pinned to its current CPU
+     * (it cannot migrate itself), so admission there is exact. */
+    for (uint32_t i = 0; i < n; i++)
+    {
+        if (!cpu_is_online(i))
+            continue;
+        if (!((t->affinity >> i) & 1ULL))
+            continue;
+        if (self_running && me && i != me->id)
+            continue;
+        uint64_t cpu_ppm = dl_density_on_cpu(i, t);
+        uint64_t limit = SCHED_DL_DENSITY_MAX_PPM *
+                         cpu_capacity_of(&g_cpus[i]) / 1024;
+        if (cpu_ppm + new_ppm > limit)
+            continue;
+        uint64_t headroom = limit - (cpu_ppm + new_ppm);
+        int load = rq_runnable_count(&g_cpus[i]);
+        if (chosen < 0 || headroom > best_headroom ||
+            (headroom == best_headroom && load < best_load))
+        {
+            chosen = (int)i;
+            best_headroom = headroom;
+            best_load = load;
+        }
+    }
+    if (chosen < 0)
+    {
+        spin_unlock_irq(&s_sched_lock, flags);
+        return -ENOSPC;
+    }
+    t->sched_cls = SCHED_CLASS_DEADLINE;
+    t->dl.runtime = runtime_ns;
+    t->dl.deadline = deadline_ns;
+    t->dl.period = period_ns;
+    t->dl.budget = runtime_ns;
+    t->dl.period_start = now;
+    t->dl.abs_deadline = now + deadline_ns;
+    thread_priority_sync(t);
+    spin_unlock_irq(&s_sched_lock, flags);
+
+    /* Initial partition placement (the only deadline migration; a
+     * RUNNING thread elsewhere keeps its CPU until it next blocks,
+     * at which point wakeup placement still refuses to move it, so
+     * kernel-internal callers should set reservations on queued
+     * threads). */
+    if (!self_running && t->cpu_id >= 0 &&
+        t->cpu_id != chosen)
+        sched_migrate_to_internal(t, (uint32_t)chosen, 1);
+    return 0;
+}
+
+int sched_clear_deadline(struct thread *t)
+{
+    if (!t)
+        return -EINVAL;
+    int rc = fair_apply_class_qos(t, SCHED_CLASS_FAIR, t->qos,
+                                  t->qos_tagged);
+    t->dl.runtime = 0;
+    t->dl.deadline = 0;
+    t->dl.period = 0;
+    t->dl.budget = 0;
+    t->dl.abs_deadline = 0;
+    t->dl.period_start = 0;
+    thread_priority_sync(t);
+    return rc;
+}
+
+int sched_set_foreground(int pid)
+{
+    s_foreground_group = pid;
+    return 0;
+}
+
+int sched_get_foreground(void)
+{
+    return s_foreground_group;
+}
+
+/* Is cand's context more urgent than the current donor's? Class rank
+ * first, then QoS, then virtual deadline (§8 lending). */
+static int donate_better(struct thread *cand, struct thread *cur_donor)
+{
+    struct thread *ce = fair_eff_thread(cand);
+    struct thread *ue = fair_eff_thread(cur_donor);
+    if (!ue)
+        return 1;
+    if (ce->sched_cls != ue->sched_cls)
+        return ce->sched_cls < ue->sched_cls;
+    if (ce->sched_cls == SCHED_CLASS_FAIR && ce->qos != ue->qos)
+        return ce->qos < ue->qos;
+    return ce->fair.vdeadline < ue->fair.vdeadline;
+}
+
+void sched_donate_block(struct thread *waiter, struct thread *owner)
+{
+    if (!waiter || !owner || waiter == owner)
+        return;
+    if ((uintptr_t)waiter == 1 || (uintptr_t)owner == 1)
+        return; /* pre-scheduler boot sentinel */
+    /* Bounded transitive walk with cycle (deadlock) detection (§8). */
+    struct thread *x = owner;
+    int depth = 0;
+    while (x && depth < 32)
+    {
+        if (x == waiter)
+        {
+            printk("SCHED: donation deadlock cycle pid %d -> pid %d\n",
+                   waiter->pid, owner->pid);
+            return;
+        }
+        x = x->donate_to;
+        depth++;
+    }
+    waiter->donate_to = owner;
+    if (!owner->donate_from || owner->donate_from->state != THREAD_BLOCKED ||
+        donate_better(waiter, owner->donate_from))
+        owner->donate_from = waiter;
+    /* Owner queued on another CPU moves to the donor's CPU (§8); an
+     * owner already running elsewhere is left alone (donor waits). A
+     * deadline-partitioned owner never moves (§5.3). */
+    if (owner->state == THREAD_READY &&
+        owner->sched_cls != SCHED_CLASS_DEADLINE &&
+        waiter->cpu_id >= 0 && owner->cpu_id >= 0 &&
+        owner->cpu_id != waiter->cpu_id &&
+        ((owner->affinity >> waiter->cpu_id) & 1ULL))
+    {
+        sched_migrate_to(owner, (uint32_t)waiter->cpu_id);
+        sched_notify_cpu(&g_cpus[waiter->cpu_id]);
+    }
+    else if (owner->state == THREAD_READY && waiter->cpu_id >= 0 &&
+             owner->cpu_id == waiter->cpu_id)
+    {
+        g_cpus[waiter->cpu_id].need_reschedule = 1;
+    }
+}
+
+void sched_donate_unlock(struct thread *owner, struct thread *new_owner,
+                         struct thread *rest_head)
+{
+    if (!owner || (uintptr_t)owner == 1)
+        return;
+    if (owner->donate_from)
+        owner->donate_from = 0;
+    if (!new_owner || (uintptr_t)new_owner == 1)
+        return;
+    /* Remaining waiters now donate to the next owner; pick the
+     * strongest once so migration targets its CPU (§8). */
+    struct thread *best = 0;
+    for (struct thread *w = rest_head; w; w = w->wait_next)
+    {
+        w->donate_to = new_owner;
+        if (!best || donate_better(w, best))
+            best = w;
+    }
+    if (best)
+        sched_donate_block(best, new_owner);
 }
 
 void sched_reschedule_check(void)
@@ -2035,17 +3089,17 @@ static struct thread *make_idle_thread(struct cpu *cpu)
     t->rsp = (uint64_t)rsp;
     t->state = THREAD_READY;
     t->switch_if = 1;
-    t->priority = 0;
     t->quantum = THREAD_QUANTUM;
     t->cpu_id = (int)cpu->id;
     t->affinity = 1ULL << cpu->id;
-    t->vruntime = __atomic_load_n(&s_min_vruntime[cpu->id], __ATOMIC_ACQUIRE);
     t->func = idle_func;
     t->arg = 0;
     t->stack_base = stack;
     t->kstack_top = (uint64_t)stack + THREAD_STACK_SIZE;
     t->mmu = vmm_kernel_root();
     t->pid = sched_new_pid();
+    /* Per-CPU idle thread: unlisted fallback, Idle class (§4). */
+    thread_sched_defaults(t, SCHED_CLASS_IDLE, QOS_DEFAULT, QOS_UTILITY);
     t->parent_pid = 0;
     t->exit_status = 0;
     __builtin_strcpy(t->name, "idle");
@@ -2071,11 +3125,11 @@ void sched_init(void)
     current->exit_status = 0;
     current->state = THREAD_RUNNING;
     current->switch_if = 1;
-    current->priority = 1;
+    thread_sched_defaults(current, SCHED_CLASS_FAIR, QOS_DEFAULT,
+                          QOS_UTILITY);
     current->quantum = THREAD_QUANTUM;
     current->cpu_id = 0;
     current->affinity = 1ULL << 0; /* kmain stays on the BSP */
-    current->vruntime = 0;
     current->func = 0;
     current->arg = 0;
     current->stack_base = 0;

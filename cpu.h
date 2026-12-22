@@ -96,6 +96,11 @@ struct cpu {
 
     uint32_t phys_core_id;
     uint32_t package_id;
+    /* Scheduler capacity (§10): 1024 = fastest core, 0 treated as 1024.
+       Topology discovery is homogeneous today (all 1024); the placement
+       policy honors smaller capacities when firmware reports them. */
+    uint32_t capacity;
+    uint32_t core_type; /* 0 = performance/unknown, 1 = efficiency */
     int32_t numa_node;
     uint64_t tsc_hz;
     uint64_t tsc_deadline_per_tick; /* TSC deadline for the APIC timer (0 = periodic) */

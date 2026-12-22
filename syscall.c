@@ -4051,6 +4051,49 @@ static uint64_t sys_setquota(uint64_t a1, uint64_t a2, uint64_t a3,
     return 0;
 }
 
+/* Hybrid scheduler entry points (synthesis_scheduler.md §5-§7).
+ * QoS is self-only and limited by the caller's permitted ceiling;
+ * deadline reservations and the foreground hint are privileged. */
+static uint64_t sys_setqos(uint64_t a1, uint64_t a2, uint64_t a3,
+                           uint64_t a4, uint64_t a5, uint64_t a6)
+{
+    (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
+    struct thread *t = sched_current();
+    if (!t)
+        return (uint64_t)-EPERM;
+    int rc = sched_set_qos(t, (int)a1);
+    return (uint64_t)(int64_t)rc;
+}
+
+static uint64_t sys_set_deadline(uint64_t a1, uint64_t a2, uint64_t a3,
+                                 uint64_t a4, uint64_t a5, uint64_t a6)
+{
+    (void)a4; (void)a5; (void)a6;
+    struct thread *t = sched_current();
+    if (!t)
+        return (uint64_t)-EPERM;
+    if (a1 == 0)
+    {
+        int rc = sched_clear_deadline(t);
+        return (uint64_t)(int64_t)rc;
+    }
+    if (!sec_check_cap(t, CAP_RESOURCE))
+        return (uint64_t)-EPERM;
+    int rc = sched_set_deadline(t, a1 * 1000ULL, a2 * 1000ULL, a3 * 1000ULL);
+    return (uint64_t)(int64_t)rc;
+}
+
+static uint64_t sys_set_foreground(uint64_t a1, uint64_t a2, uint64_t a3,
+                                   uint64_t a4, uint64_t a5, uint64_t a6)
+{
+    (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
+    struct thread *t = sched_current();
+    if (!t || !sec_check_cap(t, CAP_SYS_ADMIN))
+        return (uint64_t)-EPERM;
+    int rc = sched_set_foreground((int)a1);
+    return (uint64_t)(int64_t)rc;
+}
+
 static uint64_t sys_setmemlimit(uint64_t a1, uint64_t a2, uint64_t a3,
                                 uint64_t a4, uint64_t a5, uint64_t a6)
 {
@@ -4180,6 +4223,9 @@ static syscall_fn syscall_table[] = {
     [SYS_SETMEMLIMIT]       = sys_setmemlimit,
     [SYS_SHM_STAT]          = sys_shm_stat,
     [SYS_SHM_DETACH]        = sys_shm_detach,
+    [SYS_SETQOS]            = sys_setqos,
+    [SYS_SET_DEADLINE]      = sys_set_deadline,
+    [SYS_SET_FOREGROUND]    = sys_set_foreground,
 };
 
 /* ABI guard (issue #33): the table must cover every number defined in the
