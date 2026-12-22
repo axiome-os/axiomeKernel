@@ -142,6 +142,37 @@ static void cpu_fill_topology(struct cpu *cpu)
     cpu->numa_node = -1;
 }
 
+/* Starting capacity of an efficiency core, per mille of a performance
+ * core (1024). A conservative tune point from the design's "every
+ * numeric value is a starting point": E-cores are roughly 70% of a
+ * P-core on current Intel parts. Per-family calibration is future work. */
+#define SCHED_EFF_CAPACITY 704
+
+void cpu_probe_capacity(struct cpu *cpu)
+{
+    if (!cpu)
+        return;
+    cpu->capacity = 1024;
+    cpu->core_type = 0;
+    uint32_t eax, ebx, ecx, edx;
+    uint32_t max = cpu_max_leaf();
+    if (max < 7)
+        return;
+    cpu_cpuid(7, 0, &eax, &ebx, &ecx, &edx);
+    if (!(edx & (1u << 15)))
+        return; /* not a hybrid part */
+    if (max < 0x1A)
+        return;
+    cpu_cpuid(0x1A, 0, &eax, &ebx, &ecx, &edx);
+    uint32_t core_type = (eax >> 24) & 0xFF;
+    /* 0x20 = Intel Atom (efficiency), 0x40 = Intel Core (performance). */
+    if (core_type == 0x20)
+    {
+        cpu->core_type = 1;
+        cpu->capacity = SCHED_EFF_CAPACITY;
+    }
+}
+
 static const char *cpu_cmdline_find(const char *cmdline, const char *key)
 {
     size_t klen = __builtin_strlen(key);
@@ -168,6 +199,7 @@ void cpu_init_early(const char *cmdline)
     bsp->kstack_top = (uint64_t)&bootstrap_stack_top;
     cpu_fill_features(bsp);
     cpu_fill_topology(bsp);
+    cpu_probe_capacity(bsp);
 
     s_cpu_count = 1;
     __atomic_store_n(&s_online_mask, 1ULL, __ATOMIC_RELEASE);

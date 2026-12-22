@@ -229,6 +229,11 @@ int sched_clear_deadline(struct thread *t);
  * gets doubled weight within its QoS bucket. pid <= 0 clears. */
 int sched_set_foreground(int pid);
 int sched_get_foreground(void);
+/* §10 power state: on battery, light work packs onto fewer cores so
+ * the rest can sleep. Defaults to AC; the platform (ACPI battery
+ * driver, none yet) reports changes with sched_set_power_state(). */
+void sched_set_power_state(int on_battery);
+int sched_get_power_state(void);
 /* Work donation (§8): a thread blocking on a kernel mutex donates its
  * scheduling context to the owner (transitive, charged to the donor).
  * Called by mutex_lock/mutex_unlock (and the xhci mutex) around the

@@ -65,6 +65,32 @@ static struct fair_cpu_state s_fair[AX_MAX_CPUS];
  * sched_set_foreground(); its group weight doubles within its bucket. */
 static volatile int s_foreground_group;
 
+#ifdef SCHED_POLICY_CYCLE_REPORT
+void sched_policy_cycle_report(struct rb_node *n)
+{
+    static int reported;
+    if (reported)
+        return;
+    reported = 1;
+    printk("SCHED_TREE_CYCLE node=%p key=%lu val=%lu parent=%p left=%p "
+           "right=%p\n", (void *)n, (unsigned long)n->key,
+           (unsigned long)n->val, (void *)n->parent, (void *)n->left,
+           (void *)n->right);
+}
+#endif
+/* §10 energy policy input: set by the platform's power management. */
+static volatile int s_on_battery;
+
+void sched_set_power_state(int on_battery)
+{
+    s_on_battery = on_battery ? 1 : 0;
+}
+
+int sched_get_power_state(void)
+{
+    return s_on_battery;
+}
+
 int sched_bucket_vruntime(uint32_t cpu_id, int qos, uint64_t *out)
 {
     if (!out || qos < 0 || qos >= QOS_NR || cpu_id >= cpu_count())
@@ -461,15 +487,19 @@ static void thread_sched_defaults(struct thread *t, int cls, int qos,
 /* Resolve the effective scheduling context of a runnable thread: a
  * thread with an active donor runs on the donor's context, following
  * the chain transitively with a bounded walk (§8). A donor that is no
- * longer BLOCKED (woken) stops the chain. */
-static struct thread *fair_eff_thread(struct thread *t)
+ * longer BLOCKED (woken) stops the chain, and so does a donor that
+ * lives on another CPU: its fair entity belongs to that CPU's trees,
+ * which this CPU must never mutate (charging it here would corrupt
+ * them - observed as an RB-tree cycle). */
+static struct thread *fair_eff_thread(struct thread *t, uint32_t cpu_id)
 {
     struct thread *e = t;
     int depth = 0;
     while (e && e->donate_from && depth < 16)
     {
         struct thread *d = e->donate_from;
-        if (!d || d == e || d->state != THREAD_BLOCKED)
+        if (!d || d == e || d->state != THREAD_BLOCKED ||
+            d->cpu_id != (int)cpu_id)
             break;
         e = d;
         depth++;
@@ -855,7 +885,7 @@ static void fair_charge_locked(struct cpu *cpu, struct thread *t,
     if (t->util_permille > 1024)
         t->util_permille = 1024;
 
-    struct thread *eff = fair_eff_thread(t);
+    struct thread *eff = fair_eff_thread(t, cpu->id);
     eff->run_burst_ns += delta;
     if (eff->sched_cls == SCHED_CLASS_DEADLINE)
     {
@@ -1037,7 +1067,7 @@ static int fair_wakeup_preempts_locked(struct cpu *cpu, struct thread *waker)
     struct thread *cur = cpu->current;
     if (!waker || !cur || cur == waker)
         return 0;
-    struct thread *effw = fair_eff_thread(waker);
+    struct thread *effw = fair_eff_thread(waker, cpu->id);
     if (effw->sched_cls == SCHED_CLASS_IDLE)
         return 0;
     uint64_t now = clock_mono_ns();
@@ -1161,6 +1191,30 @@ static uint32_t sched_choose_cpu_for(struct thread *t)
                     return i;
             }
         }
+    }
+    /* On battery, pack light work onto already-busy cores so the others
+       can stay asleep (§10: trades latency for energy). Only when that
+       does not contradict the core-type preference. */
+    if (s_on_battery && t->sched_cls == SCHED_CLASS_FAIR &&
+        (t->qos == QOS_BACKGROUND || t->util_permille < 256))
+    {
+        uint32_t pack = 0;
+        int pack_count = 0;
+        for (uint32_t i = 0; i < n; i++)
+        {
+            if (!cpu_is_online(i) || !(mask & (1ULL << i)))
+                continue;
+            if (!core_pref_ok(t, i))
+                continue;
+            int c = rq_runnable_count(&g_cpus[i]);
+            if (c > pack_count)
+            {
+                pack_count = c;
+                pack = i;
+            }
+        }
+        if (pack_count > 0)
+            return pack;
     }
     /* Least loaded, preferring the core-type class when one exists. */
     uint32_t best = 0;
@@ -1321,7 +1375,7 @@ static int stealable_thread(struct thread *t, uint32_t cpu_id,
         return 0;
     if (t->sched_cls == SCHED_CLASS_DEADLINE)
         return 0;
-    if (fair_eff_thread(t) != t)
+    if (fair_eff_thread(t, cpu_id) != t)
         return 0;
     if (!recently_ok && t->last_ran_ns &&
         now - t->last_ran_ns < 4000000ULL)
@@ -1449,6 +1503,134 @@ static void sched_balance(struct cpu *cpu, int global)
         cpu->need_reschedule = 1;
 }
 
+/* ---- cross-CPU fairness (§9.1) ----
+ * Each CPU has its own queues, so a group's (and a bucket's) virtual
+ * time drifts between CPUs. Every 32 ms one CPU reconciles them toward
+ * the weighted global average, in proportion to the weight of runnable
+ * work on each CPU. Approximate by design (§9.1), and bounded: the
+ * snapshot table caps how many entities one pass reconciles. */
+#define XSNAP_MAX 256
+
+struct xsnap {
+    uint8_t kind;     /* 0 = bucket, 1 = group */
+    uint8_t qos;
+    uint16_t cpu;
+    int32_t group_id;
+    uint32_t w;
+    uint64_t vr;
+    uint64_t avg;
+    struct fair_ent *ent; /* revalidated before applying */
+};
+
+static struct xsnap s_xsnap[XSNAP_MAX];
+static int s_xsnap_n;
+
+/* Is this entity still the one recorded (same slot identity)? */
+static int xsnap_valid(struct xsnap *x)
+{
+    struct fair_ent *e = x->ent;
+    if (!e || !e->in_tree)
+        return 0;
+    if (x->kind == 0)
+    {
+        struct fair_bucket *b =
+            (struct fair_bucket *)e->aux;
+        return b && b == &s_fair[x->cpu].buckets[x->qos];
+    }
+    struct fair_group_ent *g = (struct fair_group_ent *)e->aux;
+    return g && g->used && g->group_id == x->group_id && g->qos == x->qos &&
+           g == fair_group_ent_get(&s_fair[x->cpu], x->group_id, x->qos, 0);
+}
+
+/* Weighted global average for each snapshot entry, computed from the
+ * values collected under locks (approximate by design, §9.1). */
+static void xsnap_compute_avgs(void)
+{
+    for (int i = 0; i < s_xsnap_n; i++)
+    {
+        struct xsnap *x = &s_xsnap[i];
+        uint64_t wsum = 0, vsum = 0;
+        for (int j = 0; j < s_xsnap_n; j++)
+        {
+            struct xsnap *y = &s_xsnap[j];
+            if (y->kind != x->kind || y->qos != x->qos)
+                continue;
+            if (x->kind == 1 && y->group_id != x->group_id)
+                continue;
+            wsum += y->w;
+            vsum += y->vr * (uint64_t)y->w;
+        }
+        x->avg = wsum ? vsum / wsum : x->vr;
+    }
+}
+
+/* Apply this CPU's entries while holding its rq lock. */
+static void xsnap_apply_cpu_locked(uint32_t cpu_id)
+{
+    for (int i = 0; i < s_xsnap_n; i++)
+    {
+        struct xsnap *x = &s_xsnap[i];
+        if (x->cpu != cpu_id || !xsnap_valid(x))
+            continue;
+        x->ent->vruntime = x->avg;
+        fair_ent_touch(x->ent);
+    }
+}
+
+static void sched_rebalance_global(void)
+{
+    s_xsnap_n = 0;
+    uint32_t n = cpu_count();
+    if (n <= 1)
+        return;
+    for (uint32_t i = 0; i < n && s_xsnap_n < XSNAP_MAX; i++)
+    {
+        if (!cpu_is_online(i))
+            continue;
+        struct cpu *cpu = &g_cpus[i];
+        unsigned long fl = spin_lock_irq(&cpu->rq.lock);
+        struct fair_cpu_state *st = &s_fair[i];
+        for (int q = 0; q < QOS_NR && s_xsnap_n < XSNAP_MAX; q++)
+        {
+            struct fair_ent *b = &st->buckets[q].ent;
+            if (!b->in_tree)
+                continue;
+            struct xsnap *x = &s_xsnap[s_xsnap_n++];
+            x->kind = 0;
+            x->qos = (uint8_t)q;
+            x->cpu = (uint16_t)i;
+            x->group_id = -1;
+            x->w = b->weight;
+            x->vr = b->vruntime;
+            x->ent = b;
+        }
+        for (int g = 0; g < FAIR_MAX_GROUPS && s_xsnap_n < XSNAP_MAX; g++)
+        {
+            struct fair_group_ent *ge = &st->groups[g];
+            if (!ge->used || !ge->ent.in_tree)
+                continue;
+            struct xsnap *x = &s_xsnap[s_xsnap_n++];
+            x->kind = 1;
+            x->qos = (uint8_t)ge->qos;
+            x->cpu = (uint16_t)i;
+            x->group_id = ge->group_id;
+            x->w = ge->ent.weight;
+            x->vr = ge->ent.vruntime;
+            x->ent = &ge->ent;
+        }
+        spin_unlock_irq(&cpu->rq.lock, fl);
+    }
+    xsnap_compute_avgs();
+    for (uint32_t i = 0; i < n; i++)
+    {
+        if (!cpu_is_online(i))
+            continue;
+        unsigned long fl = spin_lock_irq(&g_cpus[i].rq.lock);
+        xsnap_apply_cpu_locked(i);
+        spin_unlock_irq(&g_cpus[i].rq.lock, fl);
+    }
+}
+
 /* Core-type re-placement (§10): move one local READY thread whose
  * preference (utilization hysteresis) excludes this CPU. */
 static void sched_core_balance(struct cpu *cpu)
@@ -1549,7 +1731,8 @@ void sched_fpu_restore_from(const void *area)
  * slice (§6.2) or remaining CBS budget (§5.2), minimum one tick. */
 static int sched_run_quantum(struct thread *t)
 {
-    struct thread *eff = fair_eff_thread(t);
+    struct cpu *cpu = cpu_current();
+    struct thread *eff = fair_eff_thread(t, cpu ? cpu->id : 0);
     uint64_t run_ns;
     if (eff->sched_cls == SCHED_CLASS_DEADLINE)
         run_ns = eff->dl.budget;
@@ -2104,6 +2287,33 @@ static void sched_yield_impl(int from_irq)
             hal_cpu_irq_enable();
         return;
     }
+    /* §11.3: a CPU with a single runnable thread needs no periodic tick
+     * for preemption. Skip the pick walk (and renew the quantum) when
+     * nothing else can run and no deadline budget is exhausted. */
+    if (from_irq && old != cpu->idle && !cpu->need_reschedule)
+    {
+        int others = 0;
+        struct thread *h = cpu->rq.head;
+        if (h)
+        {
+            struct thread *x = h;
+            do {
+                if (x != old && (x->state == THREAD_READY ||
+                                 x->state == THREAD_SWITCHING))
+                    others++;
+                x = x->next;
+            } while (x != h);
+        }
+        struct thread *eff = fair_eff_thread(old, cpu->id);
+        int throttled = eff->sched_cls == SCHED_CLASS_DEADLINE &&
+                        eff->dl.budget == 0;
+        if (!others && !throttled)
+        {
+            old->quantum = sched_run_quantum(old);
+            spin_unlock(&cpu->rq.lock);
+            return;
+        }
+    }
     fair_charge_locked(cpu, old, clock_mono_ns());
     old->state = THREAD_READY;
     struct thread *next = rq_pick_locked(cpu, old);
@@ -2375,6 +2585,9 @@ void sched_tick(void)
     {
         sched_balance(cpu, 1);
         sched_core_balance(cpu);
+        /* One CPU reconciles global shares to avoid duplicate work. */
+        if (cpu->id == 0)
+            sched_rebalance_global();
     }
 }
 
@@ -2761,20 +2974,36 @@ void sched_wake(struct thread *t)
     }
 
     int preempt = 0;
-    flags = spin_lock_irq(&cpu->rq.lock);
-    if (t->state == THREAD_BLOCKED)
+    for (;;)
     {
-        blocked_clear(t);
-        t->state = THREAD_READY;
-        /* Sleeper re-entry (§6.4): stored lag scaled and credit
-         * clamped, or the CBS wakeup rules for deadline threads. */
-        fair_place_locked(cpu, t);
-        sched_donation_on_wake(t);
-        preempt = fair_wakeup_preempts_locked(cpu, t);
-        if (preempt)
-            cpu->need_reschedule = 1;
+        /* Revalidate: a concurrent wake or migration may have moved the
+         * thread while we waited for this rq lock; placing it on the
+         * wrong queue would corrupt that CPU's trees. */
+        int cid = t->cpu_id;
+        if (cid < 0 || (uint32_t)cid >= cpu_count())
+            return;
+        cpu = &g_cpus[cid];
+        flags = spin_lock_irq(&cpu->rq.lock);
+        if (t->cpu_id != cid)
+        {
+            spin_unlock_irq(&cpu->rq.lock, flags);
+            continue;
+        }
+        if (t->state == THREAD_BLOCKED)
+        {
+            blocked_clear(t);
+            t->state = THREAD_READY;
+            /* Sleeper re-entry (§6.4): stored lag scaled and credit
+             * clamped, or the CBS wakeup rules for deadline threads. */
+            fair_place_locked(cpu, t);
+            sched_donation_on_wake(t);
+            preempt = fair_wakeup_preempts_locked(cpu, t);
+            if (preempt)
+                cpu->need_reschedule = 1;
+        }
+        spin_unlock_irq(&cpu->rq.lock, flags);
+        break;
     }
-    spin_unlock_irq(&cpu->rq.lock, flags);
 
     /* An idle target always needs the IPI; a preempting wakeup needs
      * it on other CPUs (same-CPU wakeups see need_reschedule). */
@@ -2827,21 +3056,36 @@ static int fair_apply_class_qos(struct thread *t, int cls, int qos,
         thread_priority_sync(t);
         return 0;
     }
-    struct cpu *cpu = &g_cpus[t->cpu_id];
-    int old_cls = t->sched_cls;
-    int old_qos = t->qos;
-    unsigned long flags = spin_lock_irq(&cpu->rq.lock);
-    int runnable = thread_runnable_state(t->state);
-    if (runnable)
-        fair_detach_locked(cpu, t);
-    t->sched_cls = (uint8_t)cls;
-    t->qos = (uint8_t)qos;
-    if (tagged)
-        t->qos_tagged = 1;
-    fair_group_ref_move_locked(cpu, t, old_cls, old_qos);
-    if (runnable)
-        fair_place_locked(cpu, t);
-    spin_unlock_irq(&cpu->rq.lock, flags);
+    /* The thread can migrate while we wait for its rq lock: revalidate
+     * the queue under the lock or the detach/place would touch another
+     * CPU's trees (corruption). */
+    for (;;)
+    {
+        int cid = t->cpu_id;
+        if (cid < 0 || (uint32_t)cid >= cpu_count())
+            break;
+        struct cpu *cpu = &g_cpus[cid];
+        int old_cls = t->sched_cls;
+        int old_qos = t->qos;
+        unsigned long flags = spin_lock_irq(&cpu->rq.lock);
+        if (t->cpu_id != cid)
+        {
+            spin_unlock_irq(&cpu->rq.lock, flags);
+            continue;
+        }
+        int runnable = thread_runnable_state(t->state);
+        if (runnable)
+            fair_detach_locked(cpu, t);
+        t->sched_cls = (uint8_t)cls;
+        t->qos = (uint8_t)qos;
+        if (tagged)
+            t->qos_tagged = 1;
+        fair_group_ref_move_locked(cpu, t, old_cls, old_qos);
+        if (runnable)
+            fair_place_locked(cpu, t);
+        spin_unlock_irq(&cpu->rq.lock, flags);
+        break;
+    }
     thread_priority_sync(t);
     return 0;
 }
@@ -2994,12 +3238,24 @@ int sched_set_deadline(struct thread *t, uint64_t runtime_ns,
                                : 0;
         unsigned long rflags = 0;
         int runnable = 0;
+        int locked_cpu = -1;
         if (tcpu)
         {
+            locked_cpu = t->cpu_id;
             rflags = spin_lock_irq(&tcpu->rq.lock);
-            runnable = thread_runnable_state(t->state);
-            if (runnable)
-                fair_detach_locked(tcpu, t);
+            if (t->cpu_id != locked_cpu)
+            {
+                /* Migrated while we waited: skip the in-place move; the
+                 * initial placement below handles the class change. */
+                spin_unlock_irq(&tcpu->rq.lock, rflags);
+                tcpu = 0;
+            }
+            else
+            {
+                runnable = thread_runnable_state(t->state);
+                if (runnable)
+                    fair_detach_locked(tcpu, t);
+            }
         }
         t->sched_cls = SCHED_CLASS_DEADLINE;
         t->dl.runtime = runtime_ns;
@@ -3061,8 +3317,10 @@ int sched_get_foreground(void)
  * first, then QoS, then virtual deadline (§8 lending). */
 static int donate_better(struct thread *cand, struct thread *cur_donor)
 {
-    struct thread *ce = fair_eff_thread(cand);
-    struct thread *ue = fair_eff_thread(cur_donor);
+    struct cpu *cpu = cpu_current();
+    uint32_t cid = cpu ? cpu->id : 0;
+    struct thread *ce = fair_eff_thread(cand, cid);
+    struct thread *ue = fair_eff_thread(cur_donor, cid);
     if (!ue)
         return 1;
     if (ce->sched_cls != ue->sched_cls)
@@ -3078,6 +3336,11 @@ void sched_donate_block(struct thread *waiter, struct thread *owner)
         return;
     if ((uintptr_t)waiter == 1 || (uintptr_t)owner == 1)
         return; /* pre-scheduler boot sentinel */
+    /* An owner already running on another CPU cannot be helped by us and
+     * must not be charged from here (its fair entity belongs to that
+     * CPU's trees): the donor just waits (§8). */
+    if (owner->state == THREAD_RUNNING && owner->cpu_id != waiter->cpu_id)
+        return;
     /* Bounded transitive walk with cycle (deadlock) detection (§8). */
     struct thread *x = owner;
     int depth = 0;

@@ -18,6 +18,7 @@ CFLAGS += -I$(REPO_ROOT) -I$(REPO_ROOT)/kernel -I$(REPO_ROOT)/include \
            -I$(REPO_ROOT)/axdrivers/include \
            -I$(REPO_ROOT)/fs/axfs2/format -I$(REPO_ROOT)/fs/axfs2/storage \
            -I$(REPO_ROOT)/fs/axfs2/core
+CFLAGS += -DSCHED_POLICY_CYCLE_REPORT
 CFLAGS += -DGIT_COMMIT=\"$(shell git rev-parse --short HEAD)\"
 CFLAGS += -DBUILD_TIME=\"$(shell date +%s)\"
 CFLAGS += -DBUILD_TIME_UNIX=$(shell date +%s)ULL

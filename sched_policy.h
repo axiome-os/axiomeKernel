@@ -323,21 +323,26 @@ static void rb_transplant(struct rb_root *r, struct rb_node *u,
 
 static void rb_erase(struct rb_root *r, struct rb_node *z)
 {
-    struct rb_node *x = 0;
-    struct rb_node *xparent = 0;
     struct rb_node *y = z;
+    struct rb_node *x;
+    struct rb_node *xparent;
     int y_red = y->red;
+
     if (!z->left)
     {
         x = z->right;
         xparent = z->parent;
         rb_transplant(r, z, z->right);
+        if (x)
+            x->parent = xparent;
     }
     else if (!z->right)
     {
         x = z->left;
         xparent = z->parent;
         rb_transplant(r, z, z->left);
+        if (x)
+            x->parent = xparent;
     }
     else
     {
@@ -349,11 +354,15 @@ static void rb_erase(struct rb_root *r, struct rb_node *z)
         if (y->parent == z)
         {
             xparent = y;
+            if (x)
+                x->parent = y;
         }
         else
         {
             xparent = y->parent;
             rb_transplant(r, y, y->right);
+            if (x)
+                x->parent = xparent;
             y->right = z->right;
             y->right->parent = y;
         }
@@ -361,88 +370,112 @@ static void rb_erase(struct rb_root *r, struct rb_node *z)
         y->left = z->left;
         y->left->parent = y;
         y->red = z->red;
-        rb_pull(y);
     }
-    (void)xparent;
-    struct rb_node *up = x ? x->parent : xparent;
-    if (!y_red && x)
+
+    if (!y_red)
     {
-        struct rb_node *w;
-        while (x != r->root && !x->red)
+        /* CLRS fixup; x may be NULL (the removed black node had no child),
+         * in which case xparent is the node the fixup starts from. */
+        while (x != r->root && (!x || !x->red))
         {
-            if (x == x->parent->left)
+            if (xparent && x == xparent->left)
             {
-                w = x->parent->right;
+                struct rb_node *w = xparent->right;
+                if (!w)
+                    break;
                 if (w->red)
                 {
                     w->red = 0;
-                    x->parent->red = 1;
-                    rb_rotate_left(r, x->parent);
-                    w = x->parent->right;
+                    xparent->red = 1;
+                    rb_rotate_left(r, xparent);
+                    w = xparent->right;
                 }
-                if (!w->left->red && !w->right->red)
+                if ((!w->left || !w->left->red) &&
+                    (!w->right || !w->right->red))
                 {
                     w->red = 1;
-                    x = x->parent;
+                    x = xparent;
+                    xparent = x->parent;
                 }
                 else
                 {
-                    if (!w->right->red)
+                    if (!w->right || !w->right->red)
                     {
                         if (w->left)
                             w->left->red = 0;
                         w->red = 1;
                         rb_rotate_right(r, w);
-                        w = x->parent->right;
+                        w = xparent->right;
                     }
-                    w->red = x->parent->red;
-                    x->parent->red = 0;
+                    w->red = xparent->red;
+                    xparent->red = 0;
                     if (w->right)
                         w->right->red = 0;
-                    rb_rotate_left(r, x->parent);
+                    rb_rotate_left(r, xparent);
+                    rb_pull_up(w);
                     x = r->root;
+                    xparent = 0;
                 }
             }
-            else
+            else if (xparent)
             {
-                w = x->parent->left;
+                struct rb_node *w = xparent->left;
+                if (!w)
+                    break;
                 if (w->red)
                 {
                     w->red = 0;
-                    x->parent->red = 1;
-                    rb_rotate_right(r, x->parent);
-                    w = x->parent->left;
+                    xparent->red = 1;
+                    rb_rotate_right(r, xparent);
+                    w = xparent->left;
                 }
-                if (!w->right->red && !w->left->red)
+                if ((!w->right || !w->right->red) &&
+                    (!w->left || !w->left->red))
                 {
                     w->red = 1;
-                    x = x->parent;
+                    x = xparent;
+                    xparent = x->parent;
                 }
                 else
                 {
-                    if (!w->left->red)
+                    if (!w->left || !w->left->red)
                     {
                         if (w->right)
                             w->right->red = 0;
                         w->red = 1;
                         rb_rotate_left(r, w);
-                        w = x->parent->left;
+                        w = xparent->left;
                     }
-                    w->red = x->parent->red;
-                    x->parent->red = 0;
+                    w->red = xparent->red;
+                    xparent->red = 0;
                     if (w->left)
                         w->left->red = 0;
-                    rb_rotate_right(r, x->parent);
+                    rb_rotate_right(r, xparent);
+                    rb_pull_up(w);
                     x = r->root;
+                    xparent = 0;
                 }
             }
+            else
+            {
+                break;
+            }
+            /* Keep the augmentation exact along the fixup path: pull the
+             * deepest still-linked node of this step before moving up. */
+            if (x)
+                rb_pull_up(x);
+            else if (xparent)
+                rb_pull_up(xparent);
         }
-        x->red = 0;
+        if (x)
+            x->red = 0;
     }
-    if (up)
-        rb_pull_up(up);
-    else if (r->root)
-        rb_pull_up(r->root);
+    /* Augmentation: rotations pulled the nodes they touched; refresh the
+     * path above the deepest node still in the tree. */
+    if (x)
+        rb_pull_up(x);
+    else if (xparent)
+        rb_pull_up(xparent);
     z->parent = 0;
     z->left = 0;
     z->right = 0;
@@ -463,17 +496,31 @@ static inline int rb_node_excluded(struct rb_node *n,
 
 /* Leftmost (smallest key) node with val <= limit that is not excluded,
  * or NULL. Subtrees whose minimum val exceeds the limit are pruned. */
+#define RB_PICK_MAX_DEPTH 128
+
 static struct rb_node *rb_pick_rec(struct rb_node *n, uint64_t limit,
-                                   struct rb_node **excl, int nexcl)
+                                   struct rb_node **excl, int nexcl,
+                                   int depth)
 {
     if (!n || n->min_val > limit)
         return 0;
-    struct rb_node *hit = rb_pick_rec(n->left, limit, excl, nexcl);
+    if (depth > RB_PICK_MAX_DEPTH)
+    {
+        /* A real RB tree is O(log n) deep: this is a cycle (double
+         * insert or cross-queue erase), which would otherwise hang the
+         * CPU in an unbounded recursive walk. Fail the pick instead. */
+#ifdef SCHED_POLICY_CYCLE_REPORT
+        extern void sched_policy_cycle_report(struct rb_node *n);
+        sched_policy_cycle_report(n);
+#endif
+        return 0;
+    }
+    struct rb_node *hit = rb_pick_rec(n->left, limit, excl, nexcl, depth + 1);
     if (hit)
         return hit;
     if (n->val <= limit && !rb_node_excluded(n, excl, nexcl))
         return n;
-    return rb_pick_rec(n->right, limit, excl, nexcl);
+    return rb_pick_rec(n->right, limit, excl, nexcl, depth + 1);
 }
 
 static inline struct rb_node *rb_pick(struct rb_root *r, uint64_t limit,
@@ -481,7 +528,7 @@ static inline struct rb_node *rb_pick(struct rb_root *r, uint64_t limit,
 {
     if (!r->root)
         return 0;
-    return rb_pick_rec(r->root, limit, excl, nexcl);
+    return rb_pick_rec(r->root, limit, excl, nexcl, 0);
 }
 
 /* ---------------------------------------------------------------- *

@@ -97,8 +97,8 @@ struct cpu {
     uint32_t phys_core_id;
     uint32_t package_id;
     /* Scheduler capacity (§10): 1024 = fastest core, 0 treated as 1024.
-       Topology discovery is homogeneous today (all 1024); the placement
-       policy honors smaller capacities when firmware reports them. */
+       Filled per CPU from CPUID hybrid topology (leaf 7 + 0x1A, Intel);
+       homogeneous machines report 1024 for every CPU. */
     uint32_t capacity;
     uint32_t core_type; /* 0 = performance/unknown, 1 = efficiency */
     int32_t numa_node;
@@ -157,6 +157,12 @@ bool cpu_want_x2apic(void);
 /* Per-CPU GDT/TSS construction (BSP tss_init and AP startup share this). */
 void cpu_gdt_init(struct cpu *cpu);
 void cpu_gdt_load(struct cpu *cpu);
+
+/* Scheduler capacity/core type of the CALLING CPU from CPUID hybrid
+ * topology (§10): must run on the CPU it describes (AP entry / BSP).
+ * Performance core = 1024; efficiency cores get a smaller starting
+ * value to tune per hardware. Homogeneous parts stay at 1024. */
+void cpu_probe_capacity(struct cpu *cpu);
 
 /* Preemption control (per-CPU count; the scheduler checks it before
    switching away from the current thread). */
