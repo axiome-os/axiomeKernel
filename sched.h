@@ -49,6 +49,7 @@ struct thread {
        dl is the deadline reservation when sched_cls is DEADLINE. */
     struct fair_ent fair;
     struct dl_ent dl;
+    struct dl_node dl_node; /* node in its CPU's deadline tree */
     uint8_t sched_cls;   /* enum sched_class */
     uint8_t qos;         /* enum qos: bucket when FAIR */
     uint8_t qos_max;     /* highest permitted QoS urgency (§7.3) */

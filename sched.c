@@ -70,7 +70,7 @@ int sched_bucket_vruntime(uint32_t cpu_id, int qos, uint64_t *out)
         return -1;
     struct cpu *cpu = &g_cpus[cpu_id];
     unsigned long flags = spin_lock_irq(&cpu->rq.lock);
-    *out = s_fair[cpu_id].bucket[qos].vruntime;
+    *out = s_fair[cpu_id].buckets[qos].ent.vruntime;
     spin_unlock_irq(&cpu->rq.lock, flags);
     return 0;
 }
@@ -306,6 +306,12 @@ static void idle_func(void *arg)
 
 static void rq_insert_locked(struct cpu *cpu, struct thread *t)
 {
+    if (t->sched_cls == SCHED_CLASS_FAIR)
+    {
+        struct fair_group_ent *g =
+            fair_group_ent_get(&s_fair[cpu->id], t->group_id, t->qos, 1);
+        g->n_threads++;
+    }
     if (!cpu->rq.head)
     {
         t->next = t;
@@ -321,6 +327,17 @@ static void rq_insert_locked(struct cpu *cpu, struct thread *t)
 
 static void rq_remove_locked(struct cpu *cpu, struct thread *t)
 {
+    if (t->sched_cls == SCHED_CLASS_FAIR)
+    {
+        struct fair_cpu_state *st = &s_fair[cpu->id];
+        struct fair_group_ent *g =
+            fair_group_ent_get(st, t->group_id, t->qos, 0);
+        if (g)
+        {
+            g->n_threads--;
+            fair_group_ent_release(st, g);
+        }
+    }
     if (t->next == t)
     {
         cpu->rq.head = 0;
@@ -377,6 +394,10 @@ int sched_runnable_on(uint32_t cpu_id)
    fair_eff_thread() for picking and charging, so owner runtime is
    charged to the donor exactly as §8 requires. */
 
+static void fair_invariant_check(struct cpu *cpu, const char *where);
+static void fair_invariant_check_ex(struct cpu *cpu, const char *where,
+                                    struct thread *excl);
+
 static uint32_t cpu_capacity_of(struct cpu *cpu)
 {
     return cpu->capacity ? cpu->capacity : 1024;
@@ -422,6 +443,13 @@ static void thread_sched_defaults(struct thread *t, int cls, int qos,
     t->prev_cpu_id = -1;
     t->donate_to = 0;
     t->donate_from = 0;
+    t->dl_node.in_tree = 0;
+    t->dl_node.abs_deadline = 0;
+    t->dl_node.aux = t;
+    t->dl_node.node.parent = 0;
+    t->dl_node.node.left = 0;
+    t->dl_node.node.right = 0;
+    t->dl_node.node.red = 0;
     t->run_burst_ns = 0;
     t->burst_avg_ns = 0;
     t->util_permille = 0;
@@ -461,11 +489,163 @@ static void util_decay(struct thread *t, uint64_t now)
         t->util_permille >>= steps;
 }
 
+/* Tree membership helpers: thread entities live in their group's
+ * thread tree, group entities in their bucket's group tree, bucket
+ * entities in the root tree, deadline nodes in the dl tree (§11.1).
+ * Insert/erase happen exactly on runnable-set transitions under the
+ * rq lock; place() sets vruntime/vdeadline before insertion. */
+static struct fair_group_ent *thread_group_ent(struct cpu *cpu,
+                                               struct thread *t, int create)
+{
+    return fair_group_ent_get(&s_fair[cpu->id], t->group_id, t->qos, create);
+}
+
+static void fair_tree_insert_thread_locked(struct cpu *cpu, struct thread *t)
+{
+    struct fair_cpu_state *st = &s_fair[cpu->id];
+    if (t->sched_cls == SCHED_CLASS_DEADLINE)
+    {
+        t->dl_node.abs_deadline = t->dl.abs_deadline;
+        t->dl_node.aux = t;
+        dl_node_insert(&st->dl_tree, &t->dl_node);
+        return;
+    }
+    if (t->sched_cls != SCHED_CLASS_FAIR)
+        return;
+    struct fair_group_ent *gent = thread_group_ent(cpu, t, 1);
+    struct fair_bucket *bucket = &st->buckets[t->qos];
+    if (gent->n_runnable == 0)
+        gent->ent.weight = group_weight_of(t);
+    if (bucket->n_runnable == 0)
+        bucket->ent.weight = sched_qos_weight(t->qos);
+    fair_insert_thread_ent(st, &t->fair, gent, bucket);
+}
+
+static void fair_tree_remove_thread_locked(struct cpu *cpu, struct thread *t)
+{
+    struct fair_cpu_state *st = &s_fair[cpu->id];
+    if (t->sched_cls == SCHED_CLASS_DEADLINE)
+    {
+        dl_node_erase(&st->dl_tree, &t->dl_node);
+        return;
+    }
+    if (t->sched_cls != SCHED_CLASS_FAIR || !t->fair.in_tree)
+        return;
+    struct fair_group_ent *gent = thread_group_ent(cpu, t, 0);
+    struct fair_bucket *bucket = &st->buckets[t->qos];
+    fair_remove_thread_ent(st, &t->fair, gent, bucket);
+}
+
+/* Group entity refcount transfer on class/QoS change (rq lock held,
+ * new class/QoS already stored in t). */
+static void fair_group_ref_move_locked(struct cpu *cpu, struct thread *t,
+                                       int old_cls, int old_qos)
+{
+    struct fair_cpu_state *st = &s_fair[cpu->id];
+    if (old_cls == SCHED_CLASS_FAIR)
+    {
+        struct fair_group_ent *g =
+            fair_group_ent_get(st, t->group_id, old_qos, 0);
+        if (g)
+        {
+            g->n_threads--;
+            fair_group_ent_release(st, g);
+        }
+    }
+    if (t->sched_cls == SCHED_CLASS_FAIR)
+    {
+        struct fair_group_ent *g =
+            fair_group_ent_get(st, t->group_id, t->qos, 1);
+        g->n_threads++;
+    }
+}
+
+static void rb_rebuild(struct rb_node *n)
+{
+    if (!n)
+        return;
+    rb_rebuild(n->left);
+    rb_rebuild(n->right);
+    rb_pull(n);
+}
+
+/* Queue-relative virtual times (§11.1 wrap note): when a CPU's
+ * virtual time crosses the rebase threshold, subtract the queue
+ * minimum from every fair entity on the CPU (common shift preserves
+ * tree order and lags, which are differences) and rebuild the
+ * subtree augmentation. Deadline absolute times are wall-clock and
+ * are not shifted. rq lock held. */
+static void fair_rebase_cpu_locked(struct cpu *cpu)
+{
+    struct fair_cpu_state *st = &s_fair[cpu->id];
+    uint64_t base = ~0ULL;
+    if (st->root.root && st->root.root->min_val < base)
+        base = st->root.root->min_val;
+    struct thread *head = cpu->rq.head;
+    if (head)
+    {
+        struct thread *t = head;
+        do {
+            if (t->sched_cls == SCHED_CLASS_FAIR &&
+                t->fair.vruntime < base)
+                base = t->fair.vruntime;
+            t = t->next;
+        } while (t != head);
+    }
+    for (int i = 0; i < FAIR_MAX_GROUPS; i++)
+    {
+        if (st->groups[i].used && st->groups[i].ent.vruntime < base)
+            base = st->groups[i].ent.vruntime;
+    }
+    if (base == ~0ULL || base == 0)
+        return;
+    if (head)
+    {
+        struct thread *t = head;
+        do {
+            if (t->sched_cls == SCHED_CLASS_FAIR)
+            {
+                t->fair.vruntime -= base;
+                t->fair.vdeadline = t->fair.vdeadline >= base
+                                        ? t->fair.vdeadline - base
+                                        : t->fair.vruntime;
+                fair_ent_sync(&t->fair);
+            }
+            t = t->next;
+        } while (t != head);
+    }
+    for (int i = 0; i < FAIR_MAX_GROUPS; i++)
+    {
+        struct fair_group_ent *g = &st->groups[i];
+        if (!g->used)
+            continue;
+        g->ent.vruntime -= base;
+        g->ent.vdeadline = g->ent.vdeadline >= base
+                               ? g->ent.vdeadline - base
+                               : g->ent.vruntime;
+        fair_ent_sync(&g->ent);
+        rb_rebuild(g->threads.root);
+    }
+    for (int q = 0; q < QOS_NR; q++)
+    {
+        struct fair_bucket *b = &st->buckets[q];
+        b->ent.vruntime -= base;
+        b->ent.vdeadline = b->ent.vdeadline >= base
+                               ? b->ent.vdeadline - base
+                               : b->ent.vruntime;
+        fair_ent_sync(&b->ent);
+        rb_rebuild(b->groups.root);
+    }
+    rb_rebuild(st->root.root);
+}
+
 /* Save lag/credit as a thread leaves its CPU's runnable set (§6.4):
  * thread lag vs its group siblings, group lag vs its QoS bucket (when
  * the last runnable group member leaves), bucket lag vs the fair root
- * (when the last runnable bucket member leaves). Also folds the burst
- * just ended into the decaying run-before-sleep average (§7.1). */
+ * (when the last runnable bucket member leaves), all from tree sums
+ * in O(log n). Also folds the burst just ended into the decaying
+ * run-before-sleep average (§7.1) and removes the thread from the
+ * trees. */
 static void fair_detach_locked(struct cpu *cpu, struct thread *t)
 {
     if (!t)
@@ -478,108 +658,55 @@ static void fair_detach_locked(struct cpu *cpu, struct thread *t)
             t->burst_avg_ns = t->burst_avg_ns * 3 / 4 + t->run_burst_ns / 4;
         t->run_burst_ns = 0;
     }
-    if (t->sched_cls != SCHED_CLASS_FAIR || !cpu->rq.head)
+    if (t->sched_cls == SCHED_CLASS_DEADLINE)
+    {
+        struct fair_cpu_state *st = &s_fair[cpu->id];
+        dl_node_erase(&st->dl_tree, &t->dl_node);
+        return;
+    }
+    if (t->sched_cls != SCHED_CLASS_FAIR || !t->fair.in_tree)
         return;
     if (t->qos >= QOS_NR)
         t->qos = QOS_DEFAULT;
     struct fair_cpu_state *st = &s_fair[cpu->id];
-
-    uint64_t sib_sum = 0;
-    int sib_cnt = 0;
-    struct thread *head = cpu->rq.head;
-    struct thread *x = head;
-    do {
-        if (x != t && x->sched_cls == SCHED_CLASS_FAIR &&
-            x->group_id == t->group_id && x->qos == t->qos &&
-            thread_runnable_state(x->state))
-        {
-            sib_sum += x->fair.vruntime;
-            sib_cnt++;
-        }
-        x = x->next;
-    } while (x != head);
-    t->fair.vlag = sib_cnt ? fair_lag_diff(sib_sum / (uint64_t)sib_cnt,
-                                           t->fair.vruntime)
-                           : 0;
-    if (sib_cnt > 0)
-        return; /* group stays active through its siblings */
-
-    int slot = fair_group_ent_get(st, t->group_id, t->qos, 0);
-    if (slot < 0)
+    struct fair_group_ent *gent = thread_group_ent(cpu, t, 0);
+    struct fair_bucket *bucket = &st->buckets[t->qos];
+    if (!gent)
         return;
-    struct fair_ent *gent = &st->groups[slot].ent;
 
-    /* Other active groups in this bucket, for the group lag save. */
-    int seen[FAIR_MAX_CANDS];
-    int nseen = 0;
-    x = head;
-    do {
-        if (x != t && x->sched_cls == SCHED_CLASS_FAIR &&
-            x->qos == t->qos && x->group_id != t->group_id &&
-            thread_runnable_state(x->state) && nseen < FAIR_MAX_CANDS)
-        {
-            int s2 = fair_group_ent_get(st, x->group_id, x->qos, 0);
-            int dup = 0;
-            for (int i = 0; i < nseen; i++)
-            {
-                if (seen[i] == s2)
-                    dup = 1;
-            }
-            if (s2 >= 0 && !dup)
-                seen[nseen++] = s2;
-        }
-        x = x->next;
-    } while (x != head);
+    if (fair_weight_before(&gent->threads, &t->fair.node) > 0)
+        t->fair.vlag = fair_lag_diff(
+            fair_avg_excl(&gent->threads, &t->fair.node), t->fair.vruntime);
+    else
+        t->fair.vlag = 0;
 
-    if (nseen > 0)
+    if (gent->n_runnable == 1)
     {
-        uint64_t vals[FAIR_MAX_CANDS];
-        uint32_t wgts[FAIR_MAX_CANDS];
-        for (int i = 0; i < nseen; i++)
+        if (fair_weight_before(&bucket->groups, &gent->ent.node) > 0)
+            gent->ent.vlag = fair_lag_diff(
+                fair_avg_excl(&bucket->groups, &gent->ent.node),
+                gent->ent.vruntime);
+        else
+            gent->ent.vlag = 0;
+        if (bucket->n_runnable == 1)
         {
-            vals[i] = st->groups[seen[i]].ent.vruntime;
-            wgts[i] = st->groups[seen[i]].ent.weight;
-        }
-        gent->vlag = fair_lag_diff(fair_weighted_avg(vals, wgts, nseen),
-                                   gent->vruntime);
-        return; /* bucket stays active through the other groups */
-    }
-    gent->vlag = 0;
-
-    /* Bucket goes inactive: save its lag vs the other active buckets. */
-    struct fair_ent *bucket = &st->bucket[t->qos];
-    uint64_t vals[QOS_NR];
-    uint32_t wgts[QOS_NR];
-    int nb = 0;
-    for (int q = 0; q < QOS_NR; q++)
-    {
-        if (q == t->qos)
-            continue;
-        int present = 0;
-        x = head;
-        do {
-            if (x->sched_cls == SCHED_CLASS_FAIR && x->qos == q &&
-                thread_runnable_state(x->state))
-                present = 1;
-            x = x->next;
-        } while (x != head && !present);
-        if (present)
-        {
-            vals[nb] = st->bucket[q].vruntime;
-            wgts[nb] = sched_qos_weight(q);
-            nb++;
+            if (fair_weight_before(&st->root, &bucket->ent.node) > 0)
+                bucket->ent.vlag = fair_lag_diff(
+                    fair_avg_excl(&st->root, &bucket->ent.node),
+                    bucket->ent.vruntime);
+            else
+                bucket->ent.vlag = 0;
         }
     }
-    bucket->vlag = nb ? fair_lag_diff(fair_weighted_avg(vals, wgts, nb),
-                                      bucket->vruntime)
-                      : 0;
+    fair_tree_remove_thread_locked(cpu, t);
 }
 
 /* Place a thread entering a CPU's runnable set (§6.4, §9.4): each
- * level re-enters relative to its current average with stored lag
- * scaled by (W + w) / W and credit clamped to one slice; migration
- * carries the lag saved by fair_detach_locked() on the source queue.
- * Deadline threads apply the CBS wakeup rules (§5.2) instead. */
+ * level re-enters relative to its current tree average with stored
+ * lag scaled by (W + w) / W and credit clamped to one slice;
+ * migration carries the lag saved by fair_detach_locked() on the
+ * source queue. Deadline threads apply the CBS wakeup rules (§5.2)
+ * and join the deadline tree. */
 static void fair_place_locked(struct cpu *cpu, struct thread *t)
 {
     uint64_t now = clock_mono_ns();
@@ -587,9 +714,16 @@ static void fair_place_locked(struct cpu *cpu, struct thread *t)
                                                     t->qos_tagged);
     t->fair.weight = 1;
     t->last_charge_ns = now;
+    t->fair.aux = t;
     if (t->sched_cls == SCHED_CLASS_DEADLINE)
     {
         sched_dl_on_wakeup(&t->dl, now);
+        t->dl_node.abs_deadline = t->dl.abs_deadline;
+        t->dl_node.aux = t;
+        {
+            struct fair_cpu_state *st = &s_fair[cpu->id];
+            dl_node_insert(&st->dl_tree, &t->dl_node);
+        }
         return;
     }
     if (t->sched_cls != SCHED_CLASS_FAIR)
@@ -600,133 +734,69 @@ static void fair_place_locked(struct cpu *cpu, struct thread *t)
     if (t->qos >= QOS_NR)
         t->qos = QOS_DEFAULT;
     struct fair_cpu_state *st = &s_fair[cpu->id];
-    struct thread *head = cpu->rq.head;
+    if (t->fair.in_tree)
+        fair_tree_remove_thread_locked(cpu, t);
+    struct fair_bucket *bucket = &st->buckets[t->qos];
+    bucket->ent.weight = sched_qos_weight(t->qos);
 
-    /* Bucket level: re-enter only when no other runnable member. */
-    struct fair_ent *bucket = &st->bucket[t->qos];
-    bucket->weight = sched_qos_weight(t->qos);
-    int bucket_active = 0;
-    uint64_t sib_sum = 0;
-    int sib_cnt = 0;
-    if (head)
-    {
-        struct thread *x = head;
-        do {
-            if (x != t && x->sched_cls == SCHED_CLASS_FAIR &&
-                x->qos == t->qos && thread_runnable_state(x->state))
-            {
-                bucket_active = 1;
-                if (x->group_id == t->group_id)
-                {
-                    sib_sum += x->fair.vruntime;
-                    sib_cnt++;
-                }
-            }
-            x = x->next;
-        } while (x != head);
-    }
-    if (!bucket_active)
-    {
-        uint64_t vals[QOS_NR];
-        uint32_t wgts[QOS_NR];
-        uint64_t wsum = 0;
-        int nb = 0;
-        for (int q = 0; q < QOS_NR; q++)
-        {
-            if (q == t->qos || !head)
-                continue;
-            int present = 0;
-            struct thread *x = head;
-            do {
-                if (x != t && x->sched_cls == SCHED_CLASS_FAIR &&
-                    x->qos == q && thread_runnable_state(x->state))
-                    present = 1;
-                x = x->next;
-            } while (x != head && !present);
-            if (present)
-            {
-                vals[nb] = st->bucket[q].vruntime;
-                wgts[nb] = sched_qos_weight(q);
-                wsum += wgts[nb];
-                nb++;
-            }
-        }
-        if (nb > 0)
-            bucket->vruntime = fair_lag_place(
-                fair_weighted_avg(vals, wgts, nb), bucket->vlag, wsum,
-                bucket->weight, t->fair.slice_ns, bucket->weight);
-        bucket->slice_ns = t->fair.slice_ns;
-        fair_ent_request_begin(bucket);
-    }
-    else if (t->fair.slice_ns &&
-             (bucket->slice_ns == 0 || t->fair.slice_ns < bucket->slice_ns))
-        bucket->slice_ns = t->fair.slice_ns;
+    int existed = fair_group_ent_get(st, t->group_id, t->qos, 0) != 0;
+    struct fair_group_ent *gent = thread_group_ent(cpu, t, 1);
+    gent->ent.weight = group_weight_of(t);
+    uint64_t gent_old_vr = gent->ent.vruntime;
+    int gent_was_active = gent->ent.in_tree;
+    int bucket_was_active = bucket->ent.in_tree;
 
-    /* Group level: re-enter only when no runnable sibling. */
-    int existed = fair_group_ent_get(st, t->group_id, t->qos, 0) >= 0;
-    int slot = fair_group_ent_get(st, t->group_id, t->qos, 1);
-    struct fair_ent *gent = &st->groups[slot].ent;
-    gent->weight = group_weight_of(t);
-    if (sib_cnt == 0)
+    if (!bucket_was_active)
     {
-        int seen[FAIR_MAX_CANDS];
-        int nseen = 0;
-        if (head)
+        if (st->root.root)
+            bucket->ent.vruntime = fair_lag_place(
+                rb_avg(&st->root), bucket->ent.vlag, st->root.root->wsum,
+                bucket->ent.weight, t->fair.slice_ns, bucket->ent.weight);
+        bucket->ent.slice_ns = t->fair.slice_ns;
+        fair_ent_request_begin(&bucket->ent);
+    }
+    if (!gent_was_active)
+    {
+        if (bucket->groups.root)
         {
-            struct thread *x = head;
-            do {
-                if (x != t && x->sched_cls == SCHED_CLASS_FAIR &&
-                    x->qos == t->qos && x->group_id != t->group_id &&
-                    thread_runnable_state(x->state) && nseen < FAIR_MAX_CANDS)
-                {
-                    int s2 = fair_group_ent_get(st, x->group_id, x->qos, 0);
-                    int dup = 0;
-                    for (int i = 0; i < nseen; i++)
-                    {
-                        if (seen[i] == s2)
-                            dup = 1;
-                    }
-                    if (s2 >= 0 && !dup)
-                        seen[nseen++] = s2;
-                }
-                x = x->next;
-            } while (x != head);
-        }
-        if (nseen > 0)
-        {
-            uint64_t vals[FAIR_MAX_CANDS];
-            uint32_t wgts[FAIR_MAX_CANDS];
-            uint64_t wsum = 0;
-            for (int i = 0; i < nseen; i++)
-            {
-                vals[i] = st->groups[seen[i]].ent.vruntime;
-                wgts[i] = st->groups[seen[i]].ent.weight;
-                wsum += wgts[i];
-            }
-            gent->vruntime = fair_lag_place(
-                fair_weighted_avg(vals, wgts, nseen), gent->vlag, wsum,
-                gent->weight, t->fair.slice_ns, gent->weight);
+            gent->ent.vruntime = fair_lag_place(
+                rb_avg(&bucket->groups), gent->ent.vlag,
+                bucket->groups.root->wsum, gent->ent.weight,
+                t->fair.slice_ns, gent->ent.weight);
         }
         else if (!existed)
         {
             /* Sole group in its bucket: align rates with the bucket. */
-            gent->vruntime = bucket->vruntime * bucket->weight / gent->weight;
+            gent->ent.vruntime =
+                bucket->ent.vruntime * bucket->ent.weight / gent->ent.weight;
         }
-        gent->slice_ns = t->fair.slice_ns;
-        fair_ent_request_begin(gent);
+        gent->ent.slice_ns = t->fair.slice_ns;
+        fair_ent_request_begin(&gent->ent);
     }
-    else if (t->fair.slice_ns &&
-             (gent->slice_ns == 0 || t->fair.slice_ns < gent->slice_ns))
-        gent->slice_ns = t->fair.slice_ns;
 
     /* Thread level within the group. */
-    if (sib_cnt > 0)
-        t->fair.vruntime = fair_lag_place(sib_sum / (uint64_t)sib_cnt,
-                                          t->fair.vlag, (uint64_t)sib_cnt, 1,
-                                          t->fair.slice_ns, 1);
+    if (gent->threads.root && gent->threads.root->wsum > 0)
+    {
+        t->fair.vruntime = fair_lag_place(
+            rb_avg(&gent->threads), t->fair.vlag,
+            gent->threads.root->wsum, 1, t->fair.slice_ns, 1);
+    }
+    else if (existed)
+    {
+        /* Sole thread re-entering with its group: keep its stored
+         * (epoch-current) vruntime, shifted by the group's own
+         * re-placement so levels track each other. */
+        int64_t delta = fair_lag_diff(gent->ent.vruntime, gent_old_vr);
+        int64_t shifted = (int64_t)t->fair.vruntime +
+                          delta * (int64_t)gent->ent.weight;
+        t->fair.vruntime = shifted < 0 ? 0 : (uint64_t)shifted;
+    }
     else
-        t->fair.vruntime = gent->vruntime * gent->weight;
+    {
+        t->fair.vruntime = gent->ent.vruntime * gent->ent.weight;
+    }
     fair_ent_request_begin(&t->fair);
+    fair_tree_insert_thread_locked(cpu, t);
 }
 
 /* Charge a running thread for the interval since its last stamp,
@@ -774,76 +844,122 @@ static void fair_charge_locked(struct cpu *cpu, struct thread *t,
     eff->fair.slice_ns = (uint32_t)sched_eff_slice_ns(
         eff->qos, eff->burst_avg_ns, eff->qos_tagged);
     eff->fair.weight = 1;
-    fair_ent_charge(&eff->fair, delta);
+    struct fair_group_ent *gent =
+        fair_group_ent_get(st, eff->group_id, eff->qos, 1);
+    if (eff->fair.in_tree && gent)
+        fair_ent_charge_tree(&gent->threads, &eff->fair, delta);
+    else
+    {
+        fair_ent_charge(&eff->fair, delta);
+        fair_ent_sync(&eff->fair);
+    }
 
-    int slot = fair_group_ent_get(st, eff->group_id, eff->qos, 1);
-    struct fair_ent *gent = &st->groups[slot].ent;
-    gent->weight = group_weight_of(eff);
-    if (gent->slice_ns == 0)
-        gent->slice_ns = eff->fair.slice_ns;
-    fair_ent_charge(gent, delta);
-
-    struct fair_ent *bucket = &st->bucket[eff->qos];
-    bucket->weight = sched_qos_weight(eff->qos);
-    if (bucket->slice_ns == 0)
-        bucket->slice_ns = eff->fair.slice_ns;
-    fair_ent_charge(bucket, delta);
-}
-
-/* Build the per-CPU candidate array for fair_pick() in rotation order
- * starting after start_after (the idle thread is unlisted: start at
- * the head in that case). Deadline periods are refreshed so a
- * replenished budget becomes pickable this round. */
-static int fair_build_cands_locked(struct cpu *cpu,
-                                   struct thread *start_after)
-{
-    struct fair_cpu_state *st = &s_fair[cpu->id];
-    struct thread *head = cpu->rq.head;
-    if (!head)
-        return 0;
-    struct thread *t = head;
-    if (start_after && start_after != cpu->idle &&
-        start_after->cpu_id == (int)cpu->id)
-        t = start_after->next;
-    struct thread *begin = t;
-    uint64_t now = clock_mono_ns();
-    int n = 0;
-    do {
-        if ((t->state == THREAD_READY || t->state == THREAD_SWITCHING) &&
-            ((t->affinity >> cpu->id) & 1ULL) && n < FAIR_MAX_CANDS)
+    if (gent)
+    {
+        gent->ent.weight = group_weight_of(eff);
+        if (gent->threads.root)
+            gent->ent.slice_ns = gent->threads.root->min_slice;
+        if (gent->ent.in_tree)
+            fair_ent_charge_tree(&st->buckets[eff->qos].groups, &gent->ent,
+                                 delta);
+        else
         {
-            struct thread *eff = fair_eff_thread(t);
-            if (eff->sched_cls == SCHED_CLASS_DEADLINE)
-                sched_dl_refresh_period(&eff->dl, now);
-            eff->fair.slice_ns = (uint32_t)sched_eff_slice_ns(
-                eff->qos, eff->burst_avg_ns, eff->qos_tagged);
-            eff->fair.weight = 1;
-            struct sched_cand *c = &st->cands[n++];
-            c->id = t->pid;
-            c->cls = eff->sched_cls;
-            c->qos = eff->qos;
-            c->group_id = eff->group_id;
-            c->group_weight = group_weight_of(eff);
-            c->ent = &eff->fair;
-            c->abs_deadline = eff->dl.abs_deadline;
-            c->budget = eff->dl.budget;
-            c->aux = t;
+            fair_ent_charge(&gent->ent, delta);
+            fair_ent_sync(&gent->ent);
         }
-        t = t->next;
-    } while (t != begin);
-    return n;
+    }
+
+    struct fair_bucket *bucket = &st->buckets[eff->qos];
+    bucket->ent.weight = sched_qos_weight(eff->qos);
+    if (bucket->groups.root)
+        bucket->ent.slice_ns = bucket->groups.root->min_slice;
+    if (bucket->ent.in_tree)
+        fair_ent_charge_tree(&st->root, &bucket->ent, delta);
+    else
+    {
+        fair_ent_charge(&bucket->ent, delta);
+        fair_ent_sync(&bucket->ent);
+    }
 }
 
-/* Pick (§4 order): deadline EDF, then hierarchical fair EEVDF, then
- * the Idle class; 0 leaves the per-CPU idle thread as fallback. */
+/* Pick (§4 order, §11.2): deadline tree by absolute deadline
+ * (budget-gated), then hierarchical fair EEVDF over the trees, then
+ * the Idle class list; 0 leaves the per-CPU idle thread as fallback.
+ * start_after only rotates the Idle-class scan and deadline ties. */
 static struct thread *rq_pick_locked(struct cpu *cpu,
                                      struct thread *start_after)
 {
     struct fair_cpu_state *st = &s_fair[cpu->id];
-    int n = fair_build_cands_locked(cpu, start_after);
-    int idx = fair_pick(st, st->cands, n);
-    if (idx >= 0)
-        return (struct thread *)st->cands[idx].aux;
+    uint64_t now = clock_mono_ns();
+
+    /* Deadline class: earliest absolute deadline among unthrottled,
+     * affine candidates (§5.2, §11.1 dl_queue). Phase-2 donation
+     * extends this loop with the resolve/set-aside walk. */
+    struct rb_node *dexcl[FAIR_MAX_EXCL];
+    int nd = 0;
+    for (;;)
+    {
+        struct rb_node *dn = rb_pick(&st->dl_tree, ~0ULL, dexcl, nd);
+        if (!dn)
+            break;
+        struct dl_node *dln = (struct dl_node *)((char *)dn -
+                                                 offsetof(struct dl_node, node));
+        struct thread *t = (struct thread *)dln->aux;
+        uint64_t old_abs = t->dl.abs_deadline;
+        sched_dl_refresh_period(&t->dl, now);
+        if (t->dl.abs_deadline != old_abs)
+        {
+            t->dl_node.abs_deadline = t->dl.abs_deadline;
+            dl_node_reposition(&st->dl_tree, &t->dl_node);
+            if (nd < FAIR_MAX_EXCL)
+            {
+                dexcl[nd++] = dn;
+                continue;
+            }
+            break;
+        }
+        if (t->dl.budget == 0 || !((t->affinity >> cpu->id) & 1ULL))
+        {
+            if (nd >= FAIR_MAX_EXCL)
+                break;
+            dexcl[nd++] = dn;
+            continue;
+        }
+        return t;
+    }
+
+    /* Fair class: hierarchical tree pick (§6.3). */
+    struct fair_ent *tent = fair_pick_hierarchy(st, 0, 0);
+    if (tent)
+    {
+        struct thread *t = (struct thread *)tent->aux;
+        struct thread *eff = fair_eff_thread(t);
+        if (eff->sched_cls == SCHED_CLASS_FAIR)
+            return t;
+        /* Donated owner whose donor is deadline-class: fall through
+         * to the scan candidates below via the deadline tree in
+         * Phase 2; for now treat as fair pick. */
+        return t;
+    }
+
+    /* Idle class: first runnable idle-class thread in rotation. */
+    struct thread *head = cpu->rq.head;
+    if (head)
+    {
+        struct thread *t = head;
+        if (start_after && start_after != cpu->idle &&
+            start_after->cpu_id == (int)cpu->id)
+            t = start_after->next;
+        struct thread *begin = t;
+        do {
+            if ((t->state == THREAD_READY ||
+                 t->state == THREAD_SWITCHING) &&
+                t->sched_cls == SCHED_CLASS_IDLE &&
+                ((t->affinity >> cpu->id) & 1ULL))
+                return t;
+            t = t->next;
+        } while (t != begin);
+    }
     return 0;
 }
 
@@ -863,12 +979,7 @@ static int fair_wakeup_preempts_locked(struct cpu *cpu, struct thread *waker)
         now - cur->switch_in_ns < SCHED_MIN_RUN_NS)
         return 0;
     fair_charge_locked(cpu, cur, now);
-    struct fair_cpu_state *st = &s_fair[cpu->id];
-    int n = fair_build_cands_locked(cpu, cur);
-    if (!n)
-        return 0;
-    int idx = fair_pick(st, st->cands, n);
-    return idx >= 0 && st->cands[idx].aux == (void *)waker;
+    return rq_pick_locked(cpu, cur) == waker;
 }
 
 static int thread_is_any_idle(struct thread *t)
@@ -1618,12 +1729,15 @@ int sched_set_current_image(struct mmu_root *mmu, void *rip, void *user_rsp,
         struct cpu *cpu = &g_cpus[t->cpu_id];
         unsigned long fl = spin_lock_irq(&cpu->rq.lock);
         int runnable = thread_runnable_state(t->state);
+        int old_cls = t->sched_cls;
+        int old_qos = t->qos;
         if (runnable)
             fair_detach_locked(cpu, t);
         t->sched_cls = SCHED_CLASS_FAIR;
         t->qos = QOS_DEFAULT;
         t->qos_tagged = 0;
         t->qos_max = t->role == ROLE_SYSTEM ? QOS_UTILITY : QOS_DEFAULT;
+        fair_group_ref_move_locked(cpu, t, old_cls, old_qos);
         t->dl.runtime = 0;
         t->dl.deadline = 0;
         t->dl.period = 0;
@@ -1913,6 +2027,17 @@ static void sched_yield_impl(int from_irq)
 
     hal_cpu_irq_disable();
     spin_lock(&cpu->rq.lock);
+    /* A thread that is mid-block (sched_prepare_block marked it BLOCKED
+       but it still runs here until sched_suspend_preblocked) owns its own
+       switch-out: a yield (timer/IPI) must not resurrect it to READY and
+       then SWITCHING, which would orphan it from the run queues. */
+    if (old->state == THREAD_BLOCKED)
+    {
+        spin_unlock(&cpu->rq.lock);
+        if (!from_irq)
+            hal_cpu_irq_enable();
+        return;
+    }
     fair_charge_locked(cpu, old, clock_mono_ns());
     old->state = THREAD_READY;
     struct thread *next = rq_pick_locked(cpu, old);
@@ -2004,6 +2129,7 @@ void sched_exit(int status)
     hal_cpu_irq_disable();
     spin_lock(&s_sched_lock);
     spin_lock(&cpu->rq.lock);
+    fair_detach_locked(cpu, self); /* leave the fair/deadline trees */
     rq_remove_locked(cpu, self);
     self->state = THREAD_ZOMBIE;
     self->next = s_zombie_head;
@@ -2130,7 +2256,16 @@ void sched_tick(void)
         struct thread *t = head;
         do {
             if (t->sched_cls == SCHED_CLASS_DEADLINE)
+            {
+                uint64_t old_abs = t->dl.abs_deadline;
                 sched_dl_refresh_period(&t->dl, now);
+                if (t->dl.abs_deadline != old_abs && t->dl_node.in_tree)
+                {
+                    t->dl_node.abs_deadline = t->dl.abs_deadline;
+                    dl_node_reposition(&s_fair[cpu->id].dl_tree,
+                                       &t->dl_node);
+                }
+            }
             if (t->state == THREAD_BLOCKED &&
                 t->sleep_deadline_ns != 0 &&
                 now >= t->sleep_deadline_ns)
@@ -2144,6 +2279,8 @@ void sched_tick(void)
             t = t->next;
         } while (t != head);
     }
+    if (cur && cur->fair.vruntime > FAIR_REBASE_THRESHOLD)
+        fair_rebase_cpu_locked(cpu);
     spin_unlock(&cpu->rq.lock);
 
     /* §9.3 cadence: 4 ms within the cache domain, 32 ms across
@@ -2390,6 +2527,9 @@ void sched_cancel_block(struct thread *t)
     {
         blocked_clear(t);
         t->state = THREAD_READY;
+        /* prepare_block detached it from the trees; cancel means it
+         * never sleeps, so re-place it or it would never be picked. */
+        fair_place_locked(cpu, t);
     }
     spin_unlock_irq(&cpu->rq.lock, flags);
 }
@@ -2505,6 +2645,10 @@ void sched_wake(struct thread *t)
     {
         blocked_clear(t);
         t->state = THREAD_READY;
+        /* Re-enter the fair trees: prepare_block detached it, and the
+         * suspend that follows observes READY and returns without
+         * switching, so it keeps running here. */
+        fair_place_locked(cpu, t);
         spin_unlock_irq(&cpu->rq.lock, flags);
         sched_donation_on_wake(t);
         sched_notify_cpu(cpu);
@@ -2600,6 +2744,8 @@ static int fair_apply_class_qos(struct thread *t, int cls, int qos,
         return 0;
     }
     struct cpu *cpu = &g_cpus[t->cpu_id];
+    int old_cls = t->sched_cls;
+    int old_qos = t->qos;
     unsigned long flags = spin_lock_irq(&cpu->rq.lock);
     int runnable = thread_runnable_state(t->state);
     if (runnable)
@@ -2608,6 +2754,7 @@ static int fair_apply_class_qos(struct thread *t, int cls, int qos,
     t->qos = (uint8_t)qos;
     if (tagged)
         t->qos_tagged = 1;
+    fair_group_ref_move_locked(cpu, t, old_cls, old_qos);
     if (runnable)
         fair_place_locked(cpu, t);
     spin_unlock_irq(&cpu->rq.lock, flags);
@@ -2754,13 +2901,37 @@ int sched_set_deadline(struct thread *t, uint64_t runtime_ns,
         spin_unlock_irq(&s_sched_lock, flags);
         return -ENOSPC;
     }
-    t->sched_cls = SCHED_CLASS_DEADLINE;
-    t->dl.runtime = runtime_ns;
-    t->dl.deadline = deadline_ns;
-    t->dl.period = period_ns;
-    t->dl.budget = runtime_ns;
-    t->dl.period_start = now;
-    t->dl.abs_deadline = now + deadline_ns;
+    {
+        int old_cls = t->sched_cls;
+        int old_qos = t->qos;
+        struct cpu *tcpu = (t->cpu_id >= 0 &&
+                            (uint32_t)t->cpu_id < cpu_count())
+                               ? &g_cpus[t->cpu_id]
+                               : 0;
+        unsigned long rflags = 0;
+        int runnable = 0;
+        if (tcpu)
+        {
+            rflags = spin_lock_irq(&tcpu->rq.lock);
+            runnable = thread_runnable_state(t->state);
+            if (runnable)
+                fair_detach_locked(tcpu, t);
+        }
+        t->sched_cls = SCHED_CLASS_DEADLINE;
+        t->dl.runtime = runtime_ns;
+        t->dl.deadline = deadline_ns;
+        t->dl.period = period_ns;
+        t->dl.budget = runtime_ns;
+        t->dl.period_start = now;
+        t->dl.abs_deadline = now + deadline_ns;
+        if (tcpu)
+        {
+            fair_group_ref_move_locked(tcpu, t, old_cls, old_qos);
+            if (runnable)
+                fair_place_locked(tcpu, t);
+            spin_unlock_irq(&tcpu->rq.lock, rflags);
+        }
+    }
     thread_priority_sync(t);
     spin_unlock_irq(&s_sched_lock, flags);
 
@@ -3111,6 +3282,7 @@ static struct thread *make_idle_thread(struct cpu *cpu)
 void sched_init(void)
 {
     struct cpu *cpu0 = cpu_current();
+    fair_state_init(&s_fair[cpu0->id]);
 
     struct thread *current = &main_thread;
     current->rsp = 0;
@@ -3140,7 +3312,13 @@ void sched_init(void)
     cpu0->current = current;
     cpu0->kstack_top = current->kstack_top;
     current->last_tick = cpu0->ticks;
+    /* Atomic against the already-running timer tick: an unlocked insert
+       or place can be interleaved with a tick charge that erases and
+       reinserts the same entities, double-linking the trees. */
+    unsigned long rq_flags = spin_lock_irq(&cpu0->rq.lock);
     rq_insert_locked(cpu0, current);
+    fair_place_locked(cpu0, current);
+    spin_unlock_irq(&cpu0->rq.lock, rq_flags);
 
     cpu0->idle = make_idle_thread(cpu0);
 
@@ -3149,6 +3327,7 @@ void sched_init(void)
 
 void sched_ap_start(struct cpu *cpu)
 {
+    fair_state_init(&s_fair[cpu->id]);
     struct thread *idle = make_idle_thread(cpu);
     if (!idle)
     {

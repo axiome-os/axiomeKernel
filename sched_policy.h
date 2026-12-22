@@ -5,19 +5,24 @@
  * Hybrid CPU scheduler policy core (osdev_wiki/synthesis_scheduler.md).
  *
  * Pure, freestanding logic shared by kernel/sched.c (per-CPU runqueues)
- * and tests/sched_policy_test.c (host simulation). No kernel headers, no
- * locking, no allocation: callers walk their own runqueues, build
- * candidate arrays, and call fair_pick()/fair_ent_charge() under the
- * runqueue lock.
+ * and tests/sched_policy_test.c (host simulation). No kernel headers,
+ * no locking, no allocation: callers maintain the runnable set under
+ * their runqueue lock and call the fair_* helpers here.
  *
  * Classes (§4): strict order Deadline > Fair > Idle.
  * Fair (§6): EEVDF over QoS bucket -> application group -> thread.
+ * Each level is a red-black tree ordered by vdeadline whose nodes
+ * augment subtree minimum vruntime, weight sums and weighted vruntime
+ * sums (§6.3, §11.1), so the eligible entity (vruntime <= V) with the
+ * earliest vdeadline is found in O(log n) without rescanning (§11.2).
  * Deadline (§5): EDF over constant-bandwidth-server reservations with
- * density admission sum(Q_i/D_i)/c <= 0.80.
+ * density admission sum(Q_i/D_i)/c <= 0.80, tree ordered by absolute
+ * deadline (§11.1 dl_queue).
  * ---------------------------------------------------------------- */
 
 #include <stdint.h>
 #include <stdbool.h>
+#include <stddef.h>
 
 enum sched_class {
     SCHED_CLASS_DEADLINE = 0,
@@ -45,13 +50,15 @@ enum qos {
 /* Reservation periods are validated into u64-mul-safe range (§5.2 cuts). */
 #define SCHED_DL_MAX_PERIOD_NS 4000000000ULL
 #define SCHED_NS_PER_MS 1000000ULL
-
-#define FAIR_MAX_GROUPS 96
-#define FAIR_MAX_CANDS 128
-/* Slot reserved for overflow groups when a CPU has more groups than the
- * table holds; overflow groups share one entity (fairness degrades, the
- * scheduler never fails to pick). */
-#define SCHED_GROUP_OVERFLOW (-2147483647 - 1)
+/* Queue rebase threshold: virtual runtimes are kept below 2^48 by
+ * subtracting the queue minimum from every entity (§11.1 wrap note),
+ * which bounds subtree weighted sums well inside u64. */
+#define FAIR_REBASE_THRESHOLD (1ULL << 48)
+/* Per-CPU group entity pool. Storage bound only (the policy is the
+ * tree); the reserved overflow slot absorbs pool exhaustion. */
+#define FAIR_MAX_GROUPS 64
+/* Pick-round exclusion bound (donation set-asides, §11.2). */
+#define FAIR_MAX_EXCL 64
 
 static inline uint32_t sched_qos_weight(int qos)
 {
@@ -104,9 +111,384 @@ static inline uint64_t fair_advance(uint64_t delta_ns, uint32_t weight)
     return delta_ns * SCHED_W0 / weight;
 }
 
-/* One EEVDF entity at any hierarchy level (§6.3, §11.1). The kernel
- * embeds a fair_ent in each thread (thread level, weight 1) and keeps
- * per-CPU bucket/group entities in fair_cpu_state. */
+/* ---------------------------------------------------------------- *
+ * Red-black tree ordered by key, augmented with subtree minimum val,
+ * weight sum, weighted val sum and minimum slice (§11.1 fair_rq).
+ * val/w/slice mirror the owning entity; sync them before rb_pull_up
+ * after changing an entity in place.
+ * ---------------------------------------------------------------- */
+
+struct rb_node {
+    struct rb_node *parent;
+    struct rb_node *left;
+    struct rb_node *right;
+    int red;
+    uint64_t key;       /* ordering key (vdeadline / abs_deadline) */
+    uint64_t val;       /* vruntime (or abs_deadline for dl nodes) */
+    uint32_t w;         /* entity weight */
+    uint32_t slice;     /* entity slice (UINT32_MAX = none) */
+    uint64_t min_val;   /* subtree minimum val */
+    uint64_t wsum;      /* subtree weight sum */
+    uint64_t vsum;      /* subtree sum(val * w) */
+    uint32_t min_slice; /* subtree minimum slice */
+};
+
+struct rb_root {
+    struct rb_node *root;
+};
+
+static inline void rb_pull(struct rb_node *n)
+{
+    if (!n)
+        return;
+    uint64_t mn = n->val;
+    uint64_t ws = n->w;
+    uint64_t vs = n->val * (uint64_t)n->w;
+    uint32_t ms = n->slice;
+    if (n->left)
+    {
+        if (n->left->min_val < mn)
+            mn = n->left->min_val;
+        ws += n->left->wsum;
+        vs += n->left->vsum;
+        if (n->left->min_slice < ms)
+            ms = n->left->min_slice;
+    }
+    if (n->right)
+    {
+        if (n->right->min_val < mn)
+            mn = n->right->min_val;
+        ws += n->right->wsum;
+        vs += n->right->vsum;
+        if (n->right->min_slice < ms)
+            ms = n->right->min_slice;
+    }
+    n->min_val = mn;
+    n->wsum = ws;
+    n->vsum = vs;
+    n->min_slice = ms;
+}
+
+static inline void rb_pull_up(struct rb_node *n)
+{
+    while (n)
+    {
+        rb_pull(n);
+        n = n->parent;
+    }
+}
+
+static inline uint64_t rb_avg(struct rb_root *r)
+{
+    if (!r->root || r->root->wsum == 0)
+        return 0;
+    return r->root->vsum / r->root->wsum;
+}
+
+static inline void rb_rotate_left(struct rb_root *r, struct rb_node *x)
+{
+    struct rb_node *y = x->right;
+    x->right = y->left;
+    if (y->left)
+        y->left->parent = x;
+    y->parent = x->parent;
+    if (!x->parent)
+        r->root = y;
+    else if (x == x->parent->left)
+        x->parent->left = y;
+    else
+        x->parent->right = y;
+    y->left = x;
+    x->parent = y;
+    rb_pull(x);
+    rb_pull(y);
+}
+
+static inline void rb_rotate_right(struct rb_root *r, struct rb_node *x)
+{
+    struct rb_node *y = x->left;
+    x->left = y->right;
+    if (y->right)
+        y->right->parent = x;
+    y->parent = x->parent;
+    if (!x->parent)
+        r->root = y;
+    else if (x == x->parent->left)
+        x->parent->left = y;
+    else
+        x->parent->right = y;
+    y->right = x;
+    x->parent = y;
+    rb_pull(x);
+    rb_pull(y);
+}
+
+static inline void rb_insert(struct rb_root *r, struct rb_node *n)
+{
+    n->left = 0;
+    n->right = 0;
+    n->red = 1;
+    rb_pull(n);
+    struct rb_node *parent = 0;
+    struct rb_node *cur = r->root;
+    while (cur)
+    {
+        parent = cur;
+        if (n->key < cur->key)
+            cur = cur->left;
+        else
+            cur = cur->right;
+    }
+    n->parent = parent;
+    if (!parent)
+    {
+        r->root = n;
+        n->red = 0;
+        return;
+    }
+    if (n->key < parent->key)
+        parent->left = n;
+    else
+        parent->right = n;
+    struct rb_node *x = n;
+    while (x->parent && x->parent->red)
+    {
+        struct rb_node *p = x->parent;
+        struct rb_node *g = p->parent;
+        if (p == g->left)
+        {
+            struct rb_node *u = g->right;
+            if (u && u->red)
+            {
+                p->red = 0;
+                u->red = 0;
+                g->red = 1;
+                x = g;
+            }
+            else
+            {
+                if (x == p->right)
+                {
+                    x = p;
+                    rb_rotate_left(r, x);
+                    p = x->parent;
+                    g = p->parent;
+                }
+                p->red = 0;
+                g->red = 1;
+                rb_rotate_right(r, g);
+            }
+        }
+        else
+        {
+            struct rb_node *u = g->left;
+            if (u && u->red)
+            {
+                p->red = 0;
+                u->red = 0;
+                g->red = 1;
+                x = g;
+            }
+            else
+            {
+                if (x == p->left)
+                {
+                    x = p;
+                    rb_rotate_right(r, x);
+                    p = x->parent;
+                    g = p->parent;
+                }
+                p->red = 0;
+                g->red = 1;
+                rb_rotate_left(r, g);
+            }
+        }
+    }
+    r->root->red = 0;
+    rb_pull_up(n);
+}
+
+static void rb_transplant(struct rb_root *r, struct rb_node *u,
+                          struct rb_node *v)
+{
+    if (!u->parent)
+        r->root = v;
+    else if (u == u->parent->left)
+        u->parent->left = v;
+    else
+        u->parent->right = v;
+    if (v)
+        v->parent = u->parent;
+}
+
+static void rb_erase(struct rb_root *r, struct rb_node *z)
+{
+    struct rb_node *x = 0;
+    struct rb_node *xparent = 0;
+    struct rb_node *y = z;
+    int y_red = y->red;
+    if (!z->left)
+    {
+        x = z->right;
+        xparent = z->parent;
+        rb_transplant(r, z, z->right);
+    }
+    else if (!z->right)
+    {
+        x = z->left;
+        xparent = z->parent;
+        rb_transplant(r, z, z->left);
+    }
+    else
+    {
+        y = z->right;
+        while (y->left)
+            y = y->left;
+        y_red = y->red;
+        x = y->right;
+        if (y->parent == z)
+        {
+            xparent = y;
+        }
+        else
+        {
+            xparent = y->parent;
+            rb_transplant(r, y, y->right);
+            y->right = z->right;
+            y->right->parent = y;
+        }
+        rb_transplant(r, z, y);
+        y->left = z->left;
+        y->left->parent = y;
+        y->red = z->red;
+        rb_pull(y);
+    }
+    (void)xparent;
+    struct rb_node *up = x ? x->parent : xparent;
+    if (!y_red && x)
+    {
+        struct rb_node *w;
+        while (x != r->root && !x->red)
+        {
+            if (x == x->parent->left)
+            {
+                w = x->parent->right;
+                if (w->red)
+                {
+                    w->red = 0;
+                    x->parent->red = 1;
+                    rb_rotate_left(r, x->parent);
+                    w = x->parent->right;
+                }
+                if (!w->left->red && !w->right->red)
+                {
+                    w->red = 1;
+                    x = x->parent;
+                }
+                else
+                {
+                    if (!w->right->red)
+                    {
+                        if (w->left)
+                            w->left->red = 0;
+                        w->red = 1;
+                        rb_rotate_right(r, w);
+                        w = x->parent->right;
+                    }
+                    w->red = x->parent->red;
+                    x->parent->red = 0;
+                    if (w->right)
+                        w->right->red = 0;
+                    rb_rotate_left(r, x->parent);
+                    x = r->root;
+                }
+            }
+            else
+            {
+                w = x->parent->left;
+                if (w->red)
+                {
+                    w->red = 0;
+                    x->parent->red = 1;
+                    rb_rotate_right(r, x->parent);
+                    w = x->parent->left;
+                }
+                if (!w->right->red && !w->left->red)
+                {
+                    w->red = 1;
+                    x = x->parent;
+                }
+                else
+                {
+                    if (!w->left->red)
+                    {
+                        if (w->right)
+                            w->right->red = 0;
+                        w->red = 1;
+                        rb_rotate_left(r, w);
+                        w = x->parent->left;
+                    }
+                    w->red = x->parent->red;
+                    x->parent->red = 0;
+                    if (w->left)
+                        w->left->red = 0;
+                    rb_rotate_right(r, x->parent);
+                    x = r->root;
+                }
+            }
+        }
+        x->red = 0;
+    }
+    if (up)
+        rb_pull_up(up);
+    else if (r->root)
+        rb_pull_up(r->root);
+    z->parent = 0;
+    z->left = 0;
+    z->right = 0;
+    z->red = 0;
+    rb_pull(z);
+}
+
+static inline int rb_node_excluded(struct rb_node *n,
+                                   struct rb_node **excl, int nexcl)
+{
+    for (int i = 0; i < nexcl; i++)
+    {
+        if (excl && excl[i] == n)
+            return 1;
+    }
+    return 0;
+}
+
+/* Leftmost (smallest key) node with val <= limit that is not excluded,
+ * or NULL. Subtrees whose minimum val exceeds the limit are pruned. */
+static struct rb_node *rb_pick_rec(struct rb_node *n, uint64_t limit,
+                                   struct rb_node **excl, int nexcl)
+{
+    if (!n || n->min_val > limit)
+        return 0;
+    struct rb_node *hit = rb_pick_rec(n->left, limit, excl, nexcl);
+    if (hit)
+        return hit;
+    if (n->val <= limit && !rb_node_excluded(n, excl, nexcl))
+        return n;
+    return rb_pick_rec(n->right, limit, excl, nexcl);
+}
+
+static inline struct rb_node *rb_pick(struct rb_root *r, uint64_t limit,
+                                      struct rb_node **excl, int nexcl)
+{
+    if (!r->root)
+        return 0;
+    return rb_pick_rec(r->root, limit, excl, nexcl);
+}
+
+/* ---------------------------------------------------------------- *
+ * EEVDF entities (§6.3, §11.1). Embedded in threads (thread level),
+ * group entities and bucket entities.
+ * ---------------------------------------------------------------- */
+
 struct fair_ent {
     uint64_t vruntime;
     uint64_t vdeadline;
@@ -114,7 +496,15 @@ struct fair_ent {
     uint32_t weight;
     uint32_t slice_ns;
     uint64_t slice_used_ns;  /* runtime charged against current request */
+    int ent_id;              /* unique id within its tree level */
+    int in_tree;
+    void *aux;               /* owner (thread / group ent / bucket) */
+    void *parent_ent;        /* entity whose tree holds us (set on insert) */
+    struct rb_node node;
 };
+
+#define FAIR_ENT_OF(n) \
+    ((struct fair_ent *)((char *)(n) - offsetof(struct fair_ent, node)))
 
 static inline void fair_ent_init(struct fair_ent *e, uint32_t weight,
                                  uint64_t slice_ns)
@@ -125,6 +515,22 @@ static inline void fair_ent_init(struct fair_ent *e, uint32_t weight,
     e->weight = weight ? weight : 1;
     e->slice_ns = slice_ns > 0xffffffffULL ? 0xffffffffu : (uint32_t)slice_ns;
     e->slice_used_ns = 0;
+    e->in_tree = 0;
+    e->parent_ent = 0;
+    e->node.parent = 0;
+    e->node.left = 0;
+    e->node.right = 0;
+    e->node.red = 0;
+    rb_pull(&e->node);
+}
+
+/* Mirror entity fields into the tree node augmentation. */
+static inline void fair_ent_sync(struct fair_ent *e)
+{
+    e->node.key = e->vdeadline;
+    e->node.val = e->vruntime;
+    e->node.w = e->weight ? e->weight : 1;
+    e->node.slice = e->slice_ns ? e->slice_ns : 0xffffffffu;
 }
 
 /* A request begins (§6.3): vdeadline = vruntime + slice * W0 / w. */
@@ -134,16 +540,70 @@ static inline void fair_ent_request_begin(struct fair_ent *e)
     e->slice_used_ns = 0;
 }
 
-/* Charge real runtime to an entity; when the request slice is used up
- * the virtual deadline moves to the next request (§6.3). */
-static inline void fair_ent_charge(struct fair_ent *e, uint64_t delta_ns)
+/* Charge real runtime to an entity's fields; when the request slice
+ * is used up the virtual deadline moves (§6.3). Returns 1 when the
+ * deadline moved (tree key changed: caller must reposition). */
+static inline int fair_ent_charge(struct fair_ent *e, uint64_t delta_ns)
 {
     if (e->weight == 0)
         e->weight = 1;
     e->vruntime += fair_advance(delta_ns, e->weight);
     e->slice_used_ns += delta_ns;
     if (e->slice_ns && e->slice_used_ns >= e->slice_ns)
+    {
         fair_ent_request_begin(e);
+        return 1;
+    }
+    return 0;
+}
+
+/* Charge an in-tree entity: update fields, then either reposition on
+ * slice renewal or refresh subtree augmentation on its parent chain. */
+static inline void fair_ent_charge_tree(struct rb_root *r, struct fair_ent *e,
+                                        uint64_t delta_ns)
+{
+    int renewed = fair_ent_charge(e, delta_ns);
+    fair_ent_sync(e);
+    if (!e->in_tree)
+        return;
+    if (renewed)
+    {
+        rb_erase(r, &e->node);
+        e->in_tree = 0;
+        fair_ent_sync(e);
+        e->in_tree = 1;
+        rb_insert(r, &e->node);
+    }
+    else
+    {
+        rb_pull_up(&e->node);
+    }
+}
+
+static inline void fair_ent_insert(struct rb_root *r, struct fair_ent *e)
+{
+    if (e->in_tree)
+        return;
+    fair_ent_sync(e);
+    e->in_tree = 1;
+    rb_insert(r, &e->node);
+}
+
+static inline void fair_ent_erase(struct rb_root *r, struct fair_ent *e)
+{
+    if (!e->in_tree)
+        return;
+    rb_erase(r, &e->node);
+    e->in_tree = 0;
+}
+
+/* Refresh augmentation after changing weight/slice/vruntime in place
+ * (key must not change; use erase+insert for key changes). */
+static inline void fair_ent_touch(struct fair_ent *e)
+{
+    fair_ent_sync(e);
+    if (e->in_tree)
+        rb_pull_up(&e->node);
 }
 
 /* Signed lag difference without casting huge vruntimes to int64. */
@@ -176,78 +636,97 @@ static inline uint64_t fair_lag_place(uint64_t v_avg, int64_t vlag,
     return v_avg + (uint64_t)(-lag);
 }
 
-/* Weighted average of virtual runtimes, computed from the minimum to
- * keep intermediate products small over long uptimes. Values array and
- * weights have n entries; returns 0 when n == 0. */
-static inline uint64_t fair_weighted_avg(const uint64_t *vals,
-                                         const uint32_t *weights, int n)
+/* Average excluding one entity's contribution from tree sums. */
+static inline uint64_t fair_avg_excl(struct rb_root *r, struct rb_node *n)
 {
-    if (n <= 0)
+    if (!r->root)
         return 0;
-    uint64_t mn = vals[0];
-    for (int i = 1; i < n; i++)
+    uint64_t ws = r->root->wsum;
+    uint64_t vs = r->root->vsum;
+    if (n)
     {
-        if (vals[i] < mn)
-            mn = vals[i];
+        ws -= n->w;
+        vs -= n->val * (uint64_t)n->w;
     }
-    uint64_t wsum = 0;
-    uint64_t off = 0;
-    for (int i = 0; i < n; i++)
-    {
-        uint32_t w = weights[i] ? weights[i] : 1;
-        wsum += w;
-        off += (vals[i] - mn) * w;
-    }
-    if (wsum == 0)
-        return mn;
-    return mn + off / wsum;
+    return ws ? vs / ws : 0;
+}
+
+static inline uint64_t fair_weight_before(struct rb_root *r, struct rb_node *n)
+{
+    if (!r->root)
+        return 0;
+    uint64_t ws = r->root->wsum;
+    if (n)
+        ws -= n->w;
+    return ws;
 }
 
 struct fair_group_ent {
     int group_id;
     int qos;
     int used;
-    struct fair_ent ent;
+    int n_threads;   /* threads of this group assigned to the CPU */
+    int n_runnable;  /* threads currently in the fair trees */
+    struct fair_ent ent; /* node in its bucket's group tree */
+    struct rb_root threads; /* thread tree ordered by vdeadline */
 };
 
-/* Pick candidate built by the caller from an eff-context thread (§11.2).
- * ent points at the (possibly donated-to) thread entity to compare and
- * charge; aux is caller-private (kernel: the runnable thread). */
-struct sched_cand {
-    int id;
-    int cls;
-    int qos;
-    int group_id;
-    uint32_t group_weight; /* 1, or 2 for the foreground group (§7.2) */
-    struct fair_ent *ent;
-    uint64_t abs_deadline;
-    uint64_t budget;
-    void *aux;
+struct fair_bucket {
+    struct fair_ent ent;     /* node in the root bucket tree */
+    struct rb_root groups;   /* group tree ordered by vdeadline */
+    uint32_t n_runnable;     /* runnable threads in this bucket */
 };
 
 struct fair_cpu_state {
-    struct fair_ent bucket[QOS_NR];
+    struct rb_root root;                 /* bucket tree */
+    struct fair_bucket buckets[QOS_NR];
+    struct rb_root dl_tree;              /* deadline tree by abs_deadline */
     struct fair_group_ent groups[FAIR_MAX_GROUPS];
-    struct sched_cand cands[FAIR_MAX_CANDS];
     uint64_t min_vruntime;
+    void *pick_donor;                    /* donation context (kernel) */
 };
 
+static inline void fair_state_init(struct fair_cpu_state *st)
+{
+    st->root.root = 0;
+    st->dl_tree.root = 0;
+    st->min_vruntime = 0;
+    st->pick_donor = 0;
+    for (int q = 0; q < QOS_NR; q++)
+    {
+        fair_ent_init(&st->buckets[q].ent, sched_qos_weight(q), 0);
+        st->buckets[q].ent.ent_id = q;
+        st->buckets[q].ent.aux = &st->buckets[q];
+        st->buckets[q].groups.root = 0;
+        st->buckets[q].n_runnable = 0;
+    }
+    for (int i = 0; i < FAIR_MAX_GROUPS; i++)
+    {
+        st->groups[i].used = 0;
+        st->groups[i].group_id = 0;
+        st->groups[i].qos = 0;
+        st->groups[i].n_threads = 0;
+        st->groups[i].n_runnable = 0;
+        st->groups[i].threads.root = 0;
+        fair_ent_init(&st->groups[i].ent, 1, 0);
+    }
+}
+
 /* Find (optionally create) the per-CPU entity for an application group
- * in a QoS bucket. Returns slot index, or -1 when create is false and
- * the group has no entity on this CPU yet. Overflow groups share the
- * reserved last slot. */
-static inline int fair_group_ent_get(struct fair_cpu_state *st, int group_id,
-                                     int qos, int create)
+ * in a QoS bucket. Returns the slot (FAIR_MAX_GROUPS-1 is the shared
+ * overflow slot), or -1 when create is false and no entity exists. */
+static inline struct fair_group_ent *fair_group_ent_get(
+    struct fair_cpu_state *st, int group_id, int qos, int create)
 {
     int overflow = FAIR_MAX_GROUPS - 1;
     for (int i = 0; i < overflow; i++)
     {
         struct fair_group_ent *g = &st->groups[i];
         if (g->used && g->group_id == group_id && g->qos == qos)
-            return i;
+            return g;
     }
     if (!create)
-        return -1;
+        return 0;
     for (int i = 0; i < overflow; i++)
     {
         struct fair_group_ent *g = &st->groups[i];
@@ -256,264 +735,162 @@ static inline int fair_group_ent_get(struct fair_cpu_state *st, int group_id,
             g->used = 1;
             g->group_id = group_id;
             g->qos = qos;
+            g->n_threads = 0;
+            g->n_runnable = 0;
             fair_ent_init(&g->ent, 1, 0);
-            return i;
+            g->ent.ent_id = group_id;
+            g->ent.aux = g;
+            g->threads.root = 0;
+            return g;
         }
     }
     struct fair_group_ent *g = &st->groups[overflow];
-    g->used = 1;
-    g->group_id = SCHED_GROUP_OVERFLOW;
-    g->qos = qos;
-    /* Keep an existing overflow entity's accounting across calls. */
-    if (g->ent.weight == 0)
+    if (!g->used)
+    {
+        g->used = 1;
         fair_ent_init(&g->ent, 1, 0);
-    return overflow;
+        g->ent.aux = g;
+    }
+    g->group_id = group_id;
+    g->qos = qos;
+    g->ent.ent_id = group_id;
+    return g;
 }
 
-/* Hierarchical EEVDF pick (§6.2-6.5, §11.2 without the donation walk,
- * which the caller folds into each candidate's effective context):
- * deadline class first by absolute deadline, then QoS bucket, group
- * and thread levels, each picking the eligible entity (vruntime <= V)
- * with the earliest virtual deadline. Group/bucket slices are the
- * inherited shortest runnable-child slice (§6.5). Returns candidate
- * index or -1 when nothing is runnable. */
-static inline int fair_pick(struct fair_cpu_state *st,
-                            const struct sched_cand *cands, int n)
+/* Insert/remove a thread entity across all three fair levels.
+ * Caller has set vruntime/vdeadline (request begun) and holds the
+ * runqueue lock. Group/bucket entities enter their parent trees on
+ * their first runnable member and leave on their last. */
+static inline void fair_insert_thread_ent(struct fair_cpu_state *st,
+                                          struct fair_ent *e,
+                                          struct fair_group_ent *g,
+                                          struct fair_bucket *b)
 {
-    if (!cands || n <= 0)
-        return -1;
-
-    /* Deadline class: earliest absolute deadline among unthrottled. */
-    int best = -1;
-    for (int i = 0; i < n; i++)
+    if (g->n_runnable == 0)
     {
-        const struct sched_cand *c = &cands[i];
-        if (c->cls != SCHED_CLASS_DEADLINE || c->budget == 0)
-            continue;
-        if (best < 0 || c->abs_deadline < cands[best].abs_deadline ||
-            (c->abs_deadline == cands[best].abs_deadline &&
-             c->id < cands[best].id))
-            best = i;
+        g->ent.parent_ent = b;
+        fair_ent_insert(&b->groups, &g->ent);
     }
-    if (best >= 0)
-        return best;
-
-    /* QoS level: bucket weights, inherited slices, average V. */
-    int bucket_present[QOS_NR] = { 0, 0, 0, 0 };
-    uint64_t bucket_slice[QOS_NR];
-    for (int q = 0; q < QOS_NR; q++)
-        bucket_slice[q] = ~0ULL;
-    int any_fair = 0;
-    for (int i = 0; i < n; i++)
+    g->n_runnable++;
+    e->parent_ent = g;
+    fair_ent_insert(&g->threads, e);
+    if (b->n_runnable == 0)
     {
-        const struct sched_cand *c = &cands[i];
-        if (c->cls != SCHED_CLASS_FAIR || c->qos < 0 || c->qos >= QOS_NR)
-            continue;
-        any_fair = 1;
-        bucket_present[c->qos] = 1;
-        uint64_t s = c->ent ? c->ent->slice_ns : sched_qos_slice_ns(c->qos);
-        if (s && s < bucket_slice[c->qos])
-            bucket_slice[c->qos] = s;
+        b->ent.parent_ent = st;
+        fair_ent_insert(&st->root, &b->ent);
     }
-    if (any_fair)
+    b->n_runnable++;
+}
+
+/* Remove using the entity's recorded parent (set at insert), never a
+ * lookup by current QoS: a class/QoS change racing a removal can no
+ * longer erase from the wrong tree. */
+static inline void fair_remove_thread_ent(struct fair_cpu_state *st,
+                                          struct fair_ent *e,
+                                          struct fair_group_ent *g,
+                                          struct fair_bucket *b)
+{
+    (void)st;
+    if (!e->in_tree)
+        return;
+    if (!g)
+        g = (struct fair_group_ent *)e->parent_ent;
+    if (!g)
+        return;
+    if (!b)
+        b = (struct fair_bucket *)g->ent.parent_ent;
+    fair_ent_erase(&g->threads, e);
+    e->parent_ent = 0;
+    g->n_runnable--;
+    if (g->n_runnable == 0)
     {
-        uint64_t vals[QOS_NR];
-        uint32_t wgts[QOS_NR];
-        int nb = 0;
-        int bucket_q[QOS_NR];
-        for (int q = 0; q < QOS_NR; q++)
+        fair_ent_erase(&b->groups, &g->ent);
+        g->ent.parent_ent = 0;
+    }
+    b->n_runnable--;
+    if (b->n_runnable == 0)
+    {
+        fair_ent_erase(&st->root, &b->ent);
+        b->ent.parent_ent = 0;
+    }
+}
+
+/* Release a group entity once no thread of the group is assigned to
+ * this CPU and it holds no runnable members. */
+static inline void fair_group_ent_release(struct fair_cpu_state *st,
+                                          struct fair_group_ent *g)
+{
+    if (!g || g->n_threads > 0 || g->n_runnable > 0 || g->ent.in_tree)
+        return;
+    (void)st;
+    g->used = 0;
+    g->group_id = 0;
+    g->qos = 0;
+    fair_ent_init(&g->ent, 1, 0);
+}
+
+/* Hierarchical pick (§6.5, §11.2): eligible entity (vruntime <= the
+ * level average V) with the earliest vdeadline at each level.
+ * excl lists thread-level nodes already set aside this pick round
+ * (donation, §11.2). Returns the thread entity or NULL. */
+static inline struct fair_ent *fair_pick_hierarchy(
+    struct fair_cpu_state *st, struct rb_node **excl, int nexcl)
+{
+    struct rb_node *bexcl[FAIR_MAX_EXCL];
+    struct rb_node *gexcl[FAIR_MAX_EXCL];
+    int nb = 0, ng = 0;
+    if (!st->root.root)
+        return 0;
+    uint64_t v_root = rb_avg(&st->root);
+    for (;;)
+    {
+        struct rb_node *bn = rb_pick(&st->root, v_root, bexcl, nb);
+        if (!bn)
+            return 0;
+        struct fair_ent *bent = FAIR_ENT_OF(bn);
+        struct fair_bucket *bucket = (struct fair_bucket *)bent->aux;
+        uint64_t v_bucket = rb_avg(&bucket->groups);
+        int gave_up = 0;
+        for (;;)
         {
-            if (!bucket_present[q])
-                continue;
-            struct fair_ent *b = &st->bucket[q];
-            b->weight = sched_qos_weight(q);
-            if (bucket_slice[q] != ~0ULL)
-                b->slice_ns = (uint32_t)bucket_slice[q];
-            vals[nb] = b->vruntime;
-            wgts[nb] = b->weight;
-            bucket_q[nb] = q;
-            nb++;
-        }
-        uint64_t v_root = fair_weighted_avg(vals, wgts, nb);
-        int pick_q = -1;
-        for (int i = 0; i < nb; i++)
-        {
-            int q = bucket_q[i];
-            struct fair_ent *b = &st->bucket[q];
-            if (b->vruntime > v_root)
-                continue; /* not eligible */
-            if (pick_q < 0 || b->vdeadline < st->bucket[pick_q].vdeadline ||
-                (b->vdeadline == st->bucket[pick_q].vdeadline &&
-                 (b->weight > st->bucket[pick_q].weight ||
-                  (b->weight == st->bucket[pick_q].weight && q < pick_q))))
-                pick_q = q;
-        }
-        if (pick_q < 0)
-        {
-            /* No eligible bucket can only happen with stale inputs;
-             * fall back to the least-served present bucket. */
-            uint64_t mn = ~0ULL;
-            for (int i = 0; i < nb; i++)
+            struct rb_node *gn = rb_pick(&bucket->groups, v_bucket, gexcl, ng);
+            if (!gn)
             {
-                int q = bucket_q[i];
-                if (st->bucket[q].vruntime < mn)
+                gave_up = 1;
+                break;
+            }
+            struct fair_ent *gent = FAIR_ENT_OF(gn);
+            struct fair_group_ent *group = (struct fair_group_ent *)gent->aux;
+            uint64_t v_group = rb_avg(&group->threads);
+            struct rb_node *tn = rb_pick(&group->threads, v_group, excl, nexcl);
+            if (tn)
+            {
+                /* Slice inheritance along the picked path (§6.5):
+                 * group slice = min runnable-child slice, bucket
+                 * slice likewise (tree augmentation minima). */
+                if (group->threads.root)
                 {
-                    mn = st->bucket[q].vruntime;
-                    pick_q = q;
+                    gent->slice_ns = group->threads.root->min_slice;
+                    fair_ent_touch(gent);
                 }
-            }
-        }
-
-        /* Group level within the picked bucket. */
-        int slots[FAIR_MAX_CANDS];
-        uint32_t group_weight[FAIR_MAX_CANDS];
-        uint64_t group_slice[FAIR_MAX_CANDS];
-        int ngroup = 0;
-        for (int i = 0; i < n; i++)
-        {
-            const struct sched_cand *c = &cands[i];
-            if (c->cls != SCHED_CLASS_FAIR || c->qos != pick_q)
-                continue;
-            int slot = fair_group_ent_get(st, c->group_id, pick_q, 1);
-            int at = -1;
-            for (int j = 0; j < ngroup; j++)
-            {
-                if (slots[j] == slot)
+                if (bucket->groups.root)
                 {
-                    at = j;
-                    break;
+                    bent->slice_ns = bucket->groups.root->min_slice;
+                    fair_ent_touch(bent);
                 }
+                return FAIR_ENT_OF(tn);
             }
-            uint64_t s = c->ent ? c->ent->slice_ns : sched_qos_slice_ns(pick_q);
-            if (at < 0)
-            {
-                at = ngroup++;
-                slots[at] = slot;
-                group_weight[at] = c->group_weight ? c->group_weight : 1;
-                group_slice[at] = s ? s : ~0ULL;
-            }
-            else
-            {
-                if (s && s < group_slice[at])
-                    group_slice[at] = s;
-                if (c->group_weight > group_weight[at])
-                    group_weight[at] = c->group_weight;
-            }
+            if (ng >= FAIR_MAX_EXCL)
+                return 0;
+            gexcl[ng++] = gn;
         }
-        uint64_t gvals[FAIR_MAX_CANDS];
-        uint32_t gwgts[FAIR_MAX_CANDS];
-        for (int j = 0; j < ngroup; j++)
+        if (gave_up)
         {
-            struct fair_ent *g = &st->groups[slots[j]].ent;
-            g->weight = group_weight[j] ? group_weight[j] : 1;
-            if (group_slice[j] != ~0ULL)
-                g->slice_ns = (uint32_t)group_slice[j];
-            gvals[j] = g->vruntime;
-            gwgts[j] = g->weight;
-        }
-        uint64_t v_bucket = fair_weighted_avg(gvals, gwgts, ngroup);
-        int pick_slot = -1;
-        int pick_gid = 0;
-        for (int j = 0; j < ngroup; j++)
-        {
-            struct fair_ent *g = &st->groups[slots[j]].ent;
-            if (g->vruntime > v_bucket)
-                continue;
-            int gid = st->groups[slots[j]].group_id;
-            if (pick_slot < 0 || g->vdeadline < st->groups[pick_slot].ent.vdeadline ||
-                (g->vdeadline == st->groups[pick_slot].ent.vdeadline &&
-                 (g->vruntime < st->groups[pick_slot].ent.vruntime ||
-                  (g->vruntime == st->groups[pick_slot].ent.vruntime &&
-                   gid < pick_gid))))
-            {
-                pick_slot = slots[j];
-                pick_gid = gid;
-            }
-        }
-        if (pick_slot < 0)
-        {
-            uint64_t mn = ~0ULL;
-            for (int j = 0; j < ngroup; j++)
-            {
-                struct fair_ent *g = &st->groups[slots[j]].ent;
-                if (g->vruntime < mn)
-                {
-                    mn = g->vruntime;
-                    pick_slot = slots[j];
-                }
-            }
-        }
-
-        /* Thread level within the picked group. */
-        uint64_t tvals[FAIR_MAX_CANDS];
-        int tids[FAIR_MAX_CANDS];
-        int nt = 0;
-        for (int i = 0; i < n; i++)
-        {
-            const struct sched_cand *c = &cands[i];
-            if (c->cls != SCHED_CLASS_FAIR || c->qos != pick_q)
-                continue;
-            int slot = fair_group_ent_get(st, c->group_id, pick_q, 0);
-            if (slot != pick_slot)
-            {
-                /* Overflow groups share the pick slot: accept any
-                 * overflow candidate when the overflow slot won. */
-                if (!(pick_slot == FAIR_MAX_GROUPS - 1 && slot < 0))
-                    continue;
-            }
-            tvals[nt] = c->ent ? c->ent->vruntime : 0;
-            tids[nt] = i;
-            nt++;
-        }
-        uint32_t ones[FAIR_MAX_CANDS];
-        for (int i = 0; i < nt; i++)
-            ones[i] = 1;
-        uint64_t v_group = fair_weighted_avg(tvals, ones, nt);
-        int pick_t = -1;
-        for (int j = 0; j < nt; j++)
-        {
-            const struct sched_cand *c = &cands[tids[j]];
-            uint64_t vr = c->ent ? c->ent->vruntime : 0;
-            uint64_t vd = c->ent ? c->ent->vdeadline : 0;
-            if (vr > v_group)
-                continue;
-            if (pick_t < 0)
-            {
-                pick_t = tids[j];
-                continue;
-            }
-            const struct sched_cand *b = &cands[pick_t];
-            uint64_t bvd = b->ent ? b->ent->vdeadline : 0;
-            uint64_t bvr = b->ent ? b->ent->vruntime : 0;
-            if (vd < bvd || (vd == bvd && (vr < bvr ||
-                (vr == bvr && c->id < b->id))))
-                pick_t = tids[j];
-        }
-        if (pick_t >= 0)
-            return pick_t;
-        if (nt > 0)
-        {
-            int bi = tids[0];
-            for (int j = 1; j < nt; j++)
-            {
-                const struct sched_cand *c = &cands[tids[j]];
-                const struct sched_cand *b = &cands[bi];
-                uint64_t vr = c->ent ? c->ent->vruntime : 0;
-                uint64_t bvr = b->ent ? b->ent->vruntime : 0;
-                if (vr < bvr || (vr == bvr && c->id < b->id))
-                    bi = tids[j];
-            }
-            return bi;
+            if (nb >= FAIR_MAX_EXCL)
+                return 0;
+            bexcl[nb++] = bn;
         }
     }
-
-    /* Idle class: first candidate in caller order (rotation). */
-    for (int i = 0; i < n; i++)
-    {
-        if (cands[i].cls == SCHED_CLASS_IDLE)
-            return i;
-    }
-    return -1;
 }
 
 /* ---------------------------------------------------------------- *
@@ -528,6 +905,49 @@ struct dl_ent {
     uint64_t abs_deadline;
     uint64_t period_start;
 };
+
+/* Deadline tree node (ordered by abs_deadline, §11.1 dl_queue). */
+struct dl_node {
+    struct rb_node node;
+    uint64_t abs_deadline;
+    int in_tree;
+    void *aux; /* owner thread */
+};
+
+static inline void dl_node_sync(struct dl_node *d)
+{
+    d->node.key = d->abs_deadline;
+    d->node.val = d->abs_deadline;
+    d->node.w = 1;
+    d->node.slice = 0xffffffffu;
+}
+
+static inline void dl_node_insert(struct rb_root *r, struct dl_node *d)
+{
+    if (d->in_tree)
+        return;
+    dl_node_sync(d);
+    d->in_tree = 1;
+    rb_insert(r, &d->node);
+}
+
+static inline void dl_node_erase(struct rb_root *r, struct dl_node *d)
+{
+    if (!d->in_tree)
+        return;
+    rb_erase(r, &d->node);
+    d->in_tree = 0;
+}
+
+/* Reposition after abs_deadline changed (period refresh/wakeup). */
+static inline void dl_node_reposition(struct rb_root *r, struct dl_node *d)
+{
+    if (!d->in_tree)
+        return;
+    rb_erase(r, &d->node);
+    d->in_tree = 0;
+    dl_node_insert(r, d);
+}
 
 static inline int sched_dl_params_valid(uint64_t runtime, uint64_t deadline,
                                         uint64_t period)
