@@ -2355,6 +2355,10 @@ void sched_tick(void)
                 t->state = THREAD_READY;
                 fair_place_locked(cpu, t);
                 sched_donation_on_wake(t);
+                /* A woken sleeper that outranks the running thread
+                 * preempts at this tick, not at quantum expiry (§6.4). */
+                if (cur && fair_wakeup_preempts_locked(cpu, t))
+                    cpu->need_reschedule = 1;
             }
             t = t->next;
         } while (t != head);

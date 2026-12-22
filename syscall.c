@@ -4182,6 +4182,23 @@ static uint64_t sys_futex(uint64_t a1, uint64_t a2, uint64_t a3,
     return (uint64_t)(int64_t)rc;
 }
 
+/* Session/service-manager side of §7.3: raise (or lower) the highest
+ * QoS urgency another thread may request. CAP_SYS_ADMIN only. */
+static uint64_t sys_setqos_max(uint64_t a1, uint64_t a2, uint64_t a3,
+                               uint64_t a4, uint64_t a5, uint64_t a6)
+{
+    (void)a3; (void)a4; (void)a5; (void)a6;
+    struct thread *t = sched_current();
+    if (!t || !sec_check_cap(t, CAP_SYS_ADMIN))
+        return (uint64_t)-EPERM;
+    struct thread *victim = sched_find_by_pid_held((int)a1);
+    if (!victim)
+        return (uint64_t)-ESRCH;
+    int rc = sched_set_qos_max(victim, (int)a2);
+    sched_thread_put(victim);
+    return (uint64_t)(int64_t)rc;
+}
+
 static uint64_t sys_setmemlimit(uint64_t a1, uint64_t a2, uint64_t a3,
                                 uint64_t a4, uint64_t a5, uint64_t a6)
 {
@@ -4315,6 +4332,7 @@ static syscall_fn syscall_table[] = {
     [SYS_SET_DEADLINE]      = sys_set_deadline,
     [SYS_SET_FOREGROUND]    = sys_set_foreground,
     [SYS_FUTEX]             = sys_futex,
+    [SYS_SETQOS_MAX]        = sys_setqos_max,
 };
 
 /* ABI guard (issue #33): the table must cover every number defined in the
