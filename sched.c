@@ -439,6 +439,8 @@ static int thread_runnable_state(int state)
 
 static uint32_t group_weight_of(struct thread *t)
 {
+    if (cpu_schedfg_disabled())
+        return 1;
     return (s_foreground_group == t->group_id) ? 2 : 1;
 }
 
@@ -1105,7 +1107,7 @@ static void sched_notify_cpu(struct cpu *target)
  * 80/60 gap in sched_util_* prevents bouncing between core types. */
 static int core_pref_for(struct thread *t)
 {
-    if (!t || t->sched_cls != SCHED_CLASS_FAIR)
+    if (!t || t->sched_cls != SCHED_CLASS_FAIR || cpu_hybrid_disabled())
         return CORE_PREF_ANY;
     uint32_t cur = 1024, mn = ~0u, mx = 0;
     uint32_t n = cpu_count();
@@ -3664,6 +3666,9 @@ void sched_init(void)
 {
     struct cpu *cpu0 = cpu_current();
     fair_state_init(&s_fair[cpu0->id]);
+    klog("Sched: policy tscdeadline=%d hybrid=%d fg=%d\n",
+         cpu_tsc_deadline_disabled() ? 0 : 1, cpu_hybrid_disabled() ? 0 : 1,
+         cpu_schedfg_disabled() ? 0 : 1);
 
     struct thread *current = &main_thread;
     current->rsp = 0;

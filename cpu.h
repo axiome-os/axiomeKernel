@@ -165,6 +165,14 @@ void cpu_gdt_load(struct cpu *cpu);
  * value to tune per hardware. Homogeneous parts stay at 1024. */
 void cpu_probe_capacity(struct cpu *cpu);
 
+/* Scheduler bring-up switches (cmdline, default on): tscdeadline=0
+   forces the periodic APIC timer, hybrid=0 disables core-type
+   placement, schedfg=0 disables foreground weighting. Used to bisect
+   responsiveness reports on real hardware. */
+bool cpu_tsc_deadline_disabled(void);
+bool cpu_hybrid_disabled(void);
+bool cpu_schedfg_disabled(void);
+
 /* Preemption control (per-CPU count; the scheduler checks it before
    switching away from the current thread). */
 void cpu_preempt_disable(void);

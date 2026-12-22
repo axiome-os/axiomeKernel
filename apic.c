@@ -339,7 +339,7 @@ static void apic_program_timer(struct cpu *cpu)
                                      : (uint32_t)ticks_per_ms;
     uint64_t per_tick = 0;
     int use_deadline = (cpu->features & CPU_FEAT_TSC_DEADLINE) &&
-                       cpu->tsc_hz != 0;
+                       cpu->tsc_hz != 0 && !cpu_tsc_deadline_disabled();
 
     if (use_deadline)
     {

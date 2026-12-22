@@ -22,6 +22,24 @@ static volatile uint64_t s_online_mask; /* bit i set iff CPU i is ONLINE */
 static int s_want_x2apic;
 static uint32_t s_max_cpus = AX_MAX_CPUS;
 static int s_smp_disabled;
+static int s_no_tsc_deadline;
+static int s_no_hybrid;
+static int s_no_schedfg;
+
+bool cpu_tsc_deadline_disabled(void)
+{
+    return s_no_tsc_deadline != 0;
+}
+
+bool cpu_hybrid_disabled(void)
+{
+    return s_no_hybrid != 0;
+}
+
+bool cpu_schedfg_disabled(void)
+{
+    return s_no_schedfg != 0;
+}
 
 static void cpu_wrmsr(uint32_t msr, uint64_t value)
 {
@@ -222,6 +240,12 @@ void cpu_init_early(const char *cmdline)
         }
         if (cpu_cmdline_find(cmdline, "x2apic=1"))
             s_want_x2apic = 1;
+        if (cpu_cmdline_find(cmdline, "tscdeadline=0"))
+            s_no_tsc_deadline = 1;
+        if (cpu_cmdline_find(cmdline, "hybrid=0"))
+            s_no_hybrid = 1;
+        if (cpu_cmdline_find(cmdline, "schedfg=0"))
+            s_no_schedfg = 1;
     }
 
     /* GS base = &cpu: kernel-mode %gs:0 reads reach this CPU's storage.
