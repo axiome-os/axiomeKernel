@@ -1219,9 +1219,14 @@ static uint32_t sched_choose_cpu_for(struct thread *t)
         if (pack_count > 0)
             return pack;
     }
-    /* Least loaded, preferring the core-type class when one exists. */
+    /* Least loaded, preferring the core-type class when one exists.
+       Equal load breaks toward a CPU sharing the previous CPU's cache
+       (same core, then same package), never blindly toward the lowest
+       id: a woken thread should keep its cache, not bounce between
+       equally loaded queues. */
     uint32_t best = 0;
     int best_count = -1;
+    int best_rank = -1;
     int have_pref = 0;
     for (uint32_t i = 0; i < n; i++)
     {
@@ -1237,9 +1242,19 @@ static uint32_t sched_choose_cpu_for(struct thread *t)
         if (have_pref && !core_pref_ok(t, i))
             continue;
         int c = rq_runnable_count(&g_cpus[i]);
-        if (best_count < 0 || c < best_count)
+        int rank = 0;
+        if (prev >= 0 && (uint32_t)prev < n)
+        {
+            if (g_cpus[i].phys_core_id == g_cpus[prev].phys_core_id)
+                rank = 2;
+            else if (g_cpus[i].package_id == g_cpus[prev].package_id)
+                rank = 1;
+        }
+        if (best_count < 0 || c < best_count ||
+            (c == best_count && rank > best_rank))
         {
             best_count = c;
+            best_rank = rank;
             best = i;
         }
     }
@@ -3008,7 +3023,12 @@ void sched_wake(struct thread *t)
         else
         {
             uint32_t to = sched_choose_cpu_for(t);
-            if (to != (uint32_t)t->cpu_id)
+            /* Move only for a strict improvement (the old wake policy).
+               Without the load comparison, lowest-id tie-breaking pulled
+               every woken thread to CPU0 and then bounced it back:
+               constant migrations, cold caches on each wake. */
+            if (to != (uint32_t)t->cpu_id &&
+                rq_runnable_count(&g_cpus[to]) < rq_runnable_count(cpu))
                 sched_migrate_to(t, to);
         }
         cpu = &g_cpus[t->cpu_id];
