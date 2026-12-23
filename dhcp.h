@@ -9,4 +9,7 @@
    by NIC drivers after the interface comes up (see e1000 module). */
 int dhcp_start(struct netdev *dev);
 
+/* Non-zero while a DHCP transaction is in progress (for diagnostics). */
+int dhcp_running(void);
+
 #endif

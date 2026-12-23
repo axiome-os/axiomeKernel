@@ -337,3 +337,8 @@ int dhcp_start(struct netdev *dev)
     sched_spawn(dhcp_thread, dev, "dhcp");
     return 0;
 }
+
+int dhcp_running(void)
+{
+    return g_dhcp_running;
+}
