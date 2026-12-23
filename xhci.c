@@ -336,6 +336,15 @@ struct xhci_device {
     uint32_t block_size;
     uint64_t block_count;
     uint32_t msc_tag;
+    /* USB identity from the device descriptor, and the MSC quirks matched
+       from it (see s_msc_quirks). */
+    uint16_t usb_vid;
+    uint16_t usb_pid;
+    uint32_t msc_quirks;
+    /* Last sense data, from REQUEST SENSE (SPC fixed format). */
+    uint8_t msc_sense_key;
+    uint8_t msc_sense_asc;
+    uint8_t msc_sense_ascq;
     struct xhci_mutex bot_mutex;   /* serializes whole BOT transactions */
     struct block_dev blk;
     struct device *blk_dev;
@@ -1627,9 +1636,42 @@ static int xhci_bulk_transfer(struct xhci_device *dev, struct xhci_ring *ring,
     return rc;
 }
 
-static void msc_delay(void)
+/* MSC compatibility quirks, matched on the USB identity. Silicon Motion
+   controllers can come up with a generic "USB MEMORY BAR" identity; the
+   drive still works (Windows mounts it), but it is slow to become ready
+   and dislikes aggressive resets. The sense handling is generic; these
+   flags only tune timing and recovery. */
+#define MSC_Q_SLOW_INIT    (1u << 0)   /* settle after SET_CONFIGURATION */
+#define MSC_Q_LONG_READY   (1u << 1)   /* longer TEST UNIT READY budget */
+#define MSC_Q_START_UNIT   (1u << 2)   /* START UNIT once when NOT READY */
+#define MSC_Q_NO_BOT_RESET (1u << 3)   /* skip Bulk-Only Mass Storage Reset */
+#define MSC_Q_NO_FLUSH     (1u << 4)   /* skip SYNCHRONIZE CACHE */
+
+struct msc_quirk {
+    uint16_t vid;
+    uint16_t pid;
+    uint32_t flags;
+    const char *name;
+};
+
+static const struct msc_quirk s_msc_quirks[] = {
+    { 0x090c, 0x3265, MSC_Q_SLOW_INIT | MSC_Q_LONG_READY | MSC_Q_START_UNIT, "smi-generic" },
+    { 0x090c, 0x3267, MSC_Q_SLOW_INIT | MSC_Q_LONG_READY | MSC_Q_START_UNIT, "smi-generic" },
+    { 0x090c, 0x3259, MSC_Q_SLOW_INIT | MSC_Q_LONG_READY | MSC_Q_START_UNIT, "smi-generic" },
+    { 0x090c, 0x3000, MSC_Q_SLOW_INIT | MSC_Q_LONG_READY | MSC_Q_START_UNIT, "smi-generic" },
+};
+
+static void msc_apply_quirks(struct xhci_device *dev)
 {
-    xhci_mdelay(20);
+    dev->msc_quirks = 0;
+    for (size_t i = 0; i < sizeof(s_msc_quirks) / sizeof(s_msc_quirks[0]); i++) {
+        if (s_msc_quirks[i].vid != dev->usb_vid || s_msc_quirks[i].pid != dev->usb_pid)
+            continue;
+        dev->msc_quirks = s_msc_quirks[i].flags;
+        printk("xHCI: MSC quirk '%s' for %04x:%04x\n",
+               s_msc_quirks[i].name, dev->usb_vid, dev->usb_pid);
+        return;
+    }
 }
 
 /* BOT Reset Recovery (BOT spec 5.3.4): Bulk-Only Mass Storage Reset,
@@ -1642,10 +1684,14 @@ static void msc_delay(void)
    and stall conditions). Best-effort. */
 static void msc_bot_reset(struct xhci_device *dev, int do_clear)
 {
-    int rc = control_transfer(dev, 0x21, 0xFF, 0, dev->interface, 0, 0);
-    if (rc != 0)
-        printk("xHCI: BOT reset req rc=%d clear=%d\n", rc, do_clear);
-    xhci_mdelay(60);   /* device completes its internal BOT reset here */
+    /* The quirk table can suppress the class reset: some SMI controllers
+       answer it by dropping off the bus or re-entering their bootloader. */
+    if (!(dev->msc_quirks & MSC_Q_NO_BOT_RESET)) {
+        int rc = control_transfer(dev, 0x21, 0xFF, 0, dev->interface, 0, 0);
+        if (rc != 0)
+            printk("xHCI: BOT reset req rc=%d clear=%d\n", rc, do_clear);
+        xhci_mdelay(60);   /* device completes its internal BOT reset here */
+    }
     if (!do_clear)
         return;
     clear_feature_endpoint_halt(dev, dev->bulk_in_ep, 1);
@@ -1776,16 +1822,62 @@ static int msc_inquiry(struct xhci_device *dev)
     return r;
 }
 
+/* REQUEST SENSE: fetch the sense data left by the last failed command and
+   remember it. The read itself clears a pending UNIT ATTENTION condition,
+   which is why retrying TEST UNIT READY without it can spin forever on a
+   device that is merely waiting to be asked. */
+static int msc_request_sense(struct xhci_device *dev)
+{
+    uint8_t cdb[16] = {0};
+    uint8_t buf[18];
+    cdb[0] = 0x03;
+    cdb[4] = sizeof(buf);
+    memset(buf, 0, sizeof(buf));
+    dev->msc_sense_key = 0;
+    dev->msc_sense_asc = 0;
+    dev->msc_sense_ascq = 0;
+    int r = msc_bot(dev, cdb, 6, sizeof(buf), 1, buf);
+    if (r < 0)
+        return r;
+    dev->msc_sense_key = buf[2] & 0x0f;
+    dev->msc_sense_asc = buf[12];
+    dev->msc_sense_ascq = buf[13];
+    printk("xHCI: MSC sense key=0x%x asc=0x%02x ascq=0x%02x\n",
+           dev->msc_sense_key, dev->msc_sense_asc, dev->msc_sense_ascq);
+    return 0;
+}
+
+#define MSC_READY_POLL_MS     50
+#define MSC_READY_TRIES      40   /* ~2 s */
+#define MSC_READY_TRIES_LONG 200  /* ~10 s, quirked slow devices */
+
 static int msc_test_unit_ready(struct xhci_device *dev)
 {
     uint8_t cdb[16] = {0};
+    int tries = (dev->msc_quirks & MSC_Q_LONG_READY) ? MSC_READY_TRIES_LONG
+                                                    : MSC_READY_TRIES;
+    int started = 0;
     cdb[0] = 0x00;
-    for (int i = 0; i < 20; i++) {
+    for (int i = 0; i < tries; i++) {
         int r = msc_bot(dev, cdb, 6, 0, 0, 0);
         if (r == 0)
             return 0;
-        msc_delay();
+        if (r <= -100 && msc_request_sense(dev) == 0) {
+            if (dev->msc_sense_key == 0x3)   /* MEDIUM ERROR: give up */
+                return -1;
+            if ((dev->msc_quirks & MSC_Q_START_UNIT) && !started &&
+                dev->msc_sense_key == 0x2) {  /* NOT READY: spin it up once */
+                uint8_t start[16] = {0};
+                start[0] = 0x1b;
+                start[4] = 0x01;   /* START=1, LOEJ=0 */
+                msc_bot(dev, start, 6, 0, 0, 0);
+                started = 1;
+            }
+        }
+        xhci_mdelay(MSC_READY_POLL_MS);
     }
+    printk("xHCI: MSC never ready (last sense 0x%x/0x%02x/0x%02x)\n",
+           dev->msc_sense_key, dev->msc_sense_asc, dev->msc_sense_ascq);
     return -1;
 }
 
@@ -1952,6 +2044,8 @@ static int xhci_block_flush(struct block_dev *bd)
     struct xhci_device *dev = (struct xhci_device *)bd->priv;
     if (!dev || !dev->active || dev->dev_type != DEV_TYPE_MSC)
         return -1;
+    if (dev->msc_quirks & MSC_Q_NO_FLUSH)
+        return 0;
     uint8_t cdb[10];
     memset(cdb, 0, sizeof(cdb));
     cdb[0] = 0x35; /* SYNCHRONIZE CACHE(10): LBA=0, blocks=0 (flush all) */
@@ -2043,6 +2137,9 @@ static int configure_msc(struct xhci_device *dev)
         return -1;
     if (control_transfer(dev, 0x00, 9, dev->configuration, 0, 0, 0) < 0)
         return -1;
+
+    if (dev->msc_quirks & MSC_Q_SLOW_INIT)
+        xhci_mdelay(300);
 
     /* Bulk-Only Transport: reset (class request) is optional; we skip it
        and go straight to SCSI initialization. Some devices require it, but
@@ -2626,6 +2723,8 @@ static int xhci_enumerate_port(struct xhci_controller *c, uint8_t port)
                (unsigned)(dev_desc_try[8] | (dev_desc_try[9] << 8)),
                (unsigned)(dev_desc_try[10] | (dev_desc_try[11] << 8)),
                dev_desc_try[4], dev_desc_try[5], dev_desc_try[6]);
+        dev->usb_vid = (uint16_t)(dev_desc_try[8] | (dev_desc_try[9] << 8));
+        dev->usb_pid = (uint16_t)(dev_desc_try[10] | (dev_desc_try[11] << 8));
         uint16_t tot = cfg_head_try[2] | ((uint16_t)cfg_head_try[3] << 8);
         if (tot >= 9 && tot <= 512) {
             uint8_t cfg_try[512];
@@ -2646,6 +2745,7 @@ static int xhci_enumerate_port(struct xhci_controller *c, uint8_t port)
         if (configure_hid(dev) == 0) { queue_interrupt(dev); queue_interrupt_ep(dev, 1); return 0; }
         printk("xHCI: controller port %u HID configure failed\n", port);
     } else if (is_msc) {
+        msc_apply_quirks(dev);
         if (configure_msc(dev) == 0) return 0;
         printk("xHCI: controller port %u MSC configure failed\n", port);
     } else if (is_hub) {
