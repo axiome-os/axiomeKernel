@@ -109,15 +109,6 @@ struct tcp_sock {
     struct tcp_seg *tx_queue;
     int tx_queue_len;
 
-    /* Per-socket recursive mutex: serializes RX/tick/send/close
-       queue+state mutation. Recursive because loopback delivery
-       nests tcp_rx for the same socket inside tcp_send_seg.
-       Zero-initialized by tcp_alloc_sock's memset. */
-    struct {
-        mutex_t m;
-        struct thread *owner;
-        int depth;
-    } mutex;
     /* Listen backlog (for server mode). */
     struct tcp_sock *parent;  /* non-NULL if this is an accepted child */
     uint8_t accepted;         /* accept() has handed this child out */

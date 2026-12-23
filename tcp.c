@@ -20,41 +20,46 @@ static uint32_t g_tcp_isn;  /* initial sequence number */
    CPUs - see docs/smp.md. */
 static spinlock_t s_tcp_lock = SPINLOCK_INIT;
 
-/* Per-socket recursive sleep mutex (struct in tcp.h). The state
-   machine (RX), tick retransmits, send enqueue and close all mutate
-   tx_queue/rx_buf/state; without serialization, close-vs-tick and
-   RX-vs-tick walked and freed the same tcp_seg concurrently.
-   Recursive because loopback TCP delivery is synchronous:
-   tcp_send -> send_seg -> peer rx -> ACK rx on THIS socket nests on
-   the same thread. */
+/* One recursive sleep mutex serializes the whole TCP state machine.
+   Per-socket mutexes deadlocked: loopback delivery nests RX for the
+   peer socket inside a send, so thread 1 could hold socket A and want
+   B while thread 2 held B and wanted A (classic ABBA). A single lock
+   makes that impossible; the state machine is documented as not
+   SMP-scalable anyway (docs/smp.md). Recursive because the nesting
+   above re-enters the same lock on the same thread. */
+static mutex_t g_tcp_mutex;
+static struct thread *g_tcp_owner;
+static int g_tcp_depth;
 
 static void tcp_sock_lock(struct tcp_sock *ts)
 {
+    (void)ts;
     struct thread *me = sched_current();
     if (!me)
         me = (struct thread *)(uintptr_t)1;
-    if (__atomic_load_n(&ts->mutex.owner, __ATOMIC_ACQUIRE) == me)
+    if (__atomic_load_n(&g_tcp_owner, __ATOMIC_ACQUIRE) == me)
     {
-        ts->mutex.depth++;
+        g_tcp_depth++;
         return;
     }
-    mutex_lock(&ts->mutex.m);
-    __atomic_store_n(&ts->mutex.owner, me, __ATOMIC_RELEASE);
-    ts->mutex.depth = 1;
+    mutex_lock(&g_tcp_mutex);
+    __atomic_store_n(&g_tcp_owner, me, __ATOMIC_RELEASE);
+    g_tcp_depth = 1;
 }
 
 static void tcp_sock_unlock(struct tcp_sock *ts)
 {
+    (void)ts;
     struct thread *me = sched_current();
     if (!me)
         me = (struct thread *)(uintptr_t)1;
-    if (__atomic_load_n(&ts->mutex.owner, __ATOMIC_ACQUIRE) != me)
+    if (__atomic_load_n(&g_tcp_owner, __ATOMIC_ACQUIRE) != me)
         return;
-    if (--ts->mutex.depth == 0)
+    if (--g_tcp_depth == 0)
     {
-        __atomic_store_n(&ts->mutex.owner, (struct thread *)0,
+        __atomic_store_n(&g_tcp_owner, (struct thread *)0,
                          __ATOMIC_RELEASE);
-        mutex_unlock(&ts->mutex.m);
+        mutex_unlock(&g_tcp_mutex);
     }
 }
 
@@ -618,13 +623,24 @@ int tcp_close(int sock)
     if (sock < 0 || sock >= TCP_SOCK_MAX) return -1;
     struct tcp_sock *slot = &g_tcp_socks[sock];
 
+    /* Check liveness under the slot lock, then DROP it before taking
+       the sleepable TCP mutex: holding a spinlock with IRQs off while
+       waiting on a mutex stalls timer ticks (watchdog "cpu0 timer
+       ticks stalled") whenever the mutex is contended. */
     unsigned long flags = spin_lock_irq(&s_tcp_lock);
     if (!slot->in_use)
     {
         spin_unlock_irq(&s_tcp_lock, flags);
         return -1;
     }
+    spin_unlock_irq(&s_tcp_lock, flags);
+
     tcp_sock_lock(slot);
+    if (!slot->in_use)
+    {
+        tcp_sock_unlock(slot);
+        return -1;
+    }
     int st = slot->state;
     struct thread *waiter = slot->wait_recv;
     slot->wait_recv = 0;
@@ -632,6 +648,7 @@ int tcp_close(int sock)
     if (st == TCP_STATE_LISTEN)
     {
         /* Detach children (they become independent) and free now. */
+        flags = spin_lock_irq(&s_tcp_lock);
         for (int i = 0; i < TCP_SOCK_MAX; i++)
             if (g_tcp_socks[i].parent == slot)
                 g_tcp_socks[i].parent = 0;
@@ -649,7 +666,6 @@ int tcp_close(int sock)
     if (!closing)
     {
         /* CLOSED/SYN_SENT/SYN_RECEIVED: abortive close, free now. */
-        spin_unlock_irq(&s_tcp_lock, flags);
         tcp_free_slot(slot);
         tcp_sock_unlock(slot);
         if (waiter) sched_wake(waiter);
@@ -676,7 +692,6 @@ int tcp_close(int sock)
         slot->snd_nxt = tcp_seq_add(slot->snd_nxt, 1);
     }
     tcp_arm_close_deadline(slot);
-    spin_unlock_irq(&s_tcp_lock, flags);
     tcp_sock_unlock(slot);
 
     if (st == TCP_STATE_ESTABLISHED || st == TCP_STATE_CLOSE_WAIT)
