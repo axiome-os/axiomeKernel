@@ -28,8 +28,18 @@ struct netdev {
     netdev_tx_fn tx;         /* driver-supplied TX entry point */
     void       *priv;        /* driver-private data (e.g. e1000_softc) */
     int         stopped;     /* TX queue stopped by the driver (flow control) */
+    int         admin_down;  /* administratively down: no RX/TX/routing */
     volatile int live;       /* registered + usable (0 during teardown) */
     struct netdev *next;
+
+    /* Statistics, updated on the RX/TX paths (see netdev_rx_poll and
+       ethernet_send). 64-bit so they never wrap in practice. */
+    uint64_t    rx_packets;
+    uint64_t    rx_bytes;
+    uint64_t    rx_dropped;
+    uint64_t    tx_packets;
+    uint64_t    tx_bytes;
+    uint64_t    tx_errors;
 };
 
 /* Register a network device.  Returns 0 on success. */
@@ -48,6 +58,9 @@ struct netdev *netdev_find(const char *name);
 
 /* Return first registered device (for iteration). */
 struct netdev *netdev_first(void);
+
+/* Enumerate live devices into `out` (up to `max`). Returns the count. */
+int netdev_enumerate(struct netdev **out, int max);
 
 /* Route selection: pick the device whose subnet contains `dst` (so loopback
    traffic uses "lo" and not the NIC).  Falls back to the first device. */

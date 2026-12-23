@@ -105,16 +105,30 @@ struct netdev *netdev_first(void)
 
 struct netdev *netdev_for_ip(ip4_addr_t dst)
 {
-    /* Skip dead devices and unconfigured ones (ip/mask 0 matched every
-       destination, shadowing real routes until DHCP completed). */
+    /* Skip dead devices, administratively down interfaces and
+       unconfigured ones (ip/mask 0 matched every destination,
+       shadowing real routes until DHCP completed). */
     for (struct netdev *d = g_netdevs; d; d = d->next)
-        if (d->live && d->netmask &&
+        if (d->live && !d->admin_down && d->netmask &&
             (dst & d->netmask) == (d->ip & d->netmask))
             return d;
     for (struct netdev *d = g_netdevs; d; d = d->next)
-        if (d->live)
+        if (d->live && !d->admin_down)
             return d;
     return 0;
+}
+
+int netdev_enumerate(struct netdev **out, int max)
+{
+    int n = 0;
+    for (struct netdev *d = g_netdevs; d; d = d->next)
+        if (d->live)
+        {
+            if (n < max)
+                out[n] = d;
+            n++;
+        }
+    return n;
 }
 
 static int netdev_is_loopback(const struct netdev *d)
@@ -125,7 +139,7 @@ static int netdev_is_loopback(const struct netdev *d)
 struct netdev *netdev_up(void)
 {
     for (struct netdev *d = g_netdevs; d; d = d->next)
-        if (d->live && d->ip != 0 && !netdev_is_loopback(d))
+        if (d->live && !d->admin_down && d->ip != 0 && !netdev_is_loopback(d))
             return d;
     return 0;
 }
@@ -175,9 +189,21 @@ extern void ethernet_rx(struct netdev *dev, struct mbuf *m);
 
 void netdev_rx_poll(struct netdev *dev, struct mbuf *m)
 {
+    if (!m)
+        return;
+    if (dev->admin_down)
+    {
+        dev->rx_dropped++;
+        mbuf_free(m);
+        return;
+    }
+    dev->rx_packets++;
+    dev->rx_bytes += mbuf_total_len(m);
     netdev_rx_coalesce(&m);
     if (m)
         ethernet_rx(dev, m);
+    else
+        dev->rx_dropped++;
 }
 
 void net_init(void)

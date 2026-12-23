@@ -42,7 +42,7 @@ int ethernet_send(struct netdev *dev, const uint8_t *dst,
     /* Update the first mbuf to represent the whole chain. */
     size_t total = mbuf_total_len(hdr_m);
 
-    if (!dev->live)
+    if (!dev->live || dev->admin_down)
     {
         mbuf_free(hdr_m);
         return -1;
@@ -52,10 +52,18 @@ int ethernet_send(struct netdev *dev, const uint8_t *dst,
         if (!module_try_get(mod))
         {
             mbuf_free(hdr_m);
+            dev->tx_errors++;
             return -1;
         }
         int r = dev->tx(dev, hdr_m);
         module_put(mod);
+        if (r == 0)
+        {
+            dev->tx_packets++;
+            dev->tx_bytes += total;
+        }
+        else
+            dev->tx_errors++;
         return r;
     }
 }
