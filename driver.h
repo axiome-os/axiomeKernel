@@ -64,6 +64,7 @@ void driver_init(void);
 void sata_driver_init(void);
 void nvme_driver_init(void);
 void virtio_net_driver_init(void);
+void rtl8168_driver_init(void);
 
 /* DRM/KMS/GEM core (kernel/drm/drm.c). Wraps GOP as a KMS device,
    registers /dev/dri/card0. */

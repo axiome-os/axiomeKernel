@@ -617,6 +617,7 @@ void driver_init(void)
     sata_driver_init();
     nvme_driver_init();
     virtio_net_driver_init();
+    rtl8168_driver_init();
 
     /* Static character devices (no PCI dependence). File-scope statics:
        the old kmalloc'd registrations could silently vanish when the

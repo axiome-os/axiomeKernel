@@ -199,3 +199,28 @@ isr_vnet3:
     push 0
     push 0x43
     jmp isr_common
+
+/* Realtek RTL8168 NIC: one vector per controller instance (0x50-0x53). */
+.global isr_rtl8168_0
+isr_rtl8168_0:
+    push 0
+    push 0x50
+    jmp isr_common
+
+.global isr_rtl8168_1
+isr_rtl8168_1:
+    push 0
+    push 0x51
+    jmp isr_common
+
+.global isr_rtl8168_2
+isr_rtl8168_2:
+    push 0
+    push 0x52
+    jmp isr_common
+
+.global isr_rtl8168_3
+isr_rtl8168_3:
+    push 0
+    push 0x53
+    jmp isr_common
