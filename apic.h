@@ -37,6 +37,8 @@ void apic_timer_tick(void);
  * next periodic tick). No-op unless the CPU is in TSC-deadline mode;
  * runs on the CPU it programs. */
 void apic_timer_wake_at_ns(uint64_t ns);
+/* Idle CPUs: push the 1 ms tick out to the balance cadence (IRQs off). */
+void apic_timer_idle_defer(void);
 uint64_t apic_get_ticks(void);
 uint64_t apic_get_ticks_per_ms(void);
 uint64_t apic_ticks_to_ns(uint64_t ticks);

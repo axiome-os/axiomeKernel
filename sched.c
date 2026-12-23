@@ -325,6 +325,12 @@ static void idle_func(void *arg)
     (void)arg;
     while (1)
     {
+        /* Nothing runs here: skip the 1 ms tick (see apic.c) so idle
+           CPUs stop waking from HLT a thousand times a second. IRQs off
+           around the read-modify-write of this CPU's deadline state. */
+        hal_cpu_irq_disable();
+        apic_timer_idle_defer();
+        hal_cpu_irq_enable();
         hal_cpu_halt();
         sched_yield();
     }
@@ -1526,6 +1532,18 @@ static void sched_balance(struct cpu *cpu, int global)
         return;
     if (!global && rq_runnable_count(cpu) > 0)
         return;
+    /* An idle CPU pulling every 4 ms makes every idle CPU scan every
+       runqueue (and take every rq lock) 250 times a second: pure lock
+       traffic against the CPU that runs the work, and under TCG each
+       cross-vCPU lock handoff stalls the holder. Wakeup placement
+       already delivers new work, so one idle pull per 32 ms is
+       enough; the global pass keeps its own 32 ms cadence. */
+    if (!global)
+    {
+        if (cpu->ticks - s_last_steal_tick[cpu->id] < STEAL_BACKOFF_TICKS)
+            return;
+        s_last_steal_tick[cpu->id] = cpu->ticks;
+    }
     if (sched_steal_move(cpu, 0, global ? 2 : 1, !global, 0))
         cpu->need_reschedule = 1;
 }

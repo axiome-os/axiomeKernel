@@ -204,6 +204,34 @@ void apic_timer_wake_at_ns(uint64_t ns)
     }
 }
 
+/* While a CPU sits in the idle loop there is nothing for the 1 ms tick to
+ * do, and every tick wakes the vCPU from HLT. At 4 CPUs that is 3000 extra
+ * host wakeups a second, and the resulting TCG vCPU lock handoffs doubled
+ * app wakeup latency (keystroke p90 119 ms at 1 CPU vs 255 ms at 4).
+ * Push the tick out to the 4 ms balance cadence instead; the next
+ * interrupt restores the 1 ms phase. Call with IRQs off. */
+#define IDLE_TICK_DEFER_NS 4000000ULL
+void apic_timer_idle_defer(void)
+{
+    struct cpu *c = cpu_current();
+    if (!c->tsc_deadline_per_tick || !c->tsc_hz)
+        return;
+    struct tsc_timer t = { c->tsc_deadline_per_tick, c->next_deadline,
+                           c->oneshot_deadline };
+    uint64_t out = 0;
+    if (tsc_timer_idle_defer(&t, rdtsc(),
+                            tsc_cycles_from_ns(IDLE_TICK_DEFER_NS, c->tsc_hz),
+                            &out))
+    {
+        c->next_deadline = t.next_deadline;
+        c->oneshot_deadline = t.oneshot_deadline;
+        wrmsr(IA32_TSC_DEADLINE_MSR, out);
+        /* Credit the skipped ticks so the 4 ms / 32 ms balance gates keep
+           their wall-clock cadence. */
+        c->ticks += IDLE_TICK_DEFER_NS / 1000000ULL - 1;
+    }
+}
+
 /* Measure the real tick->ns conversion factor against the PIT once IRQs are
    live. We cannot assume each timer ISR firing is exactly 1 ms of real time:
    the APIC timer's actual period depends on the bus clock / divider and can

@@ -65,4 +65,23 @@ static inline uint64_t tsc_timer_tick(struct tsc_timer *t, uint64_t now)
     return next;
 }
 
+/* Idle defer: an idle CPU has no runnable work, so the 1 ms tick only
+ * wakes it from HLT. Push the periodic deadline out to at least `gap`
+ * from `now`, leaving an armed early wake (a sleeper's deadline) alone.
+ * Returns 1 and stores the deadline to write when the timer moved; the
+ * next interrupt re-establishes the 1 ms phase from the new deadline. */
+static inline int tsc_timer_idle_defer(struct tsc_timer *t, uint64_t now,
+                                      uint64_t gap, uint64_t *out)
+{
+    if (!t->per_tick || t->oneshot_deadline)
+        return 0; /* periodic mode, or a sleeper is waiting for its wake */
+    uint64_t want = now + gap;
+    if (want <= t->next_deadline)
+        return 0;
+    t->next_deadline = want;
+    if (out)
+        *out = want;
+    return 1;
+}
+
 #endif
