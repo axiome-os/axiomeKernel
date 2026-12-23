@@ -21,6 +21,7 @@
 #include "socket.h"
 #include "dns.h"
 #include "icmp.h"
+#include "ntp.h"
 #include "security.h"
 #include "tls.h"
 #include "random.h"
@@ -2145,6 +2146,22 @@ static uint64_t sys_socket_accept(uint64_t a1, uint64_t a2, uint64_t a3, uint64_
 }
 
 /* ---- DNS / ICMP services (Phase 13) ---- */
+
+static uint64_t sys_ntp_sync(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
+{
+    (void)a5; (void)a6;
+    int64_t offset = 0;
+    int r = ntp_sync((ip4_addr_t)a1, (uint16_t)a2, (uint32_t)a3, &offset);
+    if (r != 0)
+        return (uint64_t)-EIO;
+    if (a4)
+    {
+        long cr = copy_to_user((void *)a4, &offset, sizeof(offset));
+        if (cr < 0)
+            return (uint64_t)cr;
+    }
+    return 0;
+}
 
 static uint64_t sys_dns_resolve(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
@@ -4335,6 +4352,7 @@ static syscall_fn syscall_table[] = {
     [SYS_SOCKET_GETSOCKNAME] = sys_socket_getsockname,
     /* DNS / ICMP services (Phase 13) */
     [SYS_DNS_RESOLVE]   = sys_dns_resolve,
+    [SYS_NTP_SYNC]      = sys_ntp_sync,
     [SYS_PING]          = sys_ping,
     [SYS_GETUID]  = sys_getuid,
     [SYS_GETEUID] = sys_geteuid,
