@@ -67,6 +67,36 @@ static int tcp_seq_leq(uint32_t a, uint32_t b)
     return (int32_t)(b - a) >= 0;
 }
 
+static uint32_t tcp_now_ms(void)
+{
+    return (uint32_t)(clock_mono_ns() / 1000000ULL);
+}
+
+/* RFC 6298 RTT estimator. Feed one sample from a segment that was never
+   retransmitted (Karn's algorithm), then recompute the RTO. */
+static void tcp_rtt_sample(struct tcp_sock *ts, uint32_t rtt_ms)
+{
+    if (rtt_ms == 0)
+        rtt_ms = 1;
+    if (ts->srtt_ms == 0)
+    {
+        ts->srtt_ms = rtt_ms;
+        ts->rttvar_ms = rtt_ms / 2;
+    }
+    else
+    {
+        int32_t delta = (int32_t)rtt_ms - (int32_t)ts->srtt_ms;
+        uint32_t abs_delta = delta < 0 ? (uint32_t)-delta : (uint32_t)delta;
+        ts->rttvar_ms = (3 * ts->rttvar_ms + abs_delta) / 4;
+        ts->srtt_ms = (7 * ts->srtt_ms + rtt_ms) / 8;
+    }
+
+    uint32_t rto = ts->srtt_ms + 4 * ts->rttvar_ms;
+    if (rto < TCP_MIN_RTO_MS) rto = TCP_MIN_RTO_MS;
+    if (rto > TCP_MAX_RTO_MS) rto = TCP_MAX_RTO_MS;
+    ts->rto_ms = rto;
+}
+
 /* Block until `pred` turns true.  Busy-waits with sched_yield() (the same
    pattern tty.c uses) instead of suspending inside a syscall, so the main
    thread keeps polling the NIC.  `timeout_ms == (uint64_t)-1` waits forever. */
@@ -102,6 +132,17 @@ static int pred_tcp_acked(void *arg)
     return tcp_seq_leq(wa->target, wa->ts->snd_una);
 }
 
+/* True when the send window (min of congestion and peer window) has room. */
+static int pred_tcp_writable(void *arg)
+{
+    struct tcp_sock *ts = (struct tcp_sock *)arg;
+    if (ts->state != TCP_STATE_ESTABLISHED)
+        return 1;
+    uint32_t inflight = ts->snd_nxt - ts->snd_una;
+    uint32_t wnd = ts->cwnd < ts->snd_wnd ? ts->cwnd : ts->snd_wnd;
+    return inflight < wnd;
+}
+
 static int pred_tcp_accept(void *arg)
 {
     struct tcp_sock *parent = (struct tcp_sock *)arg;
@@ -118,7 +159,8 @@ static int pred_tcp_accept(void *arg)
 static int pred_tcp_recv(void *arg)
 {
     struct tcp_sock *ts = (struct tcp_sock *)arg;
-    return ts->rx_len > 0 || ts->state != TCP_STATE_ESTABLISHED;
+    return ts->rx_len > 0 || ts->rd_closed ||
+           ts->state != TCP_STATE_ESTABLISHED;
 }
 
 static struct tcp_sock *tcp_alloc_sock(void)
@@ -134,6 +176,9 @@ static struct tcp_sock *tcp_alloc_sock(void)
             g_tcp_socks[i].state = TCP_STATE_CLOSED;
             g_tcp_socks[i].rcv_wnd = TCP_WND_SIZE;
             g_tcp_socks[i].snd_wnd = TCP_WND_SIZE;
+            g_tcp_socks[i].rto_ms = TCP_INIT_RTO_MS;
+            g_tcp_socks[i].cwnd = TCP_INIT_CWND;
+            g_tcp_socks[i].ssthresh = TCP_WND_SIZE;
             found = &g_tcp_socks[i];
             break;
         }
@@ -409,19 +454,36 @@ int tcp_send(int sock, const void *buf, size_t len)
 {
     if (sock < 0 || sock >= TCP_SOCK_MAX) return -1;
     struct tcp_sock *ts = &g_tcp_socks[sock];
-    if (!ts->in_use || ts->state != TCP_STATE_ESTABLISHED)
+    if (!ts->in_use || ts->state != TCP_STATE_ESTABLISHED || ts->wr_closed)
         return -1;
 
     size_t sent = 0;
     const uint8_t *p = (const uint8_t *)buf;
 
-    while (sent < len)
+    while (sent < len && ts->state == TCP_STATE_ESTABLISHED)
     {
+        tcp_sock_lock(ts);
+        /* Respect the send window (min of congestion and peer window):
+           pipeline segments instead of stop-and-wait per segment. */
+        uint32_t inflight = ts->snd_nxt - ts->snd_una;
+        uint32_t wnd = ts->cwnd < ts->snd_wnd ? ts->cwnd : ts->snd_wnd;
+        if (inflight >= wnd)
+        {
+            tcp_sock_unlock(ts);
+            if (tcp_wait_for(pred_tcp_writable, ts, 10000) != 0)
+                return (int)sent;
+            continue;
+        }
+
         size_t chunk = len - sent;
         if (chunk > TCP_MSS) chunk = TCP_MSS;
 
         struct mbuf *m = mbuf_alloc0();
-        if (!m) return (int)sent;
+        if (!m)
+        {
+            tcp_sock_unlock(ts);
+            return (int)sent;
+        }
         memcpy(m->data + m->data_off, p + sent, chunk);
         m->len = chunk;
 
@@ -434,8 +496,9 @@ int tcp_send(int sock, const void *buf, size_t len)
             if (!seg->m) { kfree(seg); seg = 0; }
         }
 
+        /* seq is read under the lock: with several segments in flight
+           two senders on the same socket would otherwise duplicate it. */
         uint32_t seq = ts->snd_nxt;
-        tcp_sock_lock(ts);
         /* Advance snd_nxt and enqueue the retransmit copy BEFORE
            transmitting, in sequence order (tail append). The old
            code sent first - on loopback the peer's ACK was processed
@@ -448,7 +511,7 @@ int tcp_send(int sock, const void *buf, size_t len)
         {
             seg->seq = seq;
             seg->len = chunk;
-            seg->rexmit_time = (uint32_t)(clock_mono_ns() / 1000000ULL);
+            seg->rexmit_time = tcp_now_ms();
             seg->rexmit_count = 0;
             seg->next = 0;
             if (!ts->tx_queue)
@@ -460,6 +523,8 @@ int tcp_send(int sock, const void *buf, size_t len)
                 tail->next = seg;
             }
             ts->tx_queue_len++;
+            if (ts->tx_queue_len == 1)
+                ts->rtx_at_ms = tcp_now_ms() + ts->rto_ms;
         }
 
         int r = tcp_send_seg(ts, TCP_ACK | TCP_PSH, seq, ts->rcv_nxt,
@@ -490,21 +555,17 @@ int tcp_send(int sock, const void *buf, size_t len)
             return (int)sent;
         }
         tcp_sock_unlock(ts);
+        sent += chunk;
+    }
 
-        /* Wait for the peer to ACK up to seq+chunk. On timeout the
-           peer is gone: stop instead of piling more chunks into the
-           retransmit queue (the old code ignored the result). */
+    /* Keep blocking-send semantics: return only once the bytes handed
+       to the stack are ACKed (or the connection dies / times out). */
+    if (sent > 0 && ts->state == TCP_STATE_ESTABLISHED)
+    {
         struct tcp_wait_ack wa;
         wa.ts = ts;
-        wa.target = tcp_seq_add(seq, chunk);
-        int wr = tcp_wait_for(pred_tcp_acked, &wa, 10000);
-        if (wr != 0)
-        {
-            sent += chunk;
-            break;
-        }
-
-        sent += chunk;
+        wa.target = ts->snd_nxt;
+        tcp_wait_for(pred_tcp_acked, &wa, 10000);
     }
     return (int)sent;
 }
@@ -626,6 +687,63 @@ int tcp_close(int sock)
     if (waiter)
         sched_wake(waiter);
     return 0;
+}
+
+int tcp_shutdown(int sock, int how)
+{
+    if (sock < 0 || sock >= TCP_SOCK_MAX) return -1;
+    struct tcp_sock *ts = &g_tcp_socks[sock];
+    if (!ts->in_use) return -1;
+
+    int send_fin = 0;
+    struct tcp_sock snap;
+    tcp_sock_lock(ts);
+
+    if (how == 0 || how == 2)   /* SHUT_RD */
+    {
+        ts->rd_closed = 1;
+        if (ts->wait_recv)
+        {
+            sched_wake(ts->wait_recv);
+            ts->wait_recv = 0;
+        }
+    }
+
+    if (how == 1 || how == 2)   /* SHUT_WR: send FIN, keep reading */
+    {
+        ts->wr_closed = 1;
+        if (ts->state == TCP_STATE_ESTABLISHED)
+        {
+            snap = *ts;
+            tcp_enter_state(ts, TCP_STATE_FIN_WAIT_1);
+            ts->snd_nxt = tcp_seq_add(ts->snd_nxt, 1);
+            tcp_arm_close_deadline(ts);
+            send_fin = 1;
+        }
+        else if (ts->state == TCP_STATE_CLOSE_WAIT)
+        {
+            snap = *ts;
+            tcp_enter_state(ts, TCP_STATE_LAST_ACK);
+            ts->snd_nxt = tcp_seq_add(ts->snd_nxt, 1);
+            tcp_arm_close_deadline(ts);
+            send_fin = 1;
+        }
+    }
+    tcp_sock_unlock(ts);
+
+    if (send_fin)
+        tcp_send_seg(&snap, TCP_ACK | TCP_FIN, snap.snd_nxt, snap.rcv_nxt,
+                     TCP_WND_SIZE, 0);
+    return 0;
+}
+
+void tcp_local_addr(int sock, ip4_addr_t *ip, uint16_t *port)
+{
+    if (sock < 0 || sock >= TCP_SOCK_MAX) return;
+    struct tcp_sock *ts = &g_tcp_socks[sock];
+    if (!ts->in_use) return;
+    if (ip) *ip = ts->dev ? ts->dev->ip : 0;
+    if (port) *port = ts->local_port;
 }
 
 /* ---- RX: state machine ---- */
@@ -814,22 +932,110 @@ void tcp_rx(struct netdev *dev, ip4_addr_t src, ip4_addr_t dst, struct mbuf *m)
         if ((flags & TCP_ACK) && tcp_seq_leq(ack, ts->snd_nxt) &&
             tcp_seq_leq(ts->snd_una, ack))
         {
-            ts->snd_una = ack;
+            uint32_t old_una = ts->snd_una;
             ts->snd_wnd = wnd;
 
-            struct tcp_seg **pp = &ts->tx_queue;
-            while (*pp)
+            if (ack != old_una)
             {
-                struct tcp_seg *seg = *pp;
-                if (tcp_seq_leq(tcp_seq_add(seg->seq, seg->len), ack))
+                ts->snd_una = ack;
+
+                struct tcp_seg **pp = &ts->tx_queue;
+                int sampled = 0;
+                while (*pp)
                 {
-                    *pp = seg->next;
-                    if (seg->m) mbuf_free(seg->m);
-                    kfree(seg);
-                    if (ts->tx_queue_len > 0) ts->tx_queue_len--;
+                    struct tcp_seg *seg = *pp;
+                    if (tcp_seq_leq(tcp_seq_add(seg->seq, seg->len), ack))
+                    {
+                        /* Karn: a retransmitted segment's ACK is
+                           ambiguous, never sample it. */
+                        if (!sampled && seg->rexmit_count == 0)
+                        {
+                            tcp_rtt_sample(ts, tcp_now_ms() - seg->rexmit_time);
+                            sampled = 1;
+                        }
+                        *pp = seg->next;
+                        if (seg->m) mbuf_free(seg->m);
+                        kfree(seg);
+                        if (ts->tx_queue_len > 0) ts->tx_queue_len--;
+                    }
+                    else
+                        pp = &seg->next;
                 }
+
+                /* Congestion window: slow start below ssthresh,
+                   congestion avoidance above (RFC 5681). */
+                uint32_t acked = ack - old_una;
+                if (ts->in_fast_recovery)
+                {
+                    if (tcp_seq_leq(ts->recover, ack))
+                    {
+                        /* Full ACK: exit recovery, deflate to ssthresh. */
+                        ts->cwnd = ts->ssthresh;
+                        ts->in_fast_recovery = 0;
+                    }
+                    else
+                    {
+                        /* Partial ACK (NewReno): another hole is
+                           outstanding at snd_una. Retransmit the new
+                           head and stay in recovery. Set cwnd before
+                           sending: loopback delivery re-enters this
+                           socket and may already have exited recovery. */
+                        ts->cwnd = ts->ssthresh + 3 * TCP_MSS;
+                        struct tcp_seg *head = ts->tx_queue;
+                        if (head)
+                        {
+                            struct mbuf *clone = head->m ? mbuf_clone(head->m) : 0;
+                            uint32_t rseq = head->seq;
+                            head->rexmit_time = tcp_now_ms();
+                            head->rexmit_count++;
+                            ts->rtx_at_ms = tcp_now_ms() + ts->rto_ms;
+                            tcp_send_seg(ts, TCP_ACK | TCP_PSH, rseq,
+                                         ts->rcv_nxt, TCP_WND_SIZE, clone);
+                        }
+                    }
+                }
+                else if (ts->cwnd < ts->ssthresh)
+                    ts->cwnd += acked < TCP_MSS ? acked : TCP_MSS;
                 else
-                    pp = &seg->next;
+                    ts->cwnd += (TCP_MSS * TCP_MSS) / ts->cwnd;
+                if (ts->cwnd > TCP_MAX_CWND) ts->cwnd = TCP_MAX_CWND;
+
+                ts->dupacks = 0;
+                /* New data ACKed: restart the retransmission timer. */
+                ts->rtx_at_ms = ts->tx_queue ? tcp_now_ms() + ts->rto_ms : 0;
+            }
+            else if (payload_len == 0 && ts->tx_queue &&
+                     !(flags & (TCP_SYN | TCP_FIN)))
+            {
+                /* Duplicate ACK: the peer is missing something. Three of
+                   them trigger fast retransmit (RFC 5681). */
+                ts->dupacks++;
+                if (ts->dupacks == 3)
+                {
+                    uint32_t flight = ts->snd_nxt - ts->snd_una;
+                    ts->ssthresh = flight / 2;
+                    if (ts->ssthresh < 2 * TCP_MSS)
+                        ts->ssthresh = 2 * TCP_MSS;
+                    ts->cwnd = ts->ssthresh + 3 * TCP_MSS;
+                    ts->in_fast_recovery = 1;
+                    ts->recover = ts->snd_nxt;
+
+                    struct tcp_seg *head = ts->tx_queue;
+                    struct mbuf *clone = head->m ? mbuf_clone(head->m) : 0;
+                    uint32_t rseq = head->seq;
+                    head->rexmit_time = tcp_now_ms();
+                    head->rexmit_count++;
+                    ts->rtx_at_ms = tcp_now_ms() + ts->rto_ms;
+                    tcp_send_seg(ts, TCP_ACK | TCP_PSH, rseq, ts->rcv_nxt,
+                                 TCP_WND_SIZE, clone);
+                }
+                else if (ts->dupacks > 3 && ts->in_fast_recovery)
+                {
+                    /* Each extra dupack means one segment left the
+                       network: inflate the window (fast recovery). */
+                    ts->cwnd += TCP_MSS;
+                    if (ts->cwnd > TCP_MAX_CWND) ts->cwnd = TCP_MAX_CWND;
+                }
             }
         }
 
@@ -974,7 +1180,6 @@ void tcp_rx(struct netdev *dev, ip4_addr_t src, ip4_addr_t dst, struct mbuf *m)
 
 void tcp_tick(uint32_t ticks_ms)
 {
-    (void)ticks_ms;
     static int syn_wait[TCP_SOCK_MAX];
     /* Retransmission check: scan all active connections. */
     for (int i = 0; i < TCP_SOCK_MAX; i++)
@@ -1037,22 +1242,32 @@ void tcp_tick(uint32_t ticks_ms)
             continue;
         }
 
-        /* Retransmit unACKed segments. Rescan from the head after
-           each send: a nested loopback ACK during tcp_send_seg may
-           have freed the segment (and its successors) we just sent. */
-        for (;;)
+        /* Retransmission timeout for the oldest unACKed segment:
+           collapse the congestion window, back off the RTO, resend the
+           head only (go-back-N is driven by cumulative ACKs). */
+        struct tcp_seg *head = ts->tx_queue;
+        if (head && ts->rtx_at_ms &&
+            (int32_t)(ticks_ms - ts->rtx_at_ms) >= 0 &&
+            head->rexmit_count < TCP_RETX_MAX)
         {
-            struct tcp_seg *seg = ts->tx_queue;
-            while (seg &&
-                   !(seg->rexmit_count < TCP_RETX_MAX &&
-                     (int)(ticks_ms - seg->rexmit_time) > TCP_RETX_MS))
-                seg = seg->next;
-            if (!seg)
-                break;
-            seg->rexmit_time = ticks_ms;
-            seg->rexmit_count++;
-            tcp_send_seg(ts, TCP_ACK | TCP_PSH, seg->seq, ts->rcv_nxt,
-                         TCP_WND_SIZE, mbuf_clone(seg->m));
+            uint32_t flight = ts->snd_nxt - ts->snd_una;
+            ts->ssthresh = flight / 2;
+            if (ts->ssthresh < 2 * TCP_MSS)
+                ts->ssthresh = 2 * TCP_MSS;
+            ts->cwnd = TCP_MSS;
+            ts->dupacks = 0;
+            ts->in_fast_recovery = 0;
+
+            ts->rto_ms *= 2;
+            if (ts->rto_ms > TCP_MAX_RTO_MS) ts->rto_ms = TCP_MAX_RTO_MS;
+            ts->rtx_at_ms = ticks_ms + ts->rto_ms;
+
+            struct mbuf *clone = head->m ? mbuf_clone(head->m) : 0;
+            uint32_t rseq = head->seq;
+            head->rexmit_time = ticks_ms;
+            head->rexmit_count++;
+            tcp_send_seg(ts, TCP_ACK | TCP_PSH, rseq, ts->rcv_nxt,
+                         TCP_WND_SIZE, clone);
         }
         tcp_sock_unlock(ts);
     }

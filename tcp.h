@@ -31,8 +31,18 @@
 #define TCP_SOCK_MAX 32
 #define TCP_WND_SIZE 65535
 #define TCP_MSS     1460
-#define TCP_RETX_MS 200
-#define TCP_RETX_MAX 5
+
+/* Retransmission timeout (RFC 6298): initial 1 s, clamped to
+   [200 ms, 60 s], exponential backoff on every timeout. */
+#define TCP_INIT_RTO_MS 1000
+#define TCP_MIN_RTO_MS  200
+#define TCP_MAX_RTO_MS  60000
+#define TCP_RETX_MAX    8
+
+/* Congestion window (RFC 5681 / RFC 6928): start at 10 MSS, never
+   below 2 MSS after a loss, cap well above the receive window. */
+#define TCP_INIT_CWND (10 * TCP_MSS)
+#define TCP_MAX_CWND  (1024 * 1024)
 
 struct tcp_hdr {
     uint16_t sport;
@@ -51,8 +61,8 @@ struct tcp_seg {
     uint32_t len;
     struct mbuf *m;        /* mbuf with the TCP payload */
     struct tcp_seg *next;
-    uint32_t rexmit_time;  /* tick count when retransmit is due */
-    int      rexmit_count;
+    uint32_t rexmit_time;  /* ms timestamp of the last transmission */
+    int      rexmit_count; /* >0 means Karn forbids an RTT sample */
 };
 
 struct tcp_sock {
@@ -73,6 +83,22 @@ struct tcp_sock {
 
     /* Send window. */
     uint32_t  snd_wnd;
+
+    /* RTT estimation and retransmission timeout (RFC 6298). */
+    uint32_t  srtt_ms;
+    uint32_t  rttvar_ms;
+    uint32_t  rto_ms;
+    uint32_t  rtx_at_ms;   /* retransmission deadline (0 = no timer armed) */
+
+    /* Congestion control (RFC 5681). */
+    uint32_t  cwnd;        /* congestion window, bytes */
+    uint32_t  ssthresh;    /* slow-start threshold, bytes */
+    uint32_t  dupacks;     /* consecutive duplicate ACKs */
+    uint32_t  recover;     /* snd_nxt when fast recovery was entered */
+    uint8_t   in_fast_recovery;
+    /* Local half-close state (shutdown(2)). */
+    uint8_t   rd_closed;
+    uint8_t   wr_closed;
 
     /* Receive buffer. */
     struct mbuf *rx_buf;
@@ -124,6 +150,12 @@ int tcp_recv(int sock, void *buf, size_t max);
 
 /* Close a TCP connection. */
 int tcp_close(int sock);
+
+/* Half-close: how is 0 (read), 1 (write) or 2 (both). SHUT_WR sends FIN. */
+int tcp_shutdown(int sock, int how);
+
+/* Local address/port bound to the socket (for getsockname). */
+void tcp_local_addr(int sock, ip4_addr_t *ip, uint16_t *port);
 
 /* Called for each TCP packet. */
 void tcp_rx(struct netdev *dev, ip4_addr_t src, ip4_addr_t dst, struct mbuf *m);
