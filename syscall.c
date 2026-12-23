@@ -1981,18 +1981,31 @@ static uint64_t sys_socket_connect(uint64_t a1, uint64_t a2, uint64_t a3, uint64
     return (uint64_t)sock_connect((int)a1, (const struct sockaddr *)&sin, addrlen);
 }
 
-static uint64_t sys_socket_send(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
+static uint64_t socket_send_common(uint64_t fd, uint64_t ubuf, uint64_t len_arg,
+                                   uint64_t uaddr, uint64_t addrlen)
 {
-    (void)a4; (void)a5;
-    size_t len = (size_t)a3;
-    if (len && !user_range_ok((uint64_t)a2, len, 0))
+    size_t len = (size_t)len_arg;
+    if (len && !user_range_ok(ubuf, len, 0))
         return (uint64_t)-EFAULT;
+
+    struct sockaddr_in sin;
+    const struct sockaddr *sa = 0;
+    if (uaddr)
+    {
+        if ((int)addrlen < (int)sizeof(sin))
+            return (uint64_t)-EINVAL;
+        if (copy_from_user(&sin, (const void *)uaddr, sizeof(sin)) < 0)
+            return (uint64_t)-EFAULT;
+        sa = (const struct sockaddr *)&sin;
+    }
+
     /* Bounce through a kernel buffer in chunks: passing the raw user
        pointer into tcp_send read it per-chunk across ACK waits (up to
        10 s), during which another thread could munmap/remap the range
        - kernel fault on a user VA or sending substituted pages. */
     if (len == 0)
-        return (uint64_t)sock_send((int)a1, (const void *)a2, 0);
+        return (uint64_t)sock_sendto((int)fd, (const void *)ubuf, 0, sa,
+                                    (int)addrlen);
     uint8_t *kbuf = kmalloc(16384);
     if (!kbuf)
         return (uint64_t)-ENOMEM;
@@ -2002,13 +2015,13 @@ static uint64_t sys_socket_send(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t 
         size_t chunk = len - done;
         if (chunk > 16384)
             chunk = 16384;
-        if (copy_from_user(kbuf, (const void *)(uintptr_t)(a2 + done),
+        if (copy_from_user(kbuf, (const void *)(uintptr_t)(ubuf + done),
                            chunk) < 0)
         {
             kfree(kbuf);
             return done ? (uint64_t)done : (uint64_t)-EFAULT;
         }
-        long r = sock_send((int)a1, kbuf, chunk);
+        long r = sock_sendto((int)fd, kbuf, chunk, sa, (int)addrlen);
         if (r < 0)
         {
             kfree(kbuf);
@@ -2024,10 +2037,22 @@ static uint64_t sys_socket_send(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t 
     return (uint64_t)done;
 }
 
-static uint64_t sys_socket_recv(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
+static uint64_t sys_socket_send(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
-    (void)a4; (void)a5;
-    size_t max = (size_t)a3;
+    (void)a4; (void)a5; (void)a6;
+    return socket_send_common(a1, a2, a3, 0, 0);
+}
+
+static uint64_t sys_socket_sendto(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
+{
+    (void)a6;
+    return socket_send_common(a1, a2, a3, a4, a5);
+}
+
+static uint64_t socket_recv_common(uint64_t fd, uint64_t ubuf, uint64_t max_arg,
+                                   uint64_t uaddr, uint64_t uaddrlen)
+{
+    size_t max = (size_t)max_arg;
     if (max == 0)
         return 0;
     if (max > 65536)
@@ -2035,17 +2060,70 @@ static uint64_t sys_socket_recv(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t 
     uint8_t *kbuf = kmalloc(max);
     if (!kbuf)
         return (uint64_t)-ENOMEM;
-    long got = sock_recv((int)a1, kbuf, max);
+
+    struct sockaddr_in sin;
+    int alen = (int)sizeof(sin);
+    long got = sock_recvfrom((int)fd, kbuf, max,
+                             uaddr ? (struct sockaddr *)&sin : 0,
+                             uaddr ? &alen : 0);
     if (got < 0)
     {
         kfree(kbuf);
         return (uint64_t)-EBADF;
     }
-    long r = copy_to_user((void *)a2, kbuf, (size_t)got);
+    long r = copy_to_user((void *)ubuf, kbuf, (size_t)got);
     kfree(kbuf);
     if (r < 0)
         return (uint64_t)r;
+
+    if (uaddr)
+    {
+        int ualen = 0;
+        if (copy_from_user(&ualen, (const void *)uaddrlen, sizeof(ualen)) < 0)
+            return (uint64_t)-EFAULT;
+        if (ualen >= (int)sizeof(sin))
+        {
+            if (copy_to_user((void *)uaddr, &sin, sizeof(sin)) < 0)
+                return (uint64_t)-EFAULT;
+            if (copy_to_user((void *)uaddrlen, &alen, sizeof(alen)) < 0)
+                return (uint64_t)-EFAULT;
+        }
+    }
     return (uint64_t)got;
+}
+
+static uint64_t sys_socket_recv(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
+{
+    (void)a4; (void)a5; (void)a6;
+    return socket_recv_common(a1, a2, a3, 0, 0);
+}
+
+static uint64_t sys_socket_recvfrom(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
+{
+    (void)a6;
+    return socket_recv_common(a1, a2, a3, a4, a5);
+}
+
+static uint64_t sys_socket_shutdown(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
+{
+    (void)a3; (void)a4; (void)a5; (void)a6;
+    return (uint64_t)sock_shutdown((int)a1, (int)a2);
+}
+
+static uint64_t sys_socket_getsockname(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
+{
+    (void)a4; (void)a5; (void)a6;
+    int alen = 0;
+    if (copy_from_user(&alen, (const void *)a3, sizeof(alen)) < 0)
+        return (uint64_t)-EFAULT;
+    struct sockaddr_in sin;
+    if (sock_getsockname((int)a1, (struct sockaddr *)&sin, &alen) != 0)
+        return (uint64_t)-EBADF;
+    if (copy_to_user((void *)a2, &sin, sizeof(sin)) < 0)
+        return (uint64_t)-EFAULT;
+    if (copy_to_user((void *)a3, &alen, sizeof(alen)) < 0)
+        return (uint64_t)-EFAULT;
+    return 0;
 }
 
 static uint64_t sys_socket_close(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
@@ -4251,6 +4329,10 @@ static syscall_fn syscall_table[] = {
     [SYS_SOCKET_CLOSE]  = sys_socket_close,
     [SYS_SOCKET_LISTEN] = sys_socket_listen,
     [SYS_SOCKET_ACCEPT] = sys_socket_accept,
+    [SYS_SOCKET_SENDTO] = sys_socket_sendto,
+    [SYS_SOCKET_RECVFROM] = sys_socket_recvfrom,
+    [SYS_SOCKET_SHUTDOWN] = sys_socket_shutdown,
+    [SYS_SOCKET_GETSOCKNAME] = sys_socket_getsockname,
     /* DNS / ICMP services (Phase 13) */
     [SYS_DNS_RESOLVE]   = sys_dns_resolve,
     [SYS_PING]          = sys_ping,

@@ -1,6 +1,7 @@
 #include "socket.h"
 #include "udp.h"
 #include "tcp.h"
+#include "netdev.h"
 #include "net_util.h"
 #include "printk.h"
 #include "sched.h"
@@ -331,6 +332,34 @@ long sock_send(int fd, const void *buf, size_t len)
     return r;
 }
 
+long sock_sendto(int fd, const void *buf, size_t len,
+                 const struct sockaddr *addr, int addrlen)
+{
+    int proto, handle, entry;
+    ip4_addr_t peer_ip;
+    uint16_t peer_port;
+    if (sock_snapshot_get(fd, &entry, &proto, &handle,
+                         &peer_ip, &peer_port) < 0)
+        return -1;
+
+    if (addr && addrlen >= (int)sizeof(struct sockaddr_in))
+    {
+        const struct sockaddr_in *sin = (const struct sockaddr_in *)addr;
+        peer_ip = sin->sin_addr;
+        peer_port = be16toh(sin->sin_port);
+    }
+
+    long r;
+    if (proto == SOCK_PROTO_TCP)
+        r = tcp_send(handle, buf, len);   /* destination ignored */
+    else if (proto == SOCK_PROTO_UDP)
+        r = peer_port ? udp_sendto(handle, peer_ip, peer_port, buf, len) : -1;
+    else
+        r = -1;
+    sock_release_entry(entry);
+    return r;
+}
+
 long sock_recv(int fd, void *buf, size_t max)
 {
     int proto, handle, entry;
@@ -349,6 +378,92 @@ long sock_recv(int fd, void *buf, size_t max)
         r = -1;
     sock_release_entry(entry);
     return r;
+}
+
+long sock_recvfrom(int fd, void *buf, size_t max,
+                   struct sockaddr *addr, int *addrlen)
+{
+    int proto, handle, entry;
+    if (sock_snapshot_get(fd, &entry, &proto, &handle, 0, 0) < 0)
+        return -1;
+
+    long r;
+    if (proto == SOCK_PROTO_TCP)
+    {
+        r = tcp_recv(handle, buf, max);
+    }
+    else if (proto == SOCK_PROTO_UDP)
+    {
+        ip4_addr_t src_ip = 0;
+        uint16_t src_port = 0;
+        r = udp_recvfrom(handle, buf, max, &src_ip, &src_port);
+        if (r >= 0 && addr && addrlen &&
+            *addrlen >= (int)sizeof(struct sockaddr_in))
+        {
+            struct sockaddr_in sin;
+            memset(&sin, 0, sizeof(sin));
+            sin.sin_family = AF_INET;
+            sin.sin_port = htobe16(src_port);
+            sin.sin_addr = src_ip;
+            memcpy(addr, &sin, sizeof(sin));
+            *addrlen = (int)sizeof(sin);
+        }
+    }
+    else
+        r = -1;
+    sock_release_entry(entry);
+    return r;
+}
+
+int sock_shutdown(int fd, int how)
+{
+    int proto, handle, entry;
+    if (sock_snapshot_get(fd, &entry, &proto, &handle, 0, 0) < 0)
+        return -1;
+    int r;
+    if (proto == SOCK_PROTO_TCP)
+        r = tcp_shutdown(handle, how);
+    else
+        r = 0;   /* datagram sockets have nothing to half-close */
+    sock_release_entry(entry);
+    return r;
+}
+
+int sock_getsockname(int fd, struct sockaddr *addr, int *addrlen)
+{
+    int proto, handle, entry;
+    if (!addr || !addrlen)
+        return -1;
+    if (sock_snapshot_get(fd, &entry, &proto, &handle, 0, 0) < 0)
+        return -1;
+    if (*addrlen < (int)sizeof(struct sockaddr_in))
+    {
+        sock_release_entry(entry);
+        return -1;
+    }
+
+    ip4_addr_t ip = 0;
+    uint16_t port = 0;
+    if (proto == SOCK_PROTO_TCP)
+    {
+        tcp_local_addr(handle, &ip, &port);
+    }
+    else if (proto == SOCK_PROTO_UDP)
+    {
+        port = udp_local_port(handle);
+        struct netdev *dev = netdev_up();
+        ip = dev ? dev->ip : 0;
+    }
+
+    struct sockaddr_in sin;
+    memset(&sin, 0, sizeof(sin));
+    sin.sin_family = AF_INET;
+    sin.sin_port = htobe16(port);
+    sin.sin_addr = ip;
+    memcpy(addr, &sin, sizeof(sin));
+    *addrlen = (int)sizeof(sin);
+    sock_release_entry(entry);
+    return 0;
 }
 
 int sock_close(int fd)

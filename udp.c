@@ -219,6 +219,16 @@ int udp_datagram_ready(int sock)
     return g_udp_socks[sock].rx_count > 0;
 }
 
+uint16_t udp_local_port(int sock)
+{
+    if (sock < 0 || sock >= UDP_SOCK_MAX)
+        return 0;
+    unsigned long flags = spin_lock_irq(&s_udp_lock);
+    uint16_t port = g_udp_socks[sock].in_use ? g_udp_socks[sock].local_port : 0;
+    spin_unlock_irq(&s_udp_lock, flags);
+    return port;
+}
+
 int udp_recvfrom(int sock, void *buf, size_t max,
                  ip4_addr_t *src_ip, uint16_t *src_port)
 {

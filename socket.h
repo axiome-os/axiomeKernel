@@ -61,8 +61,23 @@ int sock_accept(int fd);
 /* Send data. */
 long sock_send(int fd, const void *buf, size_t len);
 
+/* Send data with an optional destination address (UDP). TCP ignores addr
+   and sends on its established connection. */
+long sock_sendto(int fd, const void *buf, size_t len,
+                 const struct sockaddr *addr, int addrlen);
+
 /* Receive data. */
 long sock_recv(int fd, void *buf, size_t max);
+
+/* Receive data, filling addr/addrlen with the sender's address (UDP). */
+long sock_recvfrom(int fd, void *buf, size_t max,
+                   struct sockaddr *addr, int *addrlen);
+
+/* Half-close: how = 0 (read), 1 (write) or 2 (both). */
+int sock_shutdown(int fd, int how);
+
+/* Fill addr with the local address/port bound to the socket. */
+int sock_getsockname(int fd, struct sockaddr *addr, int *addrlen);
 
 /* Close a socket. */
 int sock_close(int fd);

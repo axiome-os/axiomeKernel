@@ -62,6 +62,9 @@ int udp_recvfrom(int sock, void *buf, size_t max,
 /* Non-blocking probe: 1 if a datagram is queued on the socket. */
 int udp_datagram_ready(int sock);
 
+/* Local port bound to the socket (0 if unbound/invalid), for getsockname. */
+uint16_t udp_local_port(int sock);
+
 /* Close a UDP socket. */
 void udp_close(int sock);
 
