@@ -55,6 +55,9 @@ struct thread {
     uint8_t qos_max;     /* highest permitted QoS urgency (§7.3) */
     uint8_t qos_tagged;  /* QoS was requested, not guessed (§7.1) */
     int group_id;        /* application group (§6.1); == pid here */
+    struct thread *parent; /* spawning thread (set at spawn, used by
+                            sched_exit to wake the parent waitpid); NULL
+                            when the parent is gone or unknown. */
     int prev_cpu_id;     /* last CPU this thread ran on (§9.2) */
     uint64_t last_charge_ns; /* last vruntime/budget charge stamp */
     uint64_t switch_in_ns;   /* mono stamp at last switch-in */

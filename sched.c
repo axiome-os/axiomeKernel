@@ -527,6 +527,10 @@ static struct thread *donation_resolve(struct thread *t)
         struct thread *o = x->donate_to;
         if (!o || o == x)
             break;
+        /* Owner exiting (zombie) or already freed: end the chain here so
+           we never dereference a freed thread's donate_to. */
+        if (o->state == THREAD_ZOMBIE)
+            break;
         x = o;
         if (x->state != THREAD_BLOCKED)
             break;
@@ -973,6 +977,13 @@ static struct thread *rq_pick_locked(struct cpu *cpu,
         struct dl_node *dln = (struct dl_node *)((char *)dn -
                                                  offsetof(struct dl_node, node));
         struct thread *t = (struct thread *)dln->aux;
+        /* Defensive: a thread freed without being detached from the
+           deadline tree would leave a dangling aux pointer. Skip it. */
+        if (t->state == 0xdead || (unsigned)t->state > THREAD_SWITCHING)
+        {
+            dl_node_erase(&st->dl_tree, &t->dl_node);
+            continue;
+        }
         uint64_t old_abs = t->dl.abs_deadline;
         sched_dl_refresh_period(&t->dl, now);
         if (t->dl.abs_deadline != old_abs)
@@ -1025,6 +1036,13 @@ static struct thread *rq_pick_locked(struct cpu *cpu,
         if (!tent)
             break;
         struct thread *t = (struct thread *)tent->aux;
+        /* Defensive: a thread freed without being detached from the
+           fair tree would leave a dangling aux pointer. Skip it. */
+        if (t->state == 0xdead || (unsigned)t->state > THREAD_SWITCHING)
+        {
+            fair_detach_locked(cpu, t);
+            continue;
+        }
         if (!t->donate_to)
         {
             /* Stale queued donor (donation ended): drop it and pick
@@ -1057,6 +1075,15 @@ static struct thread *rq_pick_locked(struct cpu *cpu,
             t = start_after->next;
         struct thread *begin = t;
         do {
+            /* Defensive: a freed thread still linked in the runqueue
+               would leave a dangling pointer. Skip it. */
+            if ((uintptr_t)t < 0xffff800000000000ULL ||
+                t->state == 0xdead || (unsigned)t->state > THREAD_SWITCHING)
+            {
+                printk("SCHED BUG: rq_pick_locked idle path corrupt thread %p\n",
+                       (void *)t);
+                break;
+            }
             if ((t->state == THREAD_READY ||
                  t->state == THREAD_SWITCHING) &&
                 t->sched_cls == SCHED_CLASS_IDLE &&
@@ -1953,6 +1980,7 @@ struct thread *sched_spawn_user_in(struct mmu_root *mmu, void *rip, void *user_r
     t->switch_if = 0; /* user_iret_stub restores IF from the user frame */
     t->quantum = THREAD_QUANTUM;
     t->affinity = parent ? parent->affinity : ~0ULL;
+    t->parent = parent; /* used by sched_exit to wake waitpid(parent) */
     t->func = 0;
     t->arg = 0;
     t->stack_base = stack;
@@ -2141,6 +2169,10 @@ static void thread_destroy(struct thread *t)
     }
     vmm_free_root(t->mmu);
     t->mmu = 0;
+    /* Poison key fields to catch use-after-free in scheduler lists
+       (e.g. a zombie freed without being unlinked from s_zombie_head). */
+    t->state = 0xdead;
+    t->next = (struct thread *)0xdead000000000001ULL;
     kfree(t);
 }
 
@@ -2286,6 +2318,16 @@ static void reap_zombies(void)
 
     while (orphans)
     {
+        /* Defensive: if the orphan list is corrupted (e.g. a zombie was
+           freed without being unlinked), orphans may point to freed
+           memory. Detect the poison written by thread_destroy() and
+           stop rather than page-faulting. */
+        if (orphans->state == 0xdead)
+        {
+            printk("SCHED BUG: orphan %p was already freed (state=0xdead)\n",
+                   (void *)orphans);
+            break;
+        }
         struct thread *next = orphans->next;
         thread_free_zombie(orphans);
         orphans = next;
@@ -2463,19 +2505,33 @@ void sched_exit(int status)
     spin_lock(&cpu->rq.lock);
     fair_detach_locked(cpu, self); /* leave the fair/deadline trees */
     rq_remove_locked(cpu, self);
+    /* Mark ZOMBIE before dropping the rq lock: donation_resolve()
+       treats ZOMBIE owners as chain-terminated, so no pick on any CPU
+       can follow a donate_to into this thread while we clear the
+       incoming pointers below. */
     self->state = THREAD_ZOMBIE;
     self->next = s_zombie_head;
     s_zombie_head = self;
+    self->donate_to = 0;
+    self->donate_from = 0;
     spin_unlock(&cpu->rq.lock);
 
-    /* Parent lookup scans every runqueue (thread_find_locked locks
-       them): it must not run while we hold our own rq lock, or it
-       would self-deadlock re-taking it. s_sched_lock stays held across
-       the drop/re-take so the zombie list stays consistent; the pick
-       below re-reads the list fresh. */
-    struct thread *parent = 0;
-    if (self->parent_pid > 0)
-        parent = thread_find_locked(self->parent_pid);
+    /* Wake the parent waitpid() directly via the stored parent pointer.
+       thread_find_locked() only searches runqueues and cannot find a
+       BLOCKED parent (e.g. a shell blocked in sys_waitpid), which used
+       to leave the parent sleeping forever after the child exited.
+       sched_wake() takes the parent CPU's rq lock and may send an IPI;
+       calling it here (no cpu->rq.lock held) avoids self-deadlock when
+       parent and child share a CPU. */
+    if (self->parent && self->parent_pid > 0 &&
+        self->parent->pid == self->parent_pid &&
+        self->parent->state != THREAD_ZOMBIE)
+        sched_wake(self->parent);
+
+    /* Any thread still donating to self will see self->state == ZOMBIE
+       in donation_resolve() / fair_eff_thread() and stop the chain there,
+       so no cross-CPU scan is needed. self->donate_to/donate_from are
+       already cleared above. */
 
     spin_lock(&cpu->rq.lock);
     struct thread *next = rq_pick_locked(cpu, 0);
@@ -2505,9 +2561,6 @@ void sched_exit(int status)
         for (;;)
             hal_cpu_halt();
     }
-
-    if (parent)
-        sched_wake(parent);
 
     /* Exit cleanup must follow this path's final spinlock releases:
        lockdebug tracks held locks by their acquisition owner. */
@@ -3480,6 +3533,12 @@ void sched_donate_unlock(struct thread *owner, struct thread *new_owner,
         owner->donate_from = 0;
     if (!new_owner || (uintptr_t)new_owner == 1)
         return;
+    /* The new owner is no longer waiting on anyone: clear its outgoing
+       donation so rq_pick_locked() never follows new_owner->donate_to
+       to the old owner (which may exit and be freed, leaving a dangling
+       pointer that page-faults in donation_resolve()). */
+    new_owner->donate_to = 0;
+    new_owner->donate_from = 0;
     /* Remaining waiters now donate to the next owner; pick the
      * strongest once so migration targets its CPU (§8). */
     struct thread *best = 0;
