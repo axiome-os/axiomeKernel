@@ -2298,8 +2298,14 @@ static void reap_zombies(void)
     {
         struct thread *nxt = z->next;
         /* Keep zombies whose parent is still alive so it can waitpid()
-           them. Orphans (parent gone) or parentless threads are reaped. */
-        if (z->parent_pid == 0 || !thread_find_locked(z->parent_pid))
+           them. Orphans (parent gone) or parentless threads are reaped.
+           z->parent is set at spawn and cleared by sched_exit() when the
+           parent exits, so it stays valid under s_sched_lock. A BLOCKED
+           parent (e.g. blocked in waitpid) is invisible to
+           thread_find_locked() (which only searches runqueues), so we
+           must use z->parent here instead. */
+        if (!z->parent || z->parent_pid == 0 ||
+            z->parent->state == THREAD_ZOMBIE)
         {
             if (prev)
                 prev->next = nxt;
@@ -2512,21 +2518,31 @@ void sched_exit(int status)
     self->state = THREAD_ZOMBIE;
     self->next = s_zombie_head;
     s_zombie_head = self;
+    /* Orphan any zombie children of self: their parent pointer references
+       self, which is about to become unreachable. Clearing it lets
+       reap_zombies() collect them instead of leaving them stranded. */
+    {
+        struct thread *z = s_zombie_head;
+        while (z)
+        {
+            if (z->parent == self)
+                z->parent = 0;
+            z = z->next;
+        }
+    }
     self->donate_to = 0;
     self->donate_from = 0;
     spin_unlock(&cpu->rq.lock);
 
-    /* Wake the parent waitpid() directly via the stored parent pointer.
-       thread_find_locked() only searches runqueues and cannot find a
-       BLOCKED parent (e.g. a shell blocked in sys_waitpid), which used
-       to leave the parent sleeping forever after the child exited.
-       sched_wake() takes the parent CPU's rq lock and may send an IPI;
-       calling it here (no cpu->rq.lock held) avoids self-deadlock when
-       parent and child share a CPU. */
+    /* Capture the waker before releasing s_sched_lock: reap_zombies() on
+       another CPU could run between the unlock and the wake, but it only
+       reaps orphans (no live parent), and self has a live parent, so
+       self->parent stays valid. */
+    struct thread *waker = 0;
     if (self->parent && self->parent_pid > 0 &&
         self->parent->pid == self->parent_pid &&
         self->parent->state != THREAD_ZOMBIE)
-        sched_wake(self->parent);
+        waker = self->parent;
 
     /* Any thread still donating to self will see self->state == ZOMBIE
        in donation_resolve() / fair_eff_thread() and stop the chain there,
@@ -2542,6 +2558,14 @@ void sched_exit(int status)
     }
     spin_unlock(&cpu->rq.lock);
     spin_unlock(&s_sched_lock);
+
+    /* Wake the parent waitpid() after releasing all scheduler locks.
+       sched_wake() takes the parent CPU's rq lock and may send an IPI;
+       doing it with s_sched_lock held could deadlock against
+       sched_has_child()/thread_find_locked() on another CPU that holds
+       a rq lock and waits for s_sched_lock. */
+    if (waker)
+        sched_wake(waker);
 
     if (!next)
         next = sched_try_steal(cpu); /* marks RUNNING/current itself */
@@ -3084,8 +3108,7 @@ void sched_wake(struct thread *t)
        else least loaded affine CPU. Deadline threads are partitioned
        (§5.3) and stay put; blocked threads are stable here because
        stealing only moves READY threads. */
-    if (t->state == THREAD_BLOCKED &&
-        t->sched_cls != SCHED_CLASS_DEADLINE)
+    if (t->state == THREAD_READY && t->sched_cls != SCHED_CLASS_DEADLINE)
     {
         if (!((t->affinity >> cpu->id) & 1ULL))
         {
