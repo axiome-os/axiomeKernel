@@ -170,7 +170,8 @@ static int udp_build_and_send(int sock, struct netdev *dev,
     uh->checksum = csum_finish(sum);
     if (uh->checksum == 0) uh->checksum = 0xFFFF;    /* 0 means "no csum" */
 
-    return ipv4_send_direct(dev, dst_mac, src_ip, dst_ip, IP_PROTO_UDP, m);
+    return ipv4_send_direct(dev, dst_mac, src_ip, dst_ip, IP_PROTO_UDP, 64,
+                            m);
 }
 
 int udp_send_direct(int sock, struct netdev *dev, const uint8_t *dst_mac,

@@ -19,6 +19,7 @@
 #include "axiomefs.h"
 #include "axfs2.h"
 #include "socket.h"
+#include "arp.h"
 #include "dns.h"
 #include "icmp.h"
 #include "ntp.h"
@@ -2198,6 +2199,54 @@ static uint64_t sys_ping(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uin
     return 0;
 }
 
+static uint64_t sys_arp_resolve(uint64_t a1, uint64_t a2, uint64_t a3,
+                                uint64_t a4, uint64_t a5, uint64_t a6)
+{
+    (void)a4; (void)a5; (void)a6;
+    char name[16];
+    long r = copy_user_str(a1, name, sizeof(name));
+    if (r < 0)
+        return (uint64_t)r;
+    struct netdev *dev = netdev_find(name);
+    if (!dev)
+        return (uint64_t)-ENODEV;
+    uint8_t mac[ETH_ALEN];
+    if (arp_resolve(dev, (ip4_addr_t)(uint32_t)a2, mac) != 0)
+        return (uint64_t)-EIO;
+    if (a3)
+    {
+        r = copy_to_user((void *)(uintptr_t)a3, mac, ETH_ALEN);
+        if (r < 0)
+            return (uint64_t)r;
+    }
+    return 0;
+}
+
+static uint64_t sys_icmp_probe(uint64_t a1, uint64_t a2, uint64_t a3,
+                               uint64_t a4, uint64_t a5, uint64_t a6)
+{
+    (void)a6;
+    ip4_addr_t src = 0;
+    uint32_t rtt = 0;
+    int rc = icmp_probe((ip4_addr_t)(uint32_t)a1, (uint8_t)a2,
+                        (uint32_t)a3, &src, &rtt);
+    if (rc < 0)
+        return (uint64_t)-EIO;
+    if (a4)
+    {
+        long cr = copy_to_user((void *)(uintptr_t)a4, &src, sizeof(src));
+        if (cr < 0)
+            return (uint64_t)cr;
+    }
+    if (a5)
+    {
+        long cr = copy_to_user((void *)(uintptr_t)a5, &rtt, sizeof(rtt));
+        if (cr < 0)
+            return (uint64_t)cr;
+    }
+    return (uint64_t)rc;
+}
+
 /* ---- signals (Phase 11) ---- */
 
 static uint64_t sys_sigaction(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
@@ -4354,6 +4403,8 @@ static syscall_fn syscall_table[] = {
     [SYS_DNS_RESOLVE]   = sys_dns_resolve,
     [SYS_NTP_SYNC]      = sys_ntp_sync,
     [SYS_PING]          = sys_ping,
+    [SYS_ARP_RESOLVE]   = sys_arp_resolve,
+    [SYS_ICMP_PROBE]    = sys_icmp_probe,
     [SYS_GETUID]  = sys_getuid,
     [SYS_GETEUID] = sys_geteuid,
     [SYS_GETGID]  = sys_getgid,

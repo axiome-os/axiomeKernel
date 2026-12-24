@@ -37,7 +37,7 @@ uint16_t ipv4_csum(const struct ipv4_hdr *hdr)
 
 static int ipv4_build_and_send(struct netdev *dev, const uint8_t *dst_mac,
                                ip4_addr_t src, ip4_addr_t dst, uint8_t proto,
-                               struct mbuf *payload)
+                               uint8_t ttl, struct mbuf *payload)
 {
     if (!dev || !payload || !dst_mac) return -1;
 
@@ -55,7 +55,7 @@ static int ipv4_build_and_send(struct netdev *dev, const uint8_t *dst_mac,
     iph->total_len = htobe16(IP_HDR_MIN_LEN + (uint16_t)mbuf_total_len(payload));
     iph->id = 0;
     iph->flags_frag = 0;            /* no fragmentation */
-    iph->ttl = 64;
+    iph->ttl = ttl;
     iph->protocol = proto;
     iph->checksum = 0;
     iph->src = src;
@@ -71,6 +71,12 @@ static int ipv4_build_and_send(struct netdev *dev, const uint8_t *dst_mac,
 int ipv4_send(struct netdev *dev, ip4_addr_t dst, uint8_t proto,
               struct mbuf *payload)
 {
+    return ipv4_send_ttl(dev, dst, proto, 64, payload);
+}
+
+int ipv4_send_ttl(struct netdev *dev, ip4_addr_t dst, uint8_t proto,
+                  uint8_t ttl, struct mbuf *payload)
+{
     if (!dev || !payload) return -1;
 
     uint8_t dst_mac[ETH_ALEN];
@@ -78,7 +84,8 @@ int ipv4_send(struct netdev *dev, ip4_addr_t dst, uint8_t proto,
     if (ip4_is_broadcast(dst))
     {
         mac_copy(dst_mac, (const uint8_t *)ETH_BROADCAST);
-        return ipv4_build_and_send(dev, dst_mac, dev->ip, dst, proto, payload);
+        return ipv4_build_and_send(dev, dst_mac, dev->ip, dst, proto, ttl,
+                                   payload);
     }
 
     /* Determine destination MAC via ARP. */
@@ -95,14 +102,15 @@ int ipv4_send(struct netdev *dev, ip4_addr_t dst, uint8_t proto,
         return -1;
     }
 
-    return ipv4_build_and_send(dev, dst_mac, dev->ip, dst, proto, payload);
+    return ipv4_build_and_send(dev, dst_mac, dev->ip, dst, proto, ttl,
+                               payload);
 }
 
 int ipv4_send_direct(struct netdev *dev, const uint8_t *dst_mac,
                      ip4_addr_t src, ip4_addr_t dst, uint8_t proto,
-                     struct mbuf *payload)
+                     uint8_t ttl, struct mbuf *payload)
 {
-    return ipv4_build_and_send(dev, dst_mac, src, dst, proto, payload);
+    return ipv4_build_and_send(dev, dst_mac, src, dst, proto, ttl, payload);
 }
 
 void ipv4_rx(struct netdev *dev, struct mbuf *m)
