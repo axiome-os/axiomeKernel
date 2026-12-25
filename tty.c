@@ -136,13 +136,24 @@ void tty_input_char(int c)
     {
         if (tty_len > 0 && tty_line[tty_len - 1] != '\n')
         {
-            tty_len--;
+            /* Delete the whole last UTF-8 sequence (one cell in the
+               fixed-width phase-1 font), not just one byte. Walk back
+               over continuation bytes to find the sequence's lead byte. */
+            int start = tty_len - 1;
+            while (start > 0 &&
+                   (unsigned char)tty_line[start] >= 0x80 &&
+                   (unsigned char)tty_line[start] <= 0xBF)
+                start--;
+            tty_len = start;
             tty_echo('\b');
             tty_echo(' ');
             tty_echo('\b');
         }
     }
-    else if (c >= 0x20 && c < 0x7F)
+    /* Accept any printable-range byte (ASCII 0x20-0x7E and UTF-8 lead /
+       continuation bytes 0x80-0xFF) so multibyte input is buffered and
+       echoed transparently. DEL is not stored. */
+    else if (c >= 0x20 && c != 0x7F)
     {
         if (tty_len < TTY_LINE_MAX - 1)
         {

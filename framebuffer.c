@@ -1,5 +1,6 @@
 #include "framebuffer.h"
-#include "font8x16.h"
+#include "font_unicode.h"
+#include "utf8.h"
 #include "arch_mmu.h"
 #include "pmm.h"
 #include "input.h"
@@ -41,6 +42,12 @@ struct fb_dirty_rect {
 };
 
 static spinlock_t s_fb_dirty_lock = SPINLOCK_INIT;
+
+/* UTF-8 decoder state for the framebuffer console. printk (IRQ context) and
+   sys_write (process context) both feed bytes through fb_putchar(), so the
+   decoder state and the cursor are guarded by this lock. */
+static utf8_decoder_t s_fb_utf8;
+static spinlock_t s_fb_utf8_lock = SPINLOCK_INIT;
 
 static inline uint8_t *fb_ptr(void)
 {
@@ -186,24 +193,28 @@ static void set_pixel(uint32_t x, uint32_t y, uint32_t color)
     }
 }
 
-static void draw_glyph(char c, uint32_t cell_x, uint32_t cell_y, uint32_t fg, uint32_t bg)
+static void draw_glyph(uint32_t cp, uint32_t cell_x, uint32_t cell_y,
+                       uint32_t fg, uint32_t bg)
 {
     if (cell_x >= fb.num_cols || cell_y >= fb.num_rows)
         return;
 
-    unsigned int idx = (unsigned char)c - FONT_FIRST_CHAR;
-    if (idx >= FONT_NUM_CHARS)
-        return;
+    int idx = uni_font_lookup(cp);
+    if (idx < 0)
+        idx = uni_font_lookup((uint32_t)'?');   /* unrepresentable -> '?' */
+    if (idx < 0)
+        return;                                 /* no glyph at all */
 
+    const uint8_t *bits = uni_font_bitmap[idx];
     uint32_t base_x = cell_x * FONT_WIDTH;
     uint32_t base_y = cell_y * FONT_HEIGHT;
 
     for (int row = 0; row < FONT_HEIGHT; row++)
     {
-        uint8_t bits = font8x16[idx][row];
+        uint8_t b = bits[row];
         for (int col = 0; col < FONT_WIDTH; col++)
         {
-            uint32_t color = (bits & (1 << (7 - col))) ? fg : bg;
+            uint32_t color = (b & (1 << (7 - col))) ? fg : bg;
             set_pixel(base_x + col, base_y + row, color);
         }
     }
@@ -527,7 +538,51 @@ void fb_putchar(char c)
     if (input_gui_grabbed())
         return;
 
-    switch (c)
+    uint8_t b = (uint8_t)c;
+
+    /* Control characters act immediately and reset any pending UTF-8
+       sequence, so a partial sequence never leaks across lines. */
+    if (b == '\n' || b == '\r' || b == '\t' || b == '\b')
+    {
+        utf8_reset(&s_fb_utf8);
+        goto apply_control;
+    }
+    if (b < 0x20 || b == 0x7F)
+    {
+        utf8_reset(&s_fb_utf8);
+        goto done;
+    }
+
+    /* Decode one UTF-8 byte. printk (IRQ context) and sys_write (process
+       context) both feed bytes here, so guard the decoder state. */
+    unsigned long flags = spin_lock_irq(&s_fb_utf8_lock);
+    utf8_result_t r = utf8_decode(&s_fb_utf8, b);
+    if (r == UTF8_OK)
+    {
+        uint32_t cp = s_fb_utf8.codepoint;
+        int idx = uni_font_lookup(cp);
+        if (idx < 0)
+            idx = uni_font_lookup((uint32_t)'?');
+        if (idx >= 0)
+            draw_glyph(cp, fb.cursor_x, fb.cursor_y, fb.fg_color, fb.bg_color);
+        fb.cursor_x++;
+    }
+    else if (r == UTF8_INVALID)
+    {
+        /* Malformed byte: draw a replacement glyph and advance one cell. */
+        int idx = uni_font_lookup((uint32_t)'?');
+        if (idx >= 0)
+            draw_glyph((uint32_t)'?', fb.cursor_x, fb.cursor_y,
+                       fb.fg_color, fb.bg_color);
+        fb.cursor_x++;
+    }
+    /* UTF8_INCOMPLETE: accumulate the byte, advance the cursor only once
+       the codepoint is complete. */
+    spin_unlock_irq(&s_fb_utf8_lock, flags);
+    goto done;
+
+apply_control:
+    switch (b)
     {
         case '\n':
             fb.cursor_x = 0;
@@ -543,12 +598,9 @@ void fb_putchar(char c)
             if (fb.cursor_x > 0)
                 fb.cursor_x--;
             break;
-        default:
-            draw_glyph(c, fb.cursor_x, fb.cursor_y, fb.fg_color, fb.bg_color);
-            fb.cursor_x++;
-            break;
     }
 
+done:
     if (fb.cursor_x >= fb.num_cols)
     {
         fb.cursor_x = 0;
@@ -560,6 +612,11 @@ void fb_putchar(char c)
         shift_rows_up();
         fb.cursor_y--;
     }
+
+    if (fb.back_buffer)
+        fb_flush();
+    else
+        fb_sfence();
 }
 
 void fb_write(const char *s)
