@@ -304,70 +304,97 @@ static int elf_load_dependencies(struct mmu_root *mmu, struct elf_image *imgs,
     if (di->dynstr_off == 0 && di->nneeded > 0)
         return -1;
 
-    char name[ELF_MAX_DEP_NAME];
-    for (int d = 0; d < di->nneeded; d++)
+    /* Load dependencies iteratively. Each newly loaded library may itself
+       have DT_NEEDED entries, so we keep scanning until no new libraries are
+       added. This handles transitive dependencies (e.g. axmui.sl -> libfreetype.sl). */
+    for (size_t i = 0; i < *nimg; i++)
     {
-        uint32_t off = di->needed_off[d];
-        if (off >= di->dynstr_size)
-            return -1;
-        const uint8_t *s = main->dyn.buf + di->dynstr_off + off;
-        size_t limit = di->dynstr_size - off;
-        size_t n = 0;
-        while (n < sizeof(name) - 1 && n < limit && s[n])
-        {
-            name[n] = (char)s[n];
-            n++;
-        }
-        if (n >= limit)
-            return -1; /* no NUL inside the dynstr: malformed */
-        name[n] = 0;
-        if (n == 0 || n >= sizeof(name) - 1)
+        struct elf_image *cur = &imgs[i];
+        if (!cur->dyn.info.has_dynamic)
+            continue;
+
+        const struct elf_dyninfo *cdi = &cur->dyn.info;
+        if (cdi->dynstr_off == 0 && cdi->nneeded > 0)
             return -1;
 
-        int loaded = 0;
-        for (int dir = 0; elf_lib_dirs[dir]; dir++)
+        char name[ELF_MAX_DEP_NAME];
+        for (int d = 0; d < cdi->nneeded; d++)
         {
-            char path[128];
-            size_t pl = 0;
-            while (elf_lib_dirs[dir][pl])
-            {
-                path[pl] = elf_lib_dirs[dir][pl];
-                pl++;
-            }
-            if (pl + n >= sizeof(path))
+            uint32_t off = cdi->needed_off[d];
+            if (off >= cdi->dynstr_size)
                 return -1;
-            memcpy(path + pl, name, n + 1);
+            const uint8_t *s = cur->dyn.buf + cdi->dynstr_off + off;
+            size_t limit = cdi->dynstr_size - off;
+            size_t n = 0;
+            while (n < sizeof(name) - 1 && n < limit && s[n])
+            {
+                name[n] = (char)s[n];
+                n++;
+            }
+            if (n >= limit)
+                return -1; /* no NUL inside the dynstr: malformed */
+            name[n] = 0;
+            if (n == 0 || n >= sizeof(name) - 1)
+                return -1;
 
-            uint8_t *buf = 0;
-            size_t sz = 0;
-            if (vfs_read_file(path, &buf, &sz) != 0)
+            /* Skip if already loaded. */
+            int already = 0;
+            for (size_t k = 0; k < *nimg; k++)
+            {
+                if (strcmp(imgs[k].name, name) == 0)
+                {
+                    already = 1;
+                    break;
+                }
+            }
+            if (already)
                 continue;
-            if (*nimg >= ELF_MAX_IMAGES)
+
+            int loaded = 0;
+            for (int dir = 0; elf_lib_dirs[dir]; dir++)
             {
-                printk("DYN: too many images for '%s'\n", name);
-                kfree(buf);
+                char path[128];
+                size_t pl = 0;
+                while (elf_lib_dirs[dir][pl])
+                {
+                    path[pl] = elf_lib_dirs[dir][pl];
+                    pl++;
+                }
+                if (pl + n >= sizeof(path))
+                    return -1;
+                memcpy(path + pl, name, n + 1);
+
+                uint8_t *buf = 0;
+                size_t sz = 0;
+                if (vfs_read_file(path, &buf, &sz) != 0)
+                    continue;
+                if (*nimg >= ELF_MAX_IMAGES)
+                {
+                    printk("DYN: too many images for '%s'\n", name);
+                    kfree(buf);
+                    return -1;
+                }
+                struct elf_image *dep = &imgs[(*nimg)++];
+                memset(dep, 0, sizeof(*dep));
+                memcpy(dep->name, name, strlen(name) < sizeof(dep->name) ?
+                            strlen(name) : sizeof(dep->name) - 1);
+                if (elf_map_image(mmu, buf, sz, dep, 0) < 0)
+                {
+                    printk("DYN: failed to map library '%s'\n", path);
+                    kfree(buf);
+                    elf_free_image(dep);
+                    (*nimg)--;
+                    return -1;
+                }
+                dep->owns_buf = 1;  /* keep bytes until relocation is applied */
+                loaded = 1;
+                break;
+            }
+            if (!loaded)
+            {
+                printk("DYN: library '%s' not found\n", name);
                 return -1;
             }
-            struct elf_image *dep = &imgs[(*nimg)++];
-            memset(dep, 0, sizeof(*dep));
-            memcpy(dep->name, name, strlen(name) < sizeof(dep->name) ?
-                        strlen(name) : sizeof(dep->name) - 1);
-            if (elf_map_image(mmu, buf, sz, dep, 0) < 0)
-            {
-                printk("DYN: failed to map library '%s'\n", path);
-                kfree(buf);
-                elf_free_image(dep); /* cover etc. before dropping the slot */
-                (*nimg)--;
-                return -1;
-            }
-            dep->owns_buf = 1;  /* keep bytes until relocation is applied */
-            loaded = 1;
-            break;
-        }
-        if (!loaded)
-        {
-            printk("DYN: library '%s' not found\n", name);
-            return -1;
         }
     }
     return 0;
