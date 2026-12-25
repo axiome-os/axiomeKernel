@@ -831,7 +831,14 @@ struct vnode *vfs_lookup_locked(const char *path, const char *cwd)
 
 struct vnode *vfs_lookup(const char *path, const char *cwd)
 {
-    return vfs_lookup_locked(path, cwd);
+    /* vfs_lookup_locked() requires the VFS mutex held on entry and
+       returns with it held (it drops+retakes it around the fs lookup
+       so disk I/O does not serialize all VFS ops). Public callers
+       hold no lock, so bracket the call here. */
+    vfs_lock();
+    struct vnode *n = vfs_lookup_locked(path, cwd);
+    vfs_unlock();
+    return n;
 }
 
 /* Split an absolute path into parent path + final component. */

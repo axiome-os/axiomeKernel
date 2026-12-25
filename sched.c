@@ -916,8 +916,17 @@ static void fair_charge_locked(struct cpu *cpu, struct thread *t,
     eff->fair.slice_ns = (uint32_t)sched_eff_slice_ns(
         eff->qos, eff->burst_avg_ns, eff->qos_tagged);
     eff->fair.weight = 1;
+    /* Never allocate a group slot while charging: this runs for the
+       exiting thread too (sched_switch_tail charges `old`), after
+       sched_exit already freed its slot via rq_remove. Creating a
+       fresh slot here leaked one group slot per exited thread
+       (n_threads=0, never released); once the per-CPU table filled,
+       threads landed in the shared overflow slot, whose overwritten
+       group_id made detach a no-op and left stale fair entities in
+       the trees for rq_pick to resurrect. A missing slot just means
+       there is no group tree to charge (gent==NULL paths below). */
     struct fair_group_ent *gent =
-        fair_group_ent_get(st, eff->group_id, eff->qos, 1);
+        fair_group_ent_get(st, eff->group_id, eff->qos, 0);
     if (eff->fair.in_tree && gent)
         fair_ent_charge_tree(&gent->threads, &eff->fair, delta);
     else
@@ -2551,6 +2560,8 @@ void sched_exit(int status)
 
     spin_lock(&cpu->rq.lock);
     struct thread *next = rq_pick_locked(cpu, 0);
+    if (next == self)
+        next = 0; /* stale tree entry for the exiting thread: never resurrect */
     if (next)
     {
         next->state = THREAD_RUNNING;
@@ -2573,6 +2584,18 @@ void sched_exit(int status)
     {
         next = cpu->idle;
         if (next)
+        {
+            next->state = THREAD_RUNNING;
+            cpu->current = next;
+        }
+    }
+    if (next == self)
+    {
+        /* A stale pick/steal handed back the exiting thread itself:
+           fall back to the idle thread rather than parking the CPU
+           (IRQs are off here, so parking wedges the whole CPU). */
+        next = cpu->idle;
+        if (next && next != self)
         {
             next->state = THREAD_RUNNING;
             cpu->current = next;
