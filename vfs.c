@@ -831,10 +831,7 @@ struct vnode *vfs_lookup_locked(const char *path, const char *cwd)
 
 struct vnode *vfs_lookup(const char *path, const char *cwd)
 {
-    vfs_lock();
-    struct vnode *n = vfs_lookup_locked(path, cwd);
-    vfs_unlock();
-    return n;
+    return vfs_lookup_locked(path, cwd);
 }
 
 /* Split an absolute path into parent path + final component. */
