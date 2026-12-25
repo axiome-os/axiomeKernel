@@ -8,8 +8,7 @@
 #include "ide.h"
 #include "idt.h"
 #include "ioapic.h"
-#include "keyboard.h"
-#include "mouse.h"
+#include "hid.h"
 #include "pci.h"
 #include "pmm.h"
 #include "printk.h"
@@ -2384,11 +2383,7 @@ static void hid_complete(struct xhci_device *dev, int second, uint8_t completion
             : (trb_len > residual ? trb_len - residual : 0);
         uint8_t *report = (uint8_t *)(second ? dev->report2.virt : dev->report.virt);
         hid_report_log(dev, second, completion, residual);
-        if (proto == 1 && length >= 8)
-            keyboard_hid_boot_report(report[0], &report[2]);
-        else if (proto == 2 && length >= 3)
-            mouse_submit_event((int)(int8_t)report[1],
-                               (int)(int8_t)report[2], report[0] & 7);
+        hid_input_report(proto, report, length);
     } else {
         /* Endpoint may be halted (e.g. Transaction Error exhausting
            CErr); re-queueing alone would never complete. */

@@ -1,5 +1,7 @@
 #include "keyboard.h"
+#include "mouse.h"
 #include "tty.h"
+#include "hid.h"
 #include "input.h"
 #include "printk.h"
 #include "spinlock.h"
@@ -155,4 +157,17 @@ void keyboard_hid_boot_report(uint8_t modifiers, const uint8_t keys[6])
     for (i = 0; i < 6; i++)
         previous[i] = keys[i];
     __sync_lock_release(&hid_report_lock.locked);
+}
+
+/* HID layer entry point: xHCI delivers raw boot-protocol reports here.
+   Proto 1 (keyboard) -> keyboard_hid_boot_report; proto 2 (mouse) ->
+   mouse_submit_event. xHCI itself knows nothing about HID report formats
+   or keycodes - it only delivers bytes to this function. */
+void hid_input_report(uint8_t proto, const uint8_t *report, uint32_t length)
+{
+    if (proto == 1 && length >= 8)
+        keyboard_hid_boot_report(report[0], &report[2]);
+    else if (proto == 2 && length >= 3)
+        mouse_submit_event((int)(int8_t)report[1],
+                           (int)(int8_t)report[2], report[0] & 7);
 }
