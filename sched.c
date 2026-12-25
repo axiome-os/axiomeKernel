@@ -3088,27 +3088,26 @@ void sched_wake(struct thread *t)
        path observe READY and return. The thread never slept, so no
        fair placement applies (detach saved lags that go unused).
        Migration is safe only after it is no longer current here. */
+    int preempt = 0;
     unsigned long flags = spin_lock_irq(&cpu->rq.lock);
-    if (t->state == THREAD_BLOCKED && cpu->current == t)
+    if (t->state == THREAD_BLOCKED)
     {
         blocked_clear(t);
         t->state = THREAD_READY;
         /* Re-enter the fair trees: prepare_block detached it, and the
-         * suspend that follows observes READY and returns without
-         * switching, so it keeps running here. */
+           suspend that follows observes READY and returns without
+           switching, so it keeps running here. */
         fair_place_locked(cpu, t);
-        spin_unlock_irq(&cpu->rq.lock, flags);
         sched_donation_on_wake(t);
+        preempt = fair_wakeup_preempts_locked(cpu, t);
+        if (preempt)
+            cpu->need_reschedule = 1;
+        spin_unlock_irq(&cpu->rq.lock, flags);
         sched_notify_cpu(cpu);
         return;
     }
     spin_unlock_irq(&cpu->rq.lock, flags);
 
-    /* Wakeup placement (§9.2): previous CPU if idle, idle cache-sharer,
-       else least loaded affine CPU. Deadline threads are partitioned
-       (§5.3) and stay put; blocked threads are stable here because
-       stealing only moves READY threads. */
-    if (t->state == THREAD_READY && t->sched_cls != SCHED_CLASS_DEADLINE)
     {
         if (!((t->affinity >> cpu->id) & 1ULL))
         {
@@ -3128,7 +3127,6 @@ void sched_wake(struct thread *t)
         cpu = &g_cpus[t->cpu_id];
     }
 
-    int preempt = 0;
     for (;;)
     {
         /* Revalidate: a concurrent wake or migration may have moved the

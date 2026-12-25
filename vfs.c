@@ -782,7 +782,11 @@ struct vnode *vfs_lookup_locked(const char *path, const char *cwd)
         if (*rel == 0)
             n = sb->root;
         else
+        {
+            vfs_unlock();
             n = sb->ops->lookup(sb, sb->root, rel);
+            vfs_lock();
+        }
         if (!n)
             return 0;
         if (n->type == VFS_SYMLINK && n != sb->root && n->data)
@@ -1428,9 +1432,9 @@ size_t vfs_read(struct vnode *n, size_t off, void *buf, size_t len)
 {
     if (!n || !n->sb) return 0;
     vfs_lock();
-    size_t r = n->sb->ops->read(n->sb, n, off, buf, len);
+    struct vfs_super *sb = n->sb;
     vfs_unlock();
-    return r;
+    return sb->ops->read(sb, n, off, buf, len);
 }
 
 long vfs_write(struct vnode *n, size_t off, const void *buf, size_t len)
@@ -1452,7 +1456,13 @@ long vfs_write(struct vnode *n, size_t off, const void *buf, size_t len)
     }
     else
     {
+        /* Release vfs_lock before the filesystem write, which may block
+           on disk I/O. Holding it here serializes ALL VFS operations
+           behind every write (e.g. syslogd writing to its log blocks
+           stat() lookups from other processes). */
+        vfs_unlock();
         r = (long)n->sb->ops->write(n->sb, n, off, buf, len);
+        vfs_lock();
         if (r > 0)
         {
             int64_t now = vfs_now_sec();
