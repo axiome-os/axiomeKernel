@@ -304,6 +304,11 @@ struct xhci_device {
     uint8_t interval2;
     uint16_t max_packet2;
     uint16_t report_size2;
+    /* Indexed by interface (0 = primary, 1 = second). */
+    uint16_t report_desc_len[2];
+    uint8_t use_layout[2];       /* mouse runs in report protocol */
+    struct hid_mouse_layout layout[2];
+    uint8_t led_sent[2];         /* last LED byte sent, 0xff = never */
     int pending2;
     uint64_t pending_trb2;
     uint32_t hid_reports2;
@@ -985,7 +990,11 @@ static int transfer_wait_unlocked(struct xhci_device *dev, uint64_t wanted,
                 continue;
             }
         }
-        if (type == 32 && slot == dev->slot && pointer == wanted) {
+        /* An EP0 error event points at the Setup or Data TRB, not at the
+           Status TRB we wait for. */
+        int ep0_error = ((event->control >> 16) & 0x1f) == 1 &&
+                        completion != 1 && completion != 13;
+        if (type == 32 && slot == dev->slot && (pointer == wanted || ep0_error)) {
             if (residual)
                 /* On Success (cc==1) ignore the event residual unless
                    XHCI_TRUST_TX_LENGTH is set; some HCs report garbage
@@ -1030,6 +1039,10 @@ static uint64_t setup_value(uint8_t request_type, uint8_t request,
            ((uint64_t)value << 16) | ((uint64_t)index << 32) |
            ((uint64_t)length << 48);
 }
+
+static int reset_endpoint(struct xhci_device *dev, uint8_t ep_num, int is_in);
+static int set_tr_dequeue_ptr(struct xhci_device *dev, uint8_t ep_num, int is_in,
+                              uint64_t dequeue_ptr);
 
 static int control_transfer(struct xhci_device *dev, uint8_t request_type,
                             uint8_t request, uint16_t value, uint16_t index,
@@ -1081,6 +1094,15 @@ static int control_transfer(struct xhci_device *dev, uint8_t request_type,
     xhci_dma_wmb();
     c->doorbell[dev->slot] = 1;
     int result = transfer_wait(dev, status, 0);
+    /* Babble, transaction error and stall halt EP0: un-halt it, or every
+       later control transfer to this device fails. */
+    if (result == -3 || result == -4 || result == -6) {
+        reset_endpoint(dev, 0, 1);
+        set_tr_dequeue_ptr(dev, 0, 1,
+                           (dev->ep0.dma.phys +
+                            (uint64_t)dev->ep0.enqueue * sizeof(struct xhci_trb)) |
+                           ((uint64_t)dev->ep0.cycle & 1u));
+    }
     if (result == 0 && length && input && data)
         memcpy(data, dev->ep0_data.virt, length);
     if (c)
@@ -1446,17 +1468,23 @@ static int find_boot_interfaces(struct xhci_device *dev, const uint8_t *cfg,
     uint8_t interface = 0xff;
     uint8_t protocol = 0;
     int found = 0;
+    uint16_t desc_len = 0;
     for (uint16_t off = 0; off + 2 <= length && cfg[off] >= 2;
          off += cfg[off]) {
         if (off + cfg[off] > length)
             break;
         if (cfg[off + 1] == 4 && cfg[off] >= 9) {
             interface = 0xff;
+            desc_len = 0;
             if (cfg[off + 5] == 3 && cfg[off + 6] == 1 &&
                 (cfg[off + 7] == 1 || cfg[off + 7] == 2)) {
                 interface = cfg[off + 2];
                 protocol = cfg[off + 7];
             }
+        } else if (cfg[off + 1] == 0x21 && cfg[off] >= 9 && interface != 0xff &&
+                   cfg[off + 6] == 0x22) {
+            /* HID descriptor: length of the report descriptor. */
+            desc_len = (uint16_t)(cfg[off + 7] | ((uint16_t)cfg[off + 8] << 8));
         } else if (cfg[off + 1] == 5 && cfg[off] >= 7 && interface != 0xff &&
                    (cfg[off + 2] & 0x80) && (cfg[off + 3] & 3) == 3) {
             uint8_t ep = cfg[off + 2] & 0xf;
@@ -1477,6 +1505,8 @@ static int find_boot_interfaces(struct xhci_device *dev, const uint8_t *cfg,
                 dev->max_packet2 = mps;
                 dev->interval2 = cfg[off + 6];
             }
+            if (found < 2)
+                dev->report_desc_len[found] = desc_len;
             found++;
             interface = 0xff;   /* one IN endpoint per interface */
         }
@@ -2218,6 +2248,59 @@ static int configure_msc(struct xhci_device *dev)
     return 0;
 }
 
+/* Keyboards stay in boot protocol. Mice go to report protocol so the wheel
+   is reported, falling back to boot protocol if the descriptor is unusable. */
+static int hid_set_protocol(struct xhci_device *dev, int second)
+{
+    uint8_t iface = second ? dev->interface2 : dev->interface;
+    uint8_t proto = second ? dev->protocol2 : dev->protocol;
+    uint16_t *size = second ? &dev->report_size2 : &dev->report_size;
+    uint16_t len = dev->report_desc_len[second];
+
+    dev->use_layout[second] = 0;
+    dev->led_sent[second] = 0xff;
+    *size = proto == 1 ? 8 : 3;
+
+    if (proto == 2 && len && len <= PAGE_SIZE &&
+        control_transfer(dev, 0x81, 6, 0x2200, iface, 0, len) == 0 &&
+        hid_parse_mouse((const uint8_t *)dev->ep0_data.virt, len,
+                        &dev->layout[second]) == 0 &&
+        control_transfer(dev, 0x21, 11, 1, iface, 0, 0) == 0) {
+        dev->use_layout[second] = 1;
+        *size = dev->layout[second].report_bytes;
+        printk("xHCI: slot %u mouse report protocol, wheel=%u\n",
+               dev->slot, dev->layout[second].wheel_size ? 1u : 0u);
+        return 0;
+    }
+    /* SET_PROTOCOL with wValue=0 selects boot protocol, per interface. */
+    return control_transfer(dev, 0x21, 11, 0, iface, 0, 0);
+}
+
+/* TRB length of an interrupt transfer: the largest report rounded up to
+   whole packets. */
+static uint16_t hid_trb_len(struct xhci_device *dev, int second)
+{
+    uint16_t size = second ? dev->report_size2 : dev->report_size;
+    uint16_t mps = second ? dev->max_packet2 : dev->max_packet;
+    return size > mps ? (uint16_t)((size + mps - 1) / mps * mps) : mps;
+}
+
+/* Send changed lock-key state to keyboards. Poll context only: it waits. */
+static void hid_sync_leds(struct xhci_device *dev)
+{
+    for (int i = 0; i < 2; i++) {
+        uint8_t proto = i ? dev->protocol2 : dev->protocol;
+        uint8_t leds = hid_led_state();
+        if (proto != 1 || dev->led_sent[i] == leds)
+            continue;
+        dev->led_sent[i] = leds; /* set first: no retry storm on failure */
+        /* SET_REPORT, Output report, ID 0, one byte. */
+        if (control_transfer(dev, 0x21, 9, 0x0200,
+                             i ? dev->interface2 : dev->interface, &leds, 1) != 0)
+            printk("xHCI: slot %u keyboard LED update failed\n", dev->slot);
+    }
+}
+
 static int configure_hid(struct xhci_device *dev)
 {
     uint8_t device_desc[18];
@@ -2286,20 +2369,17 @@ static int configure_hid(struct xhci_device *dev)
         return -1;
     if (control_transfer(dev, 0x00, 9, dev->configuration, 0, 0, 0) < 0)
         return -1;
-    /* SET_PROTOCOL with wValue=0 selects boot protocol, per interface. */
-    if (control_transfer(dev, 0x21, 11, 0, dev->interface, 0, 0) < 0)
+    if (hid_set_protocol(dev, 0) < 0)
         return -1;
-    if (dci2 && control_transfer(dev, 0x21, 11, 0, dev->interface2, 0, 0) < 0)
+    if (dci2 && hid_set_protocol(dev, 1) < 0)
         return -1;
-    dev->report_size = dev->protocol == 1 ? 8 : 3;
-    dev->report_size2 = dev->protocol2 == 1 ? 8 : 3;
     dev->dev_type = DEV_TYPE_HID;
     dev->active = 1;
-    printk("xHCI: port %u slot %u HID boot %s ep %u mps %u\n",
+    printk("xHCI: port %u slot %u HID %s ep %u mps %u\n",
            dev->port, dev->slot, dev->protocol == 1 ? "keyboard" : "mouse",
            dev->endpoint, dev->max_packet);
     if (dci2)
-        printk("xHCI: port %u slot %u HID boot %s ep %u mps %u (iface2)\n",
+        printk("xHCI: port %u slot %u HID %s ep %u mps %u (iface2)\n",
                dev->port, dev->slot, dev->protocol2 == 1 ? "keyboard" : "mouse",
                dev->endpoint2, dev->max_packet2);
     return 0;
@@ -2310,7 +2390,6 @@ static void queue_interrupt_ep(struct xhci_device *dev, int second)
     struct xhci_ring *ring = second ? &dev->intr2 : &dev->intr;
     struct xhci_dma *report = second ? &dev->report2 : &dev->report;
     uint16_t report_size = second ? dev->report_size2 : dev->report_size;
-    uint16_t max_packet = second ? dev->max_packet2 : dev->max_packet;
     uint8_t endpoint = second ? dev->endpoint2 : dev->endpoint;
     if (dev->dev_type != DEV_TYPE_HID) return;
     if (second && !dev->protocol2) return;
@@ -2327,13 +2406,13 @@ static void queue_interrupt_ep(struct xhci_device *dev, int second)
     if (c)
         xhci_mutex_lock(&c->mutex);
     memset(report->virt, 0, report_size);
-    /* WB is coherent on x86: no clflush needed. Use max_packet for the TRB
-       length (many mice send 4 bytes even in boot protocol, report_size=3
-       would cause Babble/Data Buffer errors). */
+    /* WB is coherent on x86: no clflush needed. The TRB length is at least
+       max_packet (many mice send 4 bytes even in boot protocol, a length
+       of 3 would cause Babble/Data Buffer errors). */
     /* DIR_IN: interrupt endpoint is IN; QEMU derives direction from the
        endpoint context, strict HCs use the TRB DIR bit. */
     uint64_t trb = ring_push(ring, report->phys,
-                             max_packet, TRB_TYPE(1) | TRB_IOC | TRB_DIR_IN);
+                             hid_trb_len(dev, second), TRB_TYPE(1) | TRB_IOC | TRB_DIR_IN);
     if (second) {
         dev->pending_trb2 = trb;
         dev->pending2 = 1;
@@ -2372,18 +2451,18 @@ static void hid_complete(struct xhci_device *dev, int second, uint8_t completion
                          uint32_t residual, uint8_t slot, int defer)
 {
     uint8_t proto = second ? dev->protocol2 : dev->protocol;
-    uint16_t rsize = second ? dev->report_size2 : dev->report_size;
     if (completion == 1 || completion == 13) {
-        /* Residual is relative to the TRB length (max_packet), not
-           report_size: a short mouse report (4 of 17 bytes, resid=13)
-           must still dispatch. cc==1 residual is forced 0 by caller. */
-        uint32_t trb_len = second ? dev->max_packet2 : dev->max_packet;
-        uint32_t length = (completion == 1)
-            ? rsize
-            : (trb_len > residual ? trb_len - residual : 0);
+        /* Residual is relative to the TRB length, not report_size: a short
+           report (4 of 17 bytes, resid=13) must still dispatch. cc==1
+           residual is forced 0 by the caller. */
+        uint32_t trb_len = hid_trb_len(dev, second);
+        uint32_t length = trb_len > residual ? trb_len - residual : 0;
         uint8_t *report = (uint8_t *)(second ? dev->report2.virt : dev->report.virt);
         hid_report_log(dev, second, completion, residual);
-        hid_input_report(proto, report, length);
+        if (dev->use_layout[second])
+            hid_mouse_report(&dev->layout[second], report, length);
+        else
+            hid_input_report(proto, report, length);
     } else {
         /* Endpoint may be halted (e.g. Transaction Error exhausting
            CErr); re-queueing alone would never complete. */
@@ -2516,6 +2595,7 @@ void xhci_poll(void)
                 queue_interrupt_ep(d, 0);
             if (d->protocol2 && !d->pending2)
                 queue_interrupt_ep(d, 1);
+            hid_sync_leds(d);
         }
         xhci_mutex_unlock(&c->mutex);
         if (enum_port) {
