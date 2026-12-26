@@ -23,6 +23,11 @@
 
 #define XHCI_MAX_PORTS 127
 #define XHCI_RING_TRBS 256
+/* Set to 0 to run purely polled if interrupts misbehave. */
+#define XHCI_ENABLE_IRQ 1
+/* Completion codes that leave an endpoint halted: babble, transaction
+   error, stall. */
+#define XHCI_CC_HALTS(cc) ((cc) == 3 || (cc) == 4 || (cc) == 6)
 #define XHCI_TIMEOUT 20000000u
 /* Iteration backstop for event waits when no wall-clock deadline applies
    (and as a safety net if the clock stalls mid-wait). The primary timeout
@@ -309,6 +314,7 @@ struct xhci_device {
     uint8_t use_layout[2];       /* mouse runs in report protocol */
     struct hid_mouse_layout layout[2];
     uint8_t led_sent[2];         /* last LED byte sent, 0xff = never */
+    uint32_t wait_ms;            /* transfer timeout override, 0 = 5 s */
     int pending2;
     uint64_t pending_trb2;
     uint32_t hid_reports2;
@@ -350,7 +356,7 @@ struct xhci_device {
     uint8_t msc_sense_asc;
     uint8_t msc_sense_ascq;
     struct xhci_mutex bot_mutex;   /* serializes whole BOT transactions */
-    struct block_dev blk;
+    struct block_dev *blk;       /* new one per attach; priv=0 once gone */
     struct device *blk_dev;
     struct xhci_controller *ctrl;
 };
@@ -371,7 +377,9 @@ struct xhci_controller {
     uint8_t event_cycle;
     struct xhci_dma dcbaa;
     struct xhci_dma scratch_array;
-    struct xhci_dma scratch[32];
+    struct xhci_dma scratch;     /* all scratchpad pages, contiguous */
+    int hse_reported;
+    int scanning;                /* one port scan at a time */
     struct xhci_dma command;
     struct xhci_dma event;
     struct xhci_dma erst;
@@ -395,6 +403,18 @@ static struct xhci_controller hcs[XHCI_MAX_CONTROLLERS];
 static int n_hcs;
 static struct xhci_controller *cur_hc;
 #define hc (*cur_hc)
+
+static inline uint32_t rd32(volatile void *p);
+
+static volatile uint8_t *portsc_reg(struct xhci_controller *c, uint8_t port)
+{
+    return c->op + 0x400 + (uint32_t)(port - 1) * 0x10;
+}
+
+static int port_connected(struct xhci_device *dev)
+{
+    return (rd32(portsc_reg(dev->ctrl, dev->port)) & PORTSC_CCS) != 0;
+}
 
 static inline uint32_t rd32(volatile void *p)
 {
@@ -506,6 +526,11 @@ static int wait32(volatile void *reg, uint32_t mask, uint32_t value)
 static int dma_alloc_for(struct xhci_controller *c, struct xhci_dma *dma,
                          uint32_t pages)
 {
+    /* Already allocated (device slot reused): wipe and keep it. */
+    if (dma->virt && dma->pages >= pages) {
+        memset(dma->virt, 0, (size_t)dma->pages * PAGE_SIZE);
+        return 0;
+    }
     void *phys = 0;
     int need32 = c && c->need_dma32;
     if (need32) {
@@ -645,8 +670,11 @@ static void legacy_handoff(struct xhci_controller *c, uint32_t hcc)
             /* Clear all SMI enables - some BIOSes freeze if SMIs remain
                armed when interrupts fire (Haiku XHCI_LEGCTLSTS logic). */
             uint32_t ctl = rd32(ext + 4);
-            /* DISABLE_SMI mask = (0x3<<1)|(0xff<<5)|(0x7<<17); clear those bits */
-            ctl &= ~((0x3u << 1) | (0xffu << 5) | (0x7u << 17));
+            /* Keep only the reserved bits (1-3, 5-12, 17-19), which turns
+               every SMI enable off, and clear pending SMI events (29-31,
+               write 1 to clear). */
+            ctl &= (0x7u << 1) | (0xffu << 5) | (0x7u << 17);
+            ctl |= 0x7u << 29;
             wr32(ext + 4, ctl);
             (void)rd32(ext + 4); /* flush */
             printk("xHCI: legacy SMI disabled, ctl=0x%x\n", ctl);
@@ -685,9 +713,9 @@ static void event_advance(struct xhci_controller *c)
    Haiku does WriteOpReg(STS, ReadOpReg(STS)) and IMAN handling. */
 static void xhci_ack_irq(struct xhci_controller *c)
 {
-    /* Clear Host Controller Error + Event Interrupt bits (W1C). */
-    uint32_t sts = rd32(c->op + 4);
-    wr32(c->op + 4, sts | (1u << 3)); /* STS_EINT = bit3 */
+    /* USBSTS bits are write-1-to-clear: write EINT only, so that host
+       system errors and port change flags are not silently wiped. */
+    wr32(c->op + 4, 1u << 3);
     /* Clear interrupter pending (IMAN IP bit 0 + IE bit1 stays). */
     volatile uint8_t *ir = c->runtime + 0x20;
     uint32_t iman = rd32(ir);
@@ -695,7 +723,7 @@ static void xhci_ack_irq(struct xhci_controller *c)
 }
 
 /* Interrupt handler - called via hal_irq_dispatch for vector 0x30-0x33.
-   Drains event ring similarly to xhci_poll but also acks IRQ. */
+   Only acks and flags; the event ring is drained by the pollers. */
 static void xhci_irq_handler(void *ctx, void *frame)
 {
     (void)frame;
@@ -940,7 +968,8 @@ static int transfer_wait_unlocked(struct xhci_device *dev, uint64_t wanted,
     uint64_t start = clock_mono_ns();
     uint64_t deadline = 0;
     if (start != 0 && apic_get_ticks() != 0)
-        deadline = start + 5000ULL * 1000000ULL; /* 5s */
+        deadline = start + (uint64_t)(dev->wait_ms ? dev->wait_ms : 5000) *
+                   1000000ULL;
     /* Loop until the wall-clock deadline, not an iteration count: 20M
        iterations take well under 5s on bare metal, so the old guard timed
        out transfers (e.g. MSC TEST UNIT READY while a flash device is
@@ -1040,6 +1069,7 @@ static uint64_t setup_value(uint8_t request_type, uint8_t request,
            ((uint64_t)length << 48);
 }
 
+static int stop_endpoint(struct xhci_device *dev, uint8_t ep_num, int is_in);
 static int reset_endpoint(struct xhci_device *dev, uint8_t ep_num, int is_in);
 static int set_tr_dequeue_ptr(struct xhci_device *dev, uint8_t ep_num, int is_in,
                               uint64_t dequeue_ptr);
@@ -1094,10 +1124,13 @@ static int control_transfer(struct xhci_device *dev, uint8_t request_type,
     xhci_dma_wmb();
     c->doorbell[dev->slot] = 1;
     int result = transfer_wait(dev, status, 0);
-    /* Babble, transaction error and stall halt EP0: un-halt it, or every
-       later control transfer to this device fails. */
-    if (result == -3 || result == -4 || result == -6) {
-        reset_endpoint(dev, 0, 1);
+    /* A halted EP0 needs a reset, a timed out one a stop, and both need the
+       abandoned TD skipped, or every later control transfer fails. */
+    if (XHCI_CC_HALTS(-result) || result == -255) {
+        if (result == -255)
+            stop_endpoint(dev, 0, 1);
+        else
+            reset_endpoint(dev, 0, 1);
         set_tr_dequeue_ptr(dev, 0, 1,
                            (dev->ep0.dma.phys +
                             (uint64_t)dev->ep0.enqueue * sizeof(struct xhci_trb)) |
@@ -1631,14 +1664,6 @@ static int xhci_bulk_transfer(struct xhci_device *dev, struct xhci_ring *ring,
     /* TD_SIZE for Normal TRB: remaining max-packet packets capped 31.
        For bulk single-TRB TD, TD_SIZE=0 is correct; for larger we chunk
        via msc layer so keep 0. */
-    /* Flush data buffer before device DMA: for OUT, buffer must be in RAM;
-       for IN, invalidate so device write lands visible. */
-    if (!is_in && len) {
-        /* Find associated DMA buffer to flush - we flush by phys lookup. */
-        /* We flush via virt where possible: msc_data/msc_cbw/csw are page-aligned. */
-        /* Caller already copies data into DMA buffer; ensure flushed. */
-        // generic flush: we flush the DMA region via its virt if known
-    }
     /* Lock across push + doorbell + wait: otherwise a preemption between
        the doorbell and transfer_wait lets the idle poller claim the
        completion, and this transfer "times out" spuriously. */
@@ -1651,10 +1676,11 @@ static int xhci_bulk_transfer(struct xhci_device *dev, struct xhci_ring *ring,
     c->doorbell[dev->slot] = dci;
     int rc = transfer_wait(dev, trb, resid);
     if (rc < 0) {
-        if (rc == -6 || rc == -255) {
+        int halted = XHCI_CC_HALTS(-rc);
+        if ((halted || rc == -255) && port_connected(dev)) {
             printk("xHCI: bulk %s ep %u is_in %d len %u, resetting endpoint\n",
-                   rc == -255 ? "timeout" : "stall", ep_num, is_in, len);
-            bulk_endpoint_recover(dev, ring, ep_num, is_in, rc == -6);
+                   rc == -255 ? "timeout" : "error", ep_num, is_in, len);
+            bulk_endpoint_recover(dev, ring, ep_num, is_in, halted);
         } else {
             printk("xHCI: bulk transfer failed rc=%d (%s) dci %u len %u\n",
                    rc, xhci_cc_string((uint8_t)-rc), dci, len);
@@ -1768,11 +1794,13 @@ static int msc_bot_once(struct xhci_device *dev, const uint8_t *cdb, uint8_t cdb
                legitimate (e.g. last block). The caller must check via CSW. */
             size_t got = xfer_len > resid ? xfer_len - resid : 0;
             if (got > xfer_len) got = xfer_len;
-            memcpy(data, dev->msc_data.virt, got);
+            if (data != dev->msc_data.virt)
+                memcpy(data, dev->msc_data.virt, got);
             if (got < xfer_len)
                 memset((uint8_t *)data + got, 0, xfer_len - got);
         } else {
-            memcpy(dev->msc_data.virt, data, xfer_len);
+            if (data != dev->msc_data.virt)
+                memcpy(dev->msc_data.virt, data, xfer_len);
             xhci_clflush_range(dev->msc_data.virt, xfer_len);
             barrier();
             rc = xhci_bulk_transfer(dev, &dev->bulk_out, dev->bulk_out_ep, 0,
@@ -1819,6 +1847,10 @@ static int msc_bot(struct xhci_device *dev, const uint8_t *cdb, uint8_t cdb_len,
     xhci_mutex_lock(&dev->bot_mutex);
     int rc = -1;
     for (int attempt = 0; attempt < 3; attempt++) {
+        if (!port_connected(dev)) {
+            rc = -1;
+            break;
+        }
         rc = msc_bot_once(dev, cdb, cdb_len, xfer_len, dir_in, data);
         if (rc == 0 || (rc != -1 && rc != -102))
             break;
@@ -1974,94 +2006,73 @@ static int msc_write_blocks(struct xhci_device *dev, uint64_t lba,
     return msc_bot(dev, cdb, 10, xfer, 0, (void *)buf);
 }
 
-/* ---- Block device layer ---- */
-static int xhci_block_read(struct block_dev *bd, uint64_t lba, uint32_t count, void *buf)
+/* All reads and writes go through here. bot_mutex is held across the whole
+   bounce buffer use, and partial device blocks are read-modify-written.
+   bd (may be 0) must still be the attached disk. Returns bytes transferred
+   (short only at the end of the disk) or -1. */
+static long msc_rw(struct xhci_device *dev, const struct block_dev *bd,
+                   uint64_t pos, void *buf, size_t len, int write)
+{
+    long result = -1;
+    size_t done = 0;
+    xhci_mutex_lock(&dev->bot_mutex);
+    if (!dev->active || dev->dev_type != DEV_TYPE_MSC || (bd && dev->blk != bd))
+        goto out;
+    uint32_t bs = dev->block_size;
+    uint8_t *bounce = (uint8_t *)dev->msc_data.virt;
+    if (!bs || bs > dev->msc_data.pages * PAGE_SIZE)
+        goto out;
+    size_t room = (size_t)(dev->msc_data.pages * PAGE_SIZE) / bs * bs;
+    uint64_t capacity = dev->block_count * bs;
+    if (pos >= capacity)
+        len = 0;
+    else if (len > capacity - pos)
+        len = (size_t)(capacity - pos);
+    while (done < len) {
+        uint64_t lba = (pos + done) / bs;
+        size_t skip = (size_t)((pos + done) % bs);
+        size_t chunk = len - done;
+        if (chunk > room - skip)
+            chunk = room - skip;
+        uint32_t n = (uint32_t)((skip + chunk + bs - 1) / bs);
+        if (!write || skip || (skip + chunk) % bs) {
+            if (msc_read_blocks(dev, lba, n, bounce) < 0)
+                goto out;
+        }
+        if (write) {
+            memcpy(bounce + skip, (const uint8_t *)buf + done, chunk);
+            if (msc_write_blocks(dev, lba, n, bounce) < 0)
+                goto out;
+        } else {
+            memcpy((uint8_t *)buf + done, bounce + skip, chunk);
+        }
+        done += chunk;
+    }
+    result = (long)done;
+out:
+    xhci_mutex_unlock(&dev->bot_mutex);
+    return result;
+}
+
+/* ---- Block device layer (512-byte sectors) ---- */
+static int xhci_block_io(struct block_dev *bd, uint64_t lba, uint32_t count,
+                         void *buf, int write)
 {
     struct xhci_device *dev = (struct xhci_device *)bd->priv;
-    if (!dev || !dev->active || dev->dev_type != DEV_TYPE_MSC)
+    if (!dev || lba + count > bd->total_sectors)
         return -1;
-    if (dev->block_size == 0 || dev->block_count == 0)
-        return -1;
-    uint8_t *p = (uint8_t *)buf;
-    uint64_t total_bytes = (uint64_t)count * 512;
-    /* Fast path: native 512-byte blocks — counts are already device blocks. */
-    if (dev->block_size == 512) {
-        if (lba + count > dev->block_count)
-            return -1;
-        uint64_t cur = lba;
-        uint32_t remain = count;
-        while (remain) {
-            uint32_t chunk = remain;
-            /* Limit per BOT to bounce size (8 pages = 32K = 64*512). */
-            uint32_t max_chunk = (dev->msc_data.pages * PAGE_SIZE) / dev->block_size;
-            if (chunk > max_chunk) chunk = max_chunk;
-            if (msc_read_blocks(dev, cur, chunk, p) < 0)
-                return -1;
-            cur += chunk;
-            p += chunk * 512;
-            remain -= chunk;
-        }
-        return 0;
-    }
-    /* Non-512 block size: translate 512-sector LBA to device LBA. */
-    if (lba * 512 >= dev->block_count * dev->block_size)
-        return -1;
-    size_t done = 0;
-    while (done < total_bytes) {
-        uint64_t byte_off = lba * 512 + done;
-        uint64_t dev_lba = byte_off / dev->block_size;
-        uint32_t dev_off = (uint32_t)(byte_off % dev->block_size);
-        /* How many bytes we can copy from this position without crossing a
-           device block boundary more than bounce allows. */
-        size_t remain = total_bytes - done;
-        size_t max_bytes = dev->msc_data.pages * PAGE_SIZE;
-        if (remain < max_bytes) max_bytes = remain;
-        /* Ensure we don't read a partial device block at the tail unless
-           necessary: round max_bytes up to cover the offset inside first block. */
-        size_t eff = dev_off + max_bytes;
-        uint32_t nblocks = (uint32_t)((eff + dev->block_size - 1) / dev->block_size);
-        if (dev_lba + nblocks > dev->block_count)
-            nblocks = (uint32_t)(dev->block_count - dev_lba);
-        if (nblocks == 0) return -1;
-        if (msc_read_blocks(dev, dev_lba, nblocks, dev->msc_data.virt) < 0)
-            return -1;
-        size_t avail = nblocks * dev->block_size - dev_off;
-        size_t copy = remain < avail ? remain : avail;
-        memcpy(p + done, (uint8_t *)dev->msc_data.virt + dev_off, copy);
-        done += copy;
-    }
-    return 0;
+    size_t bytes = (size_t)count * 512;
+    return msc_rw(dev, bd, lba * 512, buf, bytes, write) == (long)bytes ? 0 : -1;
+}
+
+static int xhci_block_read(struct block_dev *bd, uint64_t lba, uint32_t count, void *buf)
+{
+    return xhci_block_io(bd, lba, count, buf, 0);
 }
 
 static int xhci_block_write(struct block_dev *bd, uint64_t lba, uint32_t count, const void *buf)
 {
-    struct xhci_device *dev = (struct xhci_device *)bd->priv;
-    if (!dev || !dev->active || dev->dev_type != DEV_TYPE_MSC)
-        return -1;
-    if (dev->block_size != 512) {
-        /* Writes for non-512 blocks require read-modify-write of the
-           containing device blocks, not implemented for now. */
-        printk("xHCI: write with block_size %u not supported\n", dev->block_size);
-        return -1;
-    }
-    if (dev->block_size == 0) return -1;
-    if (lba + count > dev->block_count) return -1;
-    const uint8_t *p = (const uint8_t *)buf;
-    uint64_t cur = lba;
-    uint32_t remain = count;
-    while (remain) {
-        uint32_t chunk = remain;
-        uint32_t max_chunk = (dev->msc_data.pages * PAGE_SIZE) / dev->block_size;
-        if (chunk > max_chunk) chunk = max_chunk;
-        /* Copy into bounce before issuing BOT OUT */
-        memcpy(dev->msc_data.virt, p, chunk * dev->block_size);
-        if (msc_write_blocks(dev, cur, chunk, dev->msc_data.virt) < 0)
-            return -1;
-        cur += chunk;
-        p += chunk * 512;
-        remain -= chunk;
-    }
-    return 0;
+    return xhci_block_io(bd, lba, count, (void *)buf, 1);
 }
 
 /* USB MSC flush: issue a real SCSI SYNCHRONIZE CACHE (10) (0x35) over
@@ -2085,39 +2096,13 @@ static int xhci_block_flush(struct block_dev *bd)
 static long xhci_dev_read(struct device *d, uint64_t off, void *buf, size_t len)
 {
     struct xhci_device *dev = (struct xhci_device *)d->priv;
-    if (!dev || !dev->active || dev->dev_type != DEV_TYPE_MSC)
-        return -1;
-    if (dev->block_size == 0) return -1;
-    uint64_t lba = off / dev->block_size;
-    uint32_t nblocks = (uint32_t)((len + dev->block_size - 1) / dev->block_size);
-    if (nblocks == 0) return 0;
-    uint8_t *tmp = (uint8_t *)kmalloc(nblocks * dev->block_size);
-    if (!tmp) return -1;
-    if (msc_read_blocks(dev, lba, nblocks, tmp) < 0) { kfree(tmp); return -1; }
-    size_t copy = len < nblocks * dev->block_size ? len : nblocks * dev->block_size;
-    memcpy(buf, tmp, copy);
-    kfree(tmp);
-    return (long)copy;
+    return dev ? msc_rw(dev, 0, off, buf, len, 0) : -1;
 }
 
 static long xhci_dev_write(struct device *d, uint64_t off, const void *buf, size_t len)
 {
     struct xhci_device *dev = (struct xhci_device *)d->priv;
-    if (!dev || !dev->active || dev->dev_type != DEV_TYPE_MSC)
-        return -1;
-    if (dev->block_size != 512) return -1;
-    uint64_t lba = off / dev->block_size;
-    uint32_t nblocks = (uint32_t)((len + dev->block_size - 1) / dev->block_size);
-    if (nblocks == 0) return 0;
-    size_t alloc = nblocks * dev->block_size;
-    uint8_t *tmp = (uint8_t *)kmalloc(alloc);
-    if (!tmp) return -1;
-    memcpy(tmp, buf, len);
-    if (len < alloc) memset(tmp + len, 0, alloc - len);
-    int r = msc_write_blocks(dev, lba, nblocks, tmp);
-    kfree(tmp);
-    if (r < 0) return -1;
-    return (long)len;
+    return dev ? msc_rw(dev, 0, off, (void *)buf, len, 1) : -1;
 }
 
 static int configure_msc(struct xhci_device *dev)
@@ -2185,28 +2170,35 @@ static int configure_msc(struct xhci_device *dev)
     if (msc_read_capacity(dev) < 0)
         return -1;
 
-    /* Register block device for VFS + /dev */
-    dev->blk.bus = 99; /* marker for USB */
-    dev->blk.drive = dev->port;
-    dev->blk.present = 1;
-    dev->blk.total_sectors = dev->block_count * (dev->block_size / 512);
+    /* Register block device for VFS + /dev. A fresh block_dev each time, so
+       an old mount can never write to a newly plugged disk. */
+    dev->blk = (struct block_dev *)kmalloc(sizeof(struct block_dev));
+    if (!dev->blk)
+        return -1;
+    memset(dev->blk, 0, sizeof(*dev->blk));
+    dev->blk->bus = 99; /* marker for USB */
+    dev->blk->drive = dev->port;
+    dev->blk->present = 1;
+    dev->blk->total_sectors = dev->block_count * (dev->block_size / 512);
     if (dev->block_size % 512 != 0) {
         /* Round up sector count for non-512. */
-        dev->blk.total_sectors = (dev->block_count * dev->block_size + 511) / 512;
+        dev->blk->total_sectors = (dev->block_count * dev->block_size + 511) / 512;
     }
-    dev->blk.read_fn = xhci_block_read;
-    dev->blk.write_fn = xhci_block_write;
-    dev->blk.flush_fn = xhci_block_flush;
-    dev->blk.priv = dev;
+    dev->blk->read_fn = xhci_block_read;
+    dev->blk->write_fn = xhci_block_write;
+    dev->blk->flush_fn = xhci_block_flush;
+    dev->blk->priv = dev;
 
-    if (!device_find("usb0")) {
+    if (dev->blk_dev) {
+        dev->blk_dev->total_sectors = dev->blk->total_sectors;
+    } else if (!device_find("usb0")) {
         struct device *d = (struct device *)kmalloc(sizeof(struct device));
         if (d) {
             memset(d, 0, sizeof(*d));
             strcpy(d->name, "usb0");
             d->major = 0x55; d->minor = 0;
             d->type = DEV_BLOCK;
-            d->total_sectors = dev->blk.total_sectors;
+            d->total_sectors = dev->blk->total_sectors;
             d->priv = dev;
             d->ops.read = xhci_dev_read;
             d->ops.write = xhci_dev_write;
@@ -2227,7 +2219,7 @@ static int configure_msc(struct xhci_device *dev)
                 strcpy(d->name, name);
                 d->major = 0x55; d->minor = (uint32_t)i;
                 d->type = DEV_BLOCK;
-                d->total_sectors = dev->blk.total_sectors;
+                d->total_sectors = dev->blk->total_sectors;
                 d->priv = dev;
                 d->ops.read = xhci_dev_read;
                 d->ops.write = xhci_dev_write;
@@ -2293,11 +2285,15 @@ static void hid_sync_leds(struct xhci_device *dev)
         uint8_t leds = hid_led_state();
         if (proto != 1 || dev->led_sent[i] == leds)
             continue;
+        if (!port_connected(dev))
+            return;
         dev->led_sent[i] = leds; /* set first: no retry storm on failure */
+        dev->wait_ms = 250;      /* never stall polling for long */
         /* SET_REPORT, Output report, ID 0, one byte. */
         if (control_transfer(dev, 0x21, 9, 0x0200,
                              i ? dev->interface2 : dev->interface, &leds, 1) != 0)
             printk("xHCI: slot %u keyboard LED update failed\n", dev->slot);
+        dev->wait_ms = 0;
     }
 }
 
@@ -2463,6 +2459,8 @@ static void hid_complete(struct xhci_device *dev, int second, uint8_t completion
             hid_mouse_report(&dev->layout[second], report, length);
         else
             hid_input_report(proto, report, length);
+    } else if (!port_connected(dev)) {
+        return; /* unplugged: the port scan cleans up */
     } else {
         /* Endpoint may be halted (e.g. Transaction Error exhausting
            CErr); re-queueing alone would never complete. */
@@ -2475,7 +2473,7 @@ static void hid_complete(struct xhci_device *dev, int second, uint8_t completion
         }
         bulk_endpoint_recover(dev, second ? &dev->intr2 : &dev->intr,
                               second ? dev->endpoint2 : dev->endpoint, 1,
-                              completion == 6);
+                              XHCI_CC_HALTS(completion));
     }
     queue_interrupt_ep(dev, second);
 }
@@ -2537,6 +2535,72 @@ static void handle_hid_event_inline(volatile struct xhci_trb *event)
 
 static int xhci_enumerate_port(struct xhci_controller *c, uint8_t port);
 
+/* Forget a device and release its slot. DMA buffers stay with the port and
+   are reused. Call without the controller mutex held. */
+static void xhci_detach(struct xhci_device *dev)
+{
+    static const uint8_t idle[8];
+    struct xhci_controller *c = dev->ctrl;
+    int was_hid = dev->active && dev->dev_type == DEV_TYPE_HID;
+    uint8_t proto = dev->protocol, proto2 = dev->protocol2;
+
+    xhci_mutex_lock(&dev->bot_mutex); /* waits for disk I/O to finish */
+    xhci_mutex_lock(&c->mutex);
+    dev->active = 0;
+    dev->dev_type = DEV_TYPE_NONE;
+    if (dev->blk) {
+        dev->blk->present = 0;
+        dev->blk->priv = 0;
+        dev->blk = 0;
+    }
+    if (dev->slot) {
+        disable_slot(c, dev->slot);
+        ((uint64_t *)c->dcbaa.virt)[dev->slot] = 0;
+        xhci_clflush_range(&((uint64_t *)c->dcbaa.virt)[dev->slot], 8);
+        dev->slot = 0;
+    }
+    dev->protocol = dev->protocol2 = 0;
+    dev->pending = dev->pending2 = 0;
+    dev->hid_recover_needed[0] = dev->hid_recover_needed[1] = 0;
+    xhci_mutex_unlock(&c->mutex);
+    xhci_mutex_unlock(&dev->bot_mutex);
+
+    if (was_hid) {
+        /* Release anything that was held down. */
+        if (proto == 1 || proto2 == 1)
+            hid_input_report(1, idle, 8);
+        if (proto == 2 || proto2 == 2)
+            hid_input_report(2, idle, 3);
+        printk("xHCI: port %u HID device removed\n", dev->port);
+    }
+}
+
+/* Act on the port registers themselves, not on port status events: those
+   can be consumed by a command or transfer wait. Handles at most one new
+   device per call. */
+static void xhci_scan_ports(struct xhci_controller *c)
+{
+    if (__sync_lock_test_and_set(&c->scanning, 1))
+        return;
+    for (uint8_t port = 1; port <= c->max_ports; port++) {
+        struct xhci_device *dev = &c->devices[port - 1];
+        volatile uint8_t *reg = portsc_reg(c, port);
+        uint32_t v = rd32(reg);
+        int changed = (v & PORTSC_CSC) != 0;
+        if (v & PORTSC_CHANGE_MASK)
+            wr32(reg, portsc_neutral(v) | (v & PORTSC_CHANGE_MASK));
+        if (dev->slot && (changed || !(v & PORTSC_CCS)))
+            xhci_detach(dev);
+        if (changed && (v & PORTSC_CCS)) {
+            printk("xHCI: device connected on port %u, enumerating\n", port);
+            xhci_mdelay(100); /* debounce */
+            xhci_enumerate_port(c, port);
+            break;
+        }
+    }
+    __sync_lock_release(&c->scanning);
+}
+
 void xhci_poll(void)
 {
     for (int ci = 0; ci < n_hcs; ci++) {
@@ -2545,37 +2609,37 @@ void xhci_poll(void)
         cur_hc = c;
         /* Hold the controller mutex for the whole drain pass so the poller
            can never claim a completion a transfer_wait is waiting for
-           (lock order is BOT device -> controller everywhere; enumeration
-           below is done unlocked for exactly that reason). */
+           (lock order is BOT device -> controller everywhere; the port
+           scan below runs unlocked for exactly that reason). */
         xhci_mutex_lock(&c->mutex);
-        uint8_t enum_port = 0;
         int had_event = 0;
         for (;;) {
             volatile struct xhci_trb *event = event_current(c);
             if (!event)
                 break;
             had_event = 1;
-            uint32_t type = (event->control >> 10) & 0x3f;
-            if (type == 32)
-                handle_transfer_event(c, event);
-            else if (type == 34 && !enum_port) {
-                /* Port Status Change - the slot field holds the port
-                   number. Enumerated after unlocking, below. */
-                uint8_t port = (uint8_t)(event->control >> 24);
-                if (port >= 1 && port <= c->max_ports &&
-                    !c->devices[port - 1].active)
-                    enum_port = port;
-            }
+            /* Copy and consume first: handling may issue commands, which
+               drain this same ring. */
+            struct xhci_trb ev;
+            ev.parameter = event->parameter;
+            ev.status = event->status;
+            ev.control = event->control;
             event_advance(c);
+            if (((ev.control >> 10) & 0x3f) == 32)
+                handle_transfer_event(c, &ev);
         }
         if (had_event && c->irq_enabled) {
             xhci_ack_irq(c);
             __atomic_store_n(&c->irq_pending, 0, __ATOMIC_RELEASE);
         }
+        if (!c->hse_reported && (rd32(c->op + 4) & (1u << 2))) {
+            c->hse_reported = 1;
+            printk("xHCI: HOST SYSTEM ERROR, controller %d has stopped\n", ci);
+        }
         /* Deferred HID endpoint recovery (flagged from inline contexts). */
         for (uint8_t i = 0; i < c->max_ports; i++) {
             struct xhci_device *d = &c->devices[i];
-            if (!d->active || d->dev_type != DEV_TYPE_HID)
+            if (!d->active || d->dev_type != DEV_TYPE_HID || !port_connected(d))
                 continue;
             for (int ep = 0; ep < 2; ep++) {
                 if (!d->hid_recover_needed[ep])
@@ -2583,13 +2647,13 @@ void xhci_poll(void)
                 d->hid_recover_needed[ep] = 0;
                 bulk_endpoint_recover(d, ep ? &d->intr2 : &d->intr,
                                       ep ? d->endpoint2 : d->endpoint, 1,
-                                      d->hid_recover_cc[ep] == 6);
+                                      XHCI_CC_HALTS(d->hid_recover_cc[ep]));
                 queue_interrupt_ep(d, ep);
             }
         }
         for (uint8_t i = 0; i < c->max_ports; i++) {
             struct xhci_device *d = &c->devices[i];
-            if (!d->active || d->dev_type != DEV_TYPE_HID)
+            if (!d->active || d->dev_type != DEV_TYPE_HID || !port_connected(d))
                 continue;
             if (!d->pending)
                 queue_interrupt_ep(d, 0);
@@ -2598,10 +2662,7 @@ void xhci_poll(void)
             hid_sync_leds(d);
         }
         xhci_mutex_unlock(&c->mutex);
-        if (enum_port) {
-            printk("xHCI: port status change on port %u, enumerating\n", enum_port);
-            xhci_enumerate_port(c, enum_port);
-        }
+        xhci_scan_ports(c);
     }
     cur_hc = NULL;
 }
@@ -2642,11 +2703,6 @@ static int controller_start(void)
         return -1;
     }
     xhci_mdelay(10);
-    if (!(rd32(hc.op + 8) & 1u)) {
-        printk("xHCI: controller not ready after reset\n");
-        return -1;
-    }
-
     if (dma_alloc_for(cur_hc, &hc.dcbaa, 1) < 0 || dma_alloc_for(cur_hc, &hc.command, 1) < 0 ||
         dma_alloc_for(cur_hc, &hc.event, 1) < 0 || dma_alloc_for(cur_hc, &hc.erst, 1) < 0)
         return -1;
@@ -2654,17 +2710,15 @@ static int controller_start(void)
     hc.event_cycle = 1;
     uint32_t scratch_count = (((hcs2 >> 21) & 0x1f) << 5) |
                              ((hcs2 >> 27) & 0x1f);
-    if (scratch_count > 32)
-        scratch_count = 32;
     if (scratch_count) {
-        if (dma_alloc_for(cur_hc, &hc.scratch_array, 1) < 0)
+        /* The controller needs every buffer it asked for (up to 1023). */
+        if (dma_alloc_for(cur_hc, &hc.scratch_array,
+                          (scratch_count * 8 + PAGE_SIZE - 1) / PAGE_SIZE) < 0 ||
+            dma_alloc_for(cur_hc, &hc.scratch, scratch_count) < 0)
             return -1;
-        for (uint32_t i = 0; i < scratch_count; i++) {
-            if (dma_alloc_for(cur_hc, &hc.scratch[i], 1) < 0)
-                return -1;
-            ((uint64_t *)hc.scratch_array.virt)[i] = hc.scratch[i].phys;
-        }
-        xhci_clflush_range(hc.scratch_array.virt, PAGE_SIZE);
+        for (uint32_t i = 0; i < scratch_count; i++)
+            ((uint64_t *)hc.scratch_array.virt)[i] =
+                hc.scratch.phys + (uint64_t)i * PAGE_SIZE;
         ((uint64_t *)hc.dcbaa.virt)[0] = hc.scratch_array.phys;
         xhci_clflush_range(hc.dcbaa.virt, 8);
         xhci_clflush_range(hc.scratch_array.virt, scratch_count * 8);
@@ -2717,7 +2771,7 @@ struct block_dev *xhci_get_block_dev(int idx)
         for (int i = 0; i < c->max_ports; i++) {
             struct xhci_device *d = &c->devices[i];
             if (d->active && d->dev_type == DEV_TYPE_MSC) {
-                if (seen == idx) return &d->blk;
+                if (seen == idx) return d->blk;
                 seen++;
             }
         }
@@ -2828,6 +2882,7 @@ static int xhci_enumerate_port(struct xhci_controller *c, uint8_t port)
     } else {
         printk("xHCI: controller port %u unsupported class (not HID/MSC/hub)\n", port);
     }
+    xhci_detach(dev);
     return -1;
 }
 
@@ -2871,10 +2926,13 @@ int xhci_probe(struct pci_device *pdev)
     }
     cur_hc->ready = 1;
     cur_hc->bar_phys = bar;
+    /* Count it now: IRQ setup and inline HID dispatch both search hcs[]. */
+    n_hcs++;
     /* Try to enable interrupt mode (polling remains fallback). */
-    (void)xhci_setup_irq(cur_hc, pdev);
+    if (XHCI_ENABLE_IRQ)
+        (void)xhci_setup_irq(cur_hc, pdev);
     printk("xHCI: controller %d at bar 0x%lx slots=%u ports=%u irq %s (vector 0x%x gsi %u)\n",
-           n_hcs, bar, cur_hc->max_slots, cur_hc->max_ports,
+           n_hcs - 1, bar, cur_hc->max_slots, cur_hc->max_ports,
            cur_hc->irq_enabled ? "enabled" : "polling",
            cur_hc->irq_vector, cur_hc->irq_gsi);
     /* After Run, wait for link-up / debounce. Real USB3 ports need tens to
@@ -2905,7 +2963,6 @@ int xhci_probe(struct pci_device *pdev)
         xhci_enumerate_port(cur_hc, port);
     }
     cur_hc->ready = 1;
-    n_hcs++;
     cur_hc = NULL;
     return 0;
 }
