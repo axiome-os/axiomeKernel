@@ -129,6 +129,11 @@ int elf_parse_dynamic(struct elf_object *obj)
     }
     if (!dynph)
         return 0;                       /* static image: nothing to parse */
+    /* An empty PT_DYNAMIC segment (e.g. emitted by a linker script that
+       declares one but has no .dynamic content) means there is no dynamic
+       linking information: treat the image as static. */
+    if (dynph->p_filesz == 0)
+        return 0;
     obj->info.has_dynamic = 1;
 
     uint64_t d_off;
