@@ -3704,7 +3704,7 @@ static uint64_t sys_getrandom(uint64_t a1, uint64_t a2, uint64_t a3,
         return (uint64_t)-EFAULT;
     if (random_fill((void *)(uintptr_t)a1, len) < 0)
         return (uint64_t)-EAGAIN;
-    return 0;
+    return (uint64_t)len;
 }
 
 static uint64_t sys_setfg(uint64_t a1, uint64_t a2, uint64_t a3,

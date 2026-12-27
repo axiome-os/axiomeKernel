@@ -9,7 +9,7 @@
 
 static uint32_t g_state[16];
 static uint8_t g_block[64];
-static size_t g_block_pos;
+static size_t g_block_pos = 64;  /* force a block generation on first fill */
 static int g_seeded;
 static spinlock_t g_rng_lock = SPINLOCK_INIT;
 
