@@ -37,7 +37,6 @@
 #include "pty.h"
 #include "pty_abi.h"
 #include "devfs.h"
-#include "aluminium.h"
 #include "cpu.h"
 #include "arch_mmu.h"
 
@@ -400,18 +399,13 @@ static uint64_t sys_ioctl(uint64_t a1, uint64_t a2, uint64_t a3,
         int idx = PTY_PRIV_INDEX((uintptr_t)f->priv);
         return (uint64_t)pty_ioctl(idx, PTY_PRIV_IS_MASTER((uintptr_t)f->priv), op, arg);
     }
-    /* Route ioctls on /devices/aluminium0 to the Aluminium dispatcher
-       (aluminium_ioctl); ioctls on /devices/card0 go to DRM. Every
-       other fd (regular files, input0, fb0, ...) used to fall through
-       to DRM against one shared default file - any dev fd reached
-       modesetting/GEM ioctls. Gate by device identity, not path. */
+    /* Route ioctls on /devices/card0 to DRM; ioctls on /devices/axw0 go to
+       the axw display protocol device. Every other dev fd returns -EINVAL. */
     if (f->node->sb && f->node->sb->fs_type == FS_DEV && f->node->priv)
     {
         struct dev_node *dn = (struct dev_node *)f->node->priv;
         if (dn && dn->dev)
         {
-            if (dn->dev == aluminium_dev_node())
-                return (uint64_t)aluminium_sys_ioctl(fd, op, arg);
             if (strcmp(dn->dev->name, "card0") == 0)
                 return (uint64_t)drm_sys_ioctl(fd, op, arg);
             if (strcmp(dn->dev->name, "axw0") == 0)
