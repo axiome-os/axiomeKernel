@@ -728,6 +728,15 @@ static int vfs_check_perms_locked(struct vnode *n, int mask)
     /* SYSTEM role bypasses all checks (kernel daemons only). */
     if (t->role == ROLE_SYSTEM) return 0;
 
+    /* The administrator role (and the compatibility-root principal, euid 0)
+     * may read, write, and traverse any file/directory. Administrator is a
+     * bounded, auditable role -- not the all-powerful ROLE_SYSTEM. Without
+     * this, "administrator" was just a regular user: CAP_FILE_WRITE_ANY got
+     * ANDed with owner/group/other mode bits, so an admin could not write
+     * root-owned files or enter root-owned directories. */
+    if (t->role == ROLE_ADMIN || t->euid == 0)
+        return 0;
+
     uid_t uid = t->euid;
     gid_t gid = t->egid;
 

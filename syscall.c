@@ -836,7 +836,8 @@ static int copy_user_vec(char *const *uvec, int max, char store[][EXEC_STR_MAX],
 }
 
 static int read_exec_file(const char *path, const char *cwd,
-                          uint8_t **out_buf, size_t *out_size)
+                          uint8_t **out_buf, size_t *out_size,
+                          uid_t *out_uid, uint16_t *out_mode)
 {
     struct vnode *n = vfs_lookup(path, cwd);
     if (!n || n->type != VFS_FILE)
@@ -849,6 +850,8 @@ static int read_exec_file(const char *path, const char *cwd,
         vfs_release(n);
         return -EACCES;
     }
+    if (out_uid)  *out_uid  = n->v_uid;
+    if (out_mode) *out_mode = n->v_mode;
     size_t sz = n->size;
     if (sz == 0)
     {
@@ -1788,7 +1791,9 @@ static uint64_t sys_execve(uint64_t a1, uint64_t a2, uint64_t a3,
 
     uint8_t *buf = 0;
     size_t sz = 0;
-    int rce = read_exec_file(path, t->cwd, &buf, &sz);
+    uid_t exec_uid = 0;
+    uint16_t exec_mode = 0;
+    int rce = read_exec_file(path, t->cwd, &buf, &sz, &exec_uid, &exec_mode);
     if (rce < 0)
         return (uint64_t)rce;
 
@@ -1811,6 +1816,24 @@ static uint64_t sys_execve(uint64_t a1, uint64_t a2, uint64_t a3,
     }
     kfree(buf);
     t->brk = (stack_top + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
+
+    /* Setuid executable: run with the file owner's effective uid and the
+     * owner's role/capability set (uid 0 -> ROLE_ADMIN, bounded caps). This
+     * is what makes a setuid-root `su` actually elevate a caller instead of
+     * being a no-op. Non-setuid exec preserves the caller's context. */
+    if (exec_mode & S_ISUID)
+    {
+        t->euid = exec_uid;
+        t->suid = exec_uid;
+        const struct user_entry *u = security_lookup_uid(exec_uid);
+        if (u && exec_uid != 0)
+            t->role = u->role;
+        else
+            t->role = posix_uid_to_role(exec_uid);
+        t->caps_eff = t->caps_prm = t->caps_inh = role_caps[t->role];
+        printk("SEC: pid %d setuid-exec -> euid=%u role=%d (mode %o)\n",
+               t->pid, t->euid, t->role, exec_mode);
+    }
 
     for (int i = 0; i < NSIG; i++)
     {
@@ -2456,7 +2479,17 @@ static uint64_t sys_setuid(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, u
     t->uid  = (uid_t)a1;
     t->euid = (uid_t)a1;
     t->suid = (uid_t)a1;
-    t->role = posix_uid_to_role((uid_t)a1);
+    /* Honor the role stored in /etc/passwd (the OOBE "administrator" checkbox
+     * must be real: an admin account stays ROLE_ADMIN across setuid/su).
+     * uid 0 is the compatibility root: it maps to ROLE_ADMIN (bounded caps),
+     * never to ROLE_SYSTEM -- SYSTEM is kernel daemons only (sched.c). */
+    {
+        const struct user_entry *u = security_lookup_uid((uid_t)a1);
+        if (u && (uid_t)a1 != 0)
+            t->role = u->role;
+        else
+            t->role = posix_uid_to_role((uid_t)a1);
+    }
     t->caps_eff = t->caps_prm = t->caps_inh = role_caps[t->role];
     printk("SEC: pid %d setuid -> uid=%lu role=%d\n", t->pid, (unsigned long)a1, t->role);
     return 0;
@@ -4086,7 +4119,7 @@ static uint64_t sys_spawnve(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, 
     {
         uint8_t *buf = 0;
         size_t sz = 0;
-        int rce = read_exec_file(path, cwd, &buf, &sz);
+        int rce = read_exec_file(path, cwd, &buf, &sz, 0, 0);
         if (rce < 0)
             return (uint64_t)rce;
         int pid = spawn_process_with_env(buf, sz, path, argc, kargv, envc, kenvp);
@@ -4107,7 +4140,7 @@ static uint64_t sys_spawnve(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, 
         memcpy(full + p, path, nl + 1);
         uint8_t *buf = 0;
         size_t sz = 0;
-        if (read_exec_file(full, cwd, &buf, &sz) != 0)
+        if (read_exec_file(full, cwd, &buf, &sz, 0, 0) != 0)
             continue;
         int pid = spawn_process_with_env(buf, sz, full, argc, kargv, envc, kenvp);
         kfree(buf);
