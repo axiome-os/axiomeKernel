@@ -94,13 +94,11 @@ static uint64_t rdtsc(void)
 }
 
 /* x2APIC mode is a property of this CPU's IA32_APIC_BASE_MSR (bit 10).
-   Query the MSR instead of caching a global flag: IPI senders must use
-   the access path of the CPU they are talking to, and CPUs may not all
-   be in the same mode. */
+   Cache it per CPU (updated when the mode is switched) so register
+   access and EOI do not pay an extra rdmsr that can be a VM exit. */
 static int x2apic_active(void)
 {
-    uint64_t msr = rdmsr(IA32_APIC_BASE_MSR);
-    return (int)((msr >> 10) & 1ULL);
+    return cpu_current()->x2apic_mode != 0;
 }
 
 static void apic_write(unsigned int reg, uint32_t val)
@@ -213,9 +211,16 @@ void apic_timer_wake_at_ns(uint64_t ns)
 #define IDLE_TICK_DEFER_NS 4000000ULL
 void apic_timer_idle_defer(void)
 {
+    /* Disabled while comparing IPI wake latency: even with the fixed
+       deferral below, a CPU woken by an IPI could run a thread for up to
+       4 ms before its first tick. */
+    return;
+
     struct cpu *c = cpu_current();
     if (!c->tsc_deadline_per_tick || !c->tsc_hz)
         return;
+    if (c->next_deadline > rdtsc() + c->tsc_deadline_per_tick)
+        return; /* already deferred */
     struct tsc_timer t = { c->tsc_deadline_per_tick, c->next_deadline,
                            c->oneshot_deadline };
     uint64_t out = 0;
@@ -229,6 +234,8 @@ void apic_timer_idle_defer(void)
         /* Credit the skipped ticks so the 4 ms / 32 ms balance gates keep
            their wall-clock cadence. */
         c->ticks += IDLE_TICK_DEFER_NS / 1000000ULL - 1;
+        if (c->id == 0)
+            timer_ticks += IDLE_TICK_DEFER_NS / 1000000ULL - 1;
     }
 }
 
@@ -388,6 +395,10 @@ static void apic_program_timer(struct cpu *cpu)
         cpu->next_deadline = now + per_tick;
         apic_write(APIC_OFFSET_LVT_TIMER,
                    APIC_VECTOR_TIMER | APIC_LVT_TSC_DEADLINE);
+        /* Intel requires a fence between the LVT MMIO write and the first
+           TSC-deadline MSR write, or the MSR write may be ignored and this
+           CPU gets no timer interrupts. */
+        __asm__ volatile("mfence" ::: "memory");
         wrmsr(IA32_TSC_DEADLINE_MSR, cpu->next_deadline);
     }
     else
@@ -415,6 +426,7 @@ void apic_cpu_init(struct cpu *cpu)
 {
     uint64_t apic_msr = rdmsr(IA32_APIC_BASE_MSR);
 
+    cpu->x2apic_mode = (uint32_t)((apic_msr >> 10) & 1ULL);
     apic_msr |= (1ULL << 11); /* software enable */
     wrmsr(IA32_APIC_BASE_MSR, apic_msr);
     /* x2APIC mode is deliberately NOT enabled here: in x2APIC mode
@@ -466,6 +478,7 @@ void apic_switch_x2apic(void)
     uint64_t apic_msr = rdmsr(IA32_APIC_BASE_MSR);
     apic_msr |= (1ULL << 10); /* x2APIC mode (EXT) */
     wrmsr(IA32_APIC_BASE_MSR, apic_msr);
+    cpu_current()->x2apic_mode = 1;
 }
 
 /* One PIT ch.2 one-shot of `count` PIT ticks; returns TSC cycles elapsed
@@ -534,7 +547,11 @@ void apic_init(void)
     g_timer_reload = 0;
     g_x2apic_wanted = cpu_want_x2apic();
 
-    uintptr_t apic_phys = rdmsr(IA32_APIC_BASE_MSR) & 0xFFFFFF000ULL;
+    uint64_t apic_base_msr = rdmsr(IA32_APIC_BASE_MSR);
+    uintptr_t apic_phys = apic_base_msr & 0xFFFFFF000ULL;
+    /* Seed the cached x2APIC bit from hardware before any apic_read/write
+       (firmware may already have enabled x2APIC). */
+    cpu_current()->x2apic_mode = (uint32_t)((apic_base_msr >> 10) & 1ULL);
     /* x2APIC is only *wanted* here; the mode switch is deferred until
        after the SMP INIT/SIPI sequence (apic_switch_x2apic). */
     printk("APIC: base=0x%lx x2apic=%s\n", (unsigned long)apic_phys,

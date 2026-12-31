@@ -102,8 +102,13 @@ static void cpu_fill_features(struct cpu *cpu)
         feats |= CPU_FEAT_X2APIC;
     if (ecx & (1u << 24))
         feats |= CPU_FEAT_TSC_DEADLINE;
-    if (ecx & (1u << 0))
-        feats |= CPU_FEAT_FSGSBASE;
+
+    if (cpu_max_leaf() >= 7)
+    {
+        cpu_cpuid(7, 0, &eax, &ebx, &ecx, &edx);
+        if (ebx & (1u << 0))
+            feats |= CPU_FEAT_FSGSBASE;
+    }
 
     if (cpu_max_leaf() >= 0x80000000u)
     {
@@ -132,25 +137,12 @@ static void cpu_fill_topology(struct cpu *cpu)
 
     if (cpu_max_leaf() >= 0xB)
     {
+        /* CPUID 0xB EAX[4:0] is already the shift count (bit position of
+           the next topology level), not a mask. */
         cpu_cpuid(0xB, 0, &eax, &ebx, &ecx, &edx);
-        uint32_t mask = eax & 0x1F;
-        while (mask && (mask & 1) == 0)
-        {
-            mask >>= 1;
-            tpc_shift++;
-        }
-        uint32_t level = (ecx >> 8) & 0xFF;
-        (void)level;
+        tpc_shift = eax & 0x1F;
         cpu_cpuid(0xB, 1, &eax, &ebx, &ecx, &edx);
-        uint32_t cmask = eax & 0x1F;
-        while (cmask && (cmask & 1) == 0)
-        {
-            cmask >>= 1;
-            cpp_shift++;
-        }
-        /* Leaf 0xB subleaf 1 reports cores-per-package mask; the package
-           shift is that mask's bit width, already counted above minus the
-           threads shift when both levels are present. */
+        cpp_shift = eax & 0x1F;
         if (cpp_shift < tpc_shift)
             cpp_shift = tpc_shift;
     }

@@ -125,6 +125,7 @@ struct cpu {
     uint32_t mce_pend_head;
     uint32_t mce_pend_tail;
     uint32_t mce_dropped;
+    uint32_t x2apic_mode;            /* cached IA32_APIC_BASE_MSR bit 10 */
 } __attribute__((aligned(64)));
 
 /* Make the GDT/TSS load path in tss.c and the trampoline agree: the TSS
