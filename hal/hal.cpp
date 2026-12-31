@@ -91,12 +91,21 @@ extern "C" uint64_t hal_timer_ticks(void) { return hal::timer().ticks(); }
 
 /* ---- Serial console ---- */
 
+#ifndef CONFIG_SERIAL
+extern "C" void hal_serial_init(uintptr_t base) { (void)base; }
+extern "C" void hal_serial_putc(uintptr_t base, char c) { (void)base; (void)c; }
+extern "C" void hal_serial_write(uintptr_t base, const char *s) { (void)base; (void)s; }
+extern "C" char hal_serial_getc(uintptr_t base) { (void)base; return 0; }
+extern "C" int hal_serial_rx_ready(uintptr_t base) { (void)base; return 0; }
+extern "C" void hal_serial_enable_input(uintptr_t base) { (void)base; }
+#else
 extern "C" void hal_serial_init(uintptr_t base) { hal::serial().init(base); }
 extern "C" void hal_serial_putc(uintptr_t base, char c) { hal::serial().putc(base, c); }
 extern "C" void hal_serial_write(uintptr_t base, const char *s) { hal::serial().write(base, s); }
 extern "C" char hal_serial_getc(uintptr_t base) { return hal::serial().getc(base); }
 extern "C" int hal_serial_rx_ready(uintptr_t base) { return hal::serial().rx_ready(base); }
 extern "C" void hal_serial_enable_input(uintptr_t base) { hal::serial().enable_input(base); }
+#endif
 
 /* ---- MMIO ---- */
 

@@ -147,7 +147,12 @@ static void bugcheck_enter(void)
     bugcheck_dump_to_file(&s_ctx);
     hal_cpu_irq_disable();
 
+#ifdef CONFIG_GFX
     bugcheck_render_screen(&s_ctx);
+#else
+    bc_format(bugcheck_serial_putc, 0,
+              "bugcheck: on-screen renderer disabled (CONFIG_GFX=n)\n");
+#endif
 
     if (kernel_bugcheck_restart()) {
         int delay = kernel_bugcheck_restart_delay_sec();

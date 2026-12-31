@@ -153,12 +153,14 @@ static void mouse_irq_wrapper(void *ctx, void *frame)
     hal_irq_eoi();
 }
 
+#ifdef CONFIG_SERIAL
 static void serial_irq_wrapper(void *ctx, void *frame)
 {
     (void)ctx; (void)frame;
     serial_irq_handler();
     hal_irq_eoi();
 }
+#endif
 
 static void apic_error_wrapper(void *ctx, void *frame)
 {
@@ -208,7 +210,9 @@ void isr_init(void)
     idt_set_gate(0x20, (uintptr_t)isr_timer, 0x8E, 0);
     idt_set_gate(0x21, (uintptr_t)isr_kbd, 0x8E, 0);
     idt_set_gate(0x22, (uintptr_t)isr_mouse, 0x8E, 0);
+#ifdef CONFIG_SERIAL
     idt_set_gate(0x24, (uintptr_t)isr_serial, 0x8E, 0);
+#endif
     idt_set_gate(IPI_VECTOR_RESCHEDULE, (uintptr_t)isr_ipi_resched, 0x8E, 0);
     idt_set_gate(IPI_VECTOR_TLB, (uintptr_t)isr_ipi_tlb, 0x8E, 0);
     idt_set_gate(IPI_VECTOR_CALL, (uintptr_t)isr_ipi_call, 0x8E, 0);
@@ -218,7 +222,9 @@ void isr_init(void)
     hal_irq_register(0x20, timer_irq_wrapper, 0);
     hal_irq_register(0x21, kbd_irq_wrapper, 0);
     hal_irq_register(0x22, mouse_irq_wrapper, 0);
+#ifdef CONFIG_SERIAL
     hal_irq_register(0x24, serial_irq_wrapper, 0);
+#endif
     hal_irq_register(IPI_VECTOR_RESCHEDULE, smp_ipi_reschedule_handler, 0);
     hal_irq_register(IPI_VECTOR_TLB, smp_ipi_tlb_handler, 0);
     hal_irq_register(IPI_VECTOR_CALL, smp_ipi_call_handler, 0);

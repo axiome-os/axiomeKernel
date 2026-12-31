@@ -1,0 +1,17 @@
+mainmenu "axiomeKernel configuration"
+
+config GFX
+    bool "Graphics subsystem"
+    default y
+    help
+      Include the framebuffer console, boot splash, display manager,
+      DRM/KMS/GEM, virtio-gpu and the on-screen bugcheck renderer.
+      Disable this for a serial-only kernel.
+
+config SERIAL
+    bool "Serial console (16550 UART)"
+    default y
+    help
+      Include the 16550 UART backend, COM1 serial input IRQ and
+      /dev/ttyS0 console device. Disable this for a framebuffer-only
+      or headless kernel.

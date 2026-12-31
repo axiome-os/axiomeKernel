@@ -636,12 +636,14 @@ void driver_init(void)
     dname(zero_dev.name, "zero");
     device_register(&zero_dev);
 
+#ifdef CONFIG_SERIAL
     static struct device tty_dev = {
         .major = 4, .minor = 0, .type = DEV_CHAR,
         .ops = { .read = tty_read, .write = tty_write },
     };
     dname(tty_dev.name, "ttyS0");
     device_register(&tty_dev);
+#endif
 
     static struct device urandom_dev = {
         .major = 1, .minor = 9, .type = DEV_CHAR,

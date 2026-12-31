@@ -11,6 +11,10 @@ extern "C" void hal_arch_init(void)
     plat.cpu     = hal::x86_64::x86_cpu_create();
     plat.irq     = hal::x86_64::x86_irq_create();
     plat.timer   = hal::x86_64::x86_timer_create();
+#ifndef CONFIG_SERIAL
+    plat.serial  = nullptr;
+#else
     plat.serial  = hal::x86_64::x86_serial_create();
+#endif
     plat.mmio    = hal::x86_64::x86_mmio_create();
 }

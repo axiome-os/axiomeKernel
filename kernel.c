@@ -77,7 +77,9 @@ void kmain(struct axboot_info *info)
     cpu_init_early(info ? info->cmdline : "");
 
     hal_init();
+#ifdef CONFIG_SERIAL
     serial_init(COM1);
+#endif
 
     /* Read debug/splash switches from the axboot kernel command line before
        the first printk so debug mode applies to the whole boot. */
@@ -187,7 +189,9 @@ void kmain(struct axboot_info *info)
     ioapic_init();
     keyboard_init();
     tty_init();
+#ifdef CONFIG_SERIAL
     serial_init_input();
+#endif
     mouse_init();
     splash_set_progress(430);
 
