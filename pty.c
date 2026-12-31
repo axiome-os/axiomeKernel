@@ -194,6 +194,18 @@ static size_t ring_get(uint8_t *ring, int cap, int *head, int *count,
 
 /* Blocking-reader core shared by both directions. peer_open is a
  * snapshot taken under lock by the caller loop. */
+int pty_pending(int idx, int is_master)
+{
+    if (idx < 0 || idx >= PTY_MAX_SLOTS)
+        return 0;
+    struct pty_slot *s = &g_ptys[idx];
+    unsigned long f = spin_lock_irq(&s->lock);
+    int pending = is_master ? (s->out_count > 0 || s->slave_refs == 0)
+                            : (s->in_count > 0 || s->master_refs == 0);
+    spin_unlock_irq(&s->lock, f);
+    return pending;
+}
+
 long pty_read_master(int idx, void *buf, size_t len, int nonblock)
 {
     struct pty_slot *s;

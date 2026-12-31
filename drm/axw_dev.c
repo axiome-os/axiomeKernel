@@ -72,6 +72,17 @@ int axw_dev_conn_pid(uint32_t conn_id)
     return -1;
 }
 
+int axw_dev_conn_readable(int index)
+{
+    struct axw_conn *c = conn_at(index);
+    if (!c)
+        return 0;
+    unsigned long flags = spin_lock_irq(&c->lock);
+    int r = c->rx_count > 0;
+    spin_unlock_irq(&c->lock, flags);
+    return r;
+}
+
 static uint32_t g_axw_next_conn_id;
 
 /* AXW_IOC_CONN_PID: arg = struct axw_conn_pid* (in: conn_id, out: pid). */
@@ -156,15 +167,24 @@ long axw_dev_write_conn(struct axw_conn *c, const void *buf, size_t len)
 
     if (c->is_server)
     {
-        /* Server broadcasting: deliver to all client connections.
-           A target whose queue is full is a drop: report it instead of
-           silently losing the message. */
+        /* Route server events by owner.  Surface-targeted events carry
+           the owning pid in the high bits of sender_id (the same
+           encoding used for client object ids); delivering them to every
+           connection leaked keystrokes/pointer input to all apps.  Global
+           objects (bit 31 set, e.g. AXW_ID_OUTPUT) remain broadcasts. */
+        uint32_t sender_id = h->sender_id;
+        uint32_t target_pid = 0;
+        int targeted = (sender_id < 0x80000000u);
+        if (targeted)
+            target_pid = (sender_id >> 16) & 0x7FFFu;
         int delivered = 0;
         int dropped = 0;
         for (int i = 0; i < AXW_MAX_CONNS; i++)
         {
             struct axw_conn *t = conn_at(i);
             if (!t || t->is_server)
+                continue;
+            if (targeted && ((uint32_t)(t->pid & 0x7FFF) != target_pid))
                 continue;
             unsigned long f2 = spin_lock_irq(&t->lock);
             if (t->rx_count < AXW_QUEUE_DEPTH)

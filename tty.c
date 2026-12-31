@@ -165,6 +165,15 @@ void tty_input_char(int c)
     spin_unlock_irq(&tty_lock, flags);
 }
 
+int tty_input_pending(void)
+{
+    int r;
+    unsigned long flags = spin_lock_irq(&tty_lock);
+    r = tty_ready;
+    spin_unlock_irq(&tty_lock, flags);
+    return r;
+}
+
 int tty_read_char(char *c)
 {
     unsigned long flags = spin_lock_irq(&tty_lock);

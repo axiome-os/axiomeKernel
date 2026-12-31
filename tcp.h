@@ -139,6 +139,9 @@ int tcp_send(int sock, const void *buf, size_t len);
 /* Receive data.  Blocks until data available.  Returns bytes copied. */
 int tcp_recv(int sock, void *buf, size_t max);
 
+/* Non-blocking readiness probe for poll()/select(). */
+int tcp_readable(int sock);
+
 /* Close a TCP connection. */
 int tcp_close(int sock);
 

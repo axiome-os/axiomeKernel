@@ -26,6 +26,7 @@ enum tty_key_code {
 void tty_init(void);
 void tty_input_char(int c);    /* call from ISR or polled-driver context */
 int  tty_read_char(char *c);   /* non-blocking; 1 if a char was read, 0 otherwise */
+int  tty_input_pending(void);  /* non-zero when a readable line is buffered */
 
 /* Blocking variant: suspends the calling thread until a full line is ready
    (issue #28). Returns 1 if a char was read, or <0 if the reader was

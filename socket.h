@@ -82,4 +82,7 @@ int sock_getsockname(int fd, struct sockaddr *addr, int *addrlen);
 /* Close a socket. */
 int sock_close(int fd);
 
+/* Non-blocking readiness mask (POLLIN/POLLOUT/POLLHUP) for poll(). */
+int sock_ready(int fd, int events);
+
 #endif

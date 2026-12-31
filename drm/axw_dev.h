@@ -19,6 +19,7 @@ struct axw_conn *axw_dev_conn_at(int index);
 
 /* Pid of the process that opened connection `index` (or -1). */
 int axw_dev_conn_pid(uint32_t conn_id);
+int axw_dev_conn_readable(int index);
 long axw_dev_ioctl(int conn_index, uint32_t op, void *arg);
 
 /* Number of live connections. */

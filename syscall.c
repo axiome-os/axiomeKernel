@@ -10,6 +10,7 @@
 #include "framebuffer.h"
 #include "keyboard.h"
 #include "tty.h"
+#include "input.h"
 #include "driver.h"
 #include "slab.h"
 #include "string.h"
@@ -4381,6 +4382,164 @@ static uint64_t sys_setmemlimit(uint64_t a1, uint64_t a2, uint64_t a3,
     return 0;
 }
 
+/* ---- poll(2) ------------------------------------------------------- */
+#define KPOLLIN   0x0001
+#define KPOLLOUT  0x0004
+#define KPOLLERR  0x0008
+#define KPOLLHUP  0x0010
+#define KPOLLNVAL 0x0020
+#define KPOLL_MAX_FDS 64
+
+struct k_pollfd {
+    int fd;
+    short events;
+    short revents;
+};
+
+/* Non-blocking readiness for one fd.  Returns revents (0 if not ready). */
+static short fd_poll_events(struct thread *t, int fd, short events)
+{
+    if (fd < 0)
+        return 0;
+    if (!t || fd >= MAX_FD || !t->fds[fd].used)
+        return KPOLLNVAL;
+    struct vfs_file *f = &t->fds[fd];
+    short rev = 0;
+
+    if (f->kind == FD_TTY_IN)
+        return (events & KPOLLIN) && tty_input_pending() ? KPOLLIN : 0;
+    if (f->kind == FD_CONSOLE_OUT)
+        return (events & KPOLLOUT) ? KPOLLOUT : 0;
+    if (f->kind == FD_PIPE)
+    {
+        struct pipe *p = (struct pipe *)f->node->priv;
+        unsigned long pf = spin_lock_irq(&p->lock);
+        if (f->node->type == VFS_PIPE_R)
+        {
+            if (p->count > 0)
+                rev |= KPOLLIN;
+            if (p->nwriters == 0)
+                rev |= KPOLLIN | KPOLLHUP;
+        }
+        else
+        {
+            if (p->count < p->cap || p->nreaders == 0)
+                rev |= KPOLLOUT;
+            if (p->nreaders == 0)
+                rev |= KPOLLERR | KPOLLHUP;
+        }
+        spin_unlock_irq(&p->lock, pf);
+        return (short)(rev & (events | KPOLLERR | KPOLLHUP));
+    }
+    if (f->kind == FD_SOCKET)
+        return sock_ready(fd, events);
+    if (f->kind != FD_VNODE)
+        return 0;
+
+    if (f->priv && PTY_PRIV_IS((uintptr_t)f->priv))
+    {
+        int idx = PTY_PRIV_INDEX((uintptr_t)f->priv);
+        int master = PTY_PRIV_IS_MASTER((uintptr_t)f->priv);
+        if ((events & KPOLLIN) && pty_pending(idx, master))
+            rev |= KPOLLIN;
+        if (events & KPOLLOUT)
+            rev |= KPOLLOUT;
+        return rev;
+    }
+    if (f->priv)
+    {
+        int ci = (int)(uintptr_t)f->priv - 1;
+        if ((events & KPOLLIN) && axw_dev_conn_readable(ci))
+            rev |= KPOLLIN;
+        if (events & KPOLLOUT)
+            rev |= KPOLLOUT;
+        return rev;
+    }
+    if (f->node && f->node->sb && f->node->sb->fs_type == FS_DEV &&
+        f->node->priv)
+    {
+        struct dev_node *dn = (struct dev_node *)f->node->priv;
+        if (dn && dn->dev && strcmp(dn->dev->name, "input0") == 0)
+        {
+            if ((events & KPOLLIN) && input_pending())
+                rev |= KPOLLIN;
+            return rev;
+        }
+    }
+    /* Regular files and other devices are always ready. */
+    if (events & KPOLLIN)
+        rev |= KPOLLIN;
+    if (events & KPOLLOUT)
+        rev |= KPOLLOUT;
+    return rev;
+}
+
+static uint64_t sys_poll(uint64_t a1, uint64_t a2, uint64_t a3,
+                         uint64_t a4, uint64_t a5, uint64_t a6)
+{
+    (void)a4; (void)a5; (void)a6;
+    uint64_t ufds = a1;
+    size_t nfds = (size_t)a2;
+    int timeout_ms = (int)a3;
+    vfs_ensure_proc();
+    struct thread *t = sched_current();
+    if (nfds > KPOLL_MAX_FDS)
+        return (uint64_t)-EINVAL;
+    if (nfds == 0)
+    {
+        if (timeout_ms > 0)
+            sched_sleep_ns((uint64_t)timeout_ms * 1000000ULL);
+        return 0;
+    }
+    if (!ufds)
+        return (uint64_t)-EFAULT;
+    size_t bytes = nfds * sizeof(struct k_pollfd);
+    if (!user_range_ok(ufds, bytes, 1))
+        return (uint64_t)-EFAULT;
+    struct k_pollfd pf[KPOLL_MAX_FDS];
+    if (copy_from_user(pf, (const void *)ufds, bytes) < 0)
+        return (uint64_t)-EFAULT;
+
+    uint64_t start = clock_mono_ns();
+    uint64_t deadline = 0;
+    if (timeout_ms > 0)
+        deadline = start + (uint64_t)timeout_ms * 1000000ULL;
+
+    for (;;)
+    {
+        int ready = 0;
+        for (size_t i = 0; i < nfds; i++)
+        {
+            pf[i].revents = fd_poll_events(t, pf[i].fd,
+                                           (short)pf[i].events);
+            if (pf[i].revents)
+                ready++;
+        }
+        if (ready > 0 || timeout_ms == 0)
+        {
+            if (copy_to_user((void *)ufds, pf, bytes) < 0)
+                return (uint64_t)-EFAULT;
+            return (uint64_t)ready;
+        }
+        if (t && (t->sig_pending & ~t->sig_mask))
+            return (uint64_t)-EINTR;
+        uint64_t now = clock_mono_ns();
+        uint64_t wait_ns = 1000000ULL; /* 1 ms poll slice */
+        if (timeout_ms > 0)
+        {
+            if (now >= deadline)
+            {
+                if (copy_to_user((void *)ufds, pf, bytes) < 0)
+                    return (uint64_t)-EFAULT;
+                return 0;
+            }
+            if (deadline - now < wait_ns)
+                wait_ns = deadline - now;
+        }
+        sched_sleep_ns(wait_ns);
+    }
+}
+
 static syscall_fn syscall_table[] = {
     [SYS_PRINT]  = sys_print,
     [SYS_YIELD]  = sys_yield,
@@ -4511,6 +4670,7 @@ static syscall_fn syscall_table[] = {
     [SYS_SET_FOREGROUND]    = sys_set_foreground,
     [SYS_FUTEX]             = sys_futex,
     [SYS_SETQOS_MAX]        = sys_setqos_max,
+    [SYS_POLL]              = sys_poll,
 };
 
 /* ABI guard (issue #33): the table must cover every number defined in the

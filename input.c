@@ -81,6 +81,15 @@ int input_gui_grabbed(void)
     return g_grabbed;
 }
 
+int input_pending(void)
+{
+    int pending;
+    unsigned long flags = spin_lock_irq(&g_lock);
+    pending = (g_head != g_tail);
+    spin_unlock_irq(&g_lock, flags);
+    return pending;
+}
+
 static long input_read(struct device *d, uint64_t off, void *buf, size_t len)
 {
     (void)d;

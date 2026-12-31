@@ -360,6 +360,31 @@ long sock_sendto(int fd, const void *buf, size_t len,
     return r;
 }
 
+int sock_ready(int fd, int events)
+{
+    int proto, handle, entry;
+    if (sock_snapshot_get(fd, &entry, &proto, &handle, 0, 0) < 0)
+        return 0x20; /* POLLNVAL */
+    int rev = 0;
+    if (events & 0x0001) /* POLLIN */
+    {
+        if (proto == SOCK_PROTO_UDP)
+        {
+            if (udp_datagram_ready(handle))
+                rev |= 0x0001;
+        }
+        else if (proto == SOCK_PROTO_TCP)
+        {
+            if (tcp_readable(handle))
+                rev |= 0x0001;
+        }
+    }
+    if (events & 0x0004) /* POLLOUT */
+        rev |= 0x0004;
+    sock_release_entry(entry);
+    return rev;
+}
+
 long sock_recv(int fd, void *buf, size_t max)
 {
     int proto, handle, entry;

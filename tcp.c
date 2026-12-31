@@ -575,6 +575,19 @@ int tcp_send(int sock, const void *buf, size_t len)
     return (int)sent;
 }
 
+int tcp_readable(int sock)
+{
+    if (sock < 0 || sock >= TCP_SOCK_MAX)
+        return 0;
+    struct tcp_sock *ts = &g_tcp_socks[sock];
+    unsigned long flags = spin_lock_irq(&s_tcp_lock);
+    int r = ts->in_use &&
+            (ts->rx_len > 0 || ts->rd_closed ||
+             ts->state != TCP_STATE_ESTABLISHED);
+    spin_unlock_irq(&s_tcp_lock, flags);
+    return r;
+}
+
 int tcp_recv(int sock, void *buf, size_t max)
 {
     if (sock < 0 || sock >= TCP_SOCK_MAX) return -1;

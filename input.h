@@ -14,4 +14,7 @@ void input_push_mouse(int dx, int dy, uint32_t buttons);
    TTY). Set/cleared by writing 1/0 to /Devices/input0. */
 int input_gui_grabbed(void);
 
+/* Non-zero when a queued input event is waiting (for poll/select). */
+int input_pending(void);
+
 #endif

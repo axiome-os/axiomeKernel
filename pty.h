@@ -27,6 +27,7 @@ void pty_close_slave(int idx);
 /* Byte streams (called from sys_read/sys_write). Return bytes or -errno. */
 long pty_read_master(int idx, void *buf, size_t len, int nonblock);
 long pty_read_slave(int idx, void *buf, size_t len, int nonblock);
+int pty_pending(int idx, int is_master);
 long pty_write_master(int idx, const void *buf, size_t len);
 long pty_write_slave(int idx, const void *buf, size_t len);
 
